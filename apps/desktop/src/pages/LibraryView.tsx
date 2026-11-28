@@ -1,0 +1,1814 @@
+import React, { useEffect, useState } from "react";
+import {
+  ArrowDownUp,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCopy,
+  ClipboardPaste,
+  Folder,
+  FolderPlus,
+  Grid2X2,
+  HardDrive,
+  LayoutGrid,
+  Maximize2,
+  Plus,
+  Radio,
+  RefreshCw,
+  Search,
+  Share2,
+  Sparkles,
+  Star,
+  Tag,
+  Trash2,
+  Upload,
+  Usb,
+  X,
+} from "lucide-react";
+import { studioApi } from "../api/client";
+import { AiBatchMatchModal } from "../components/AiBatchMatchModal";
+import { PhotoContextMenu, type PhotoContextMenuState } from "../components/PhotoContextMenu";
+import { ResizeHandle } from "../components/ResizeHandle";
+import { useZoomPan } from "../hooks/useZoomPan";
+import { useLayoutStore } from "../stores/layoutStore";
+import { useStudioStore, type CatalogSortBy } from "../stores/studioStore";
+
+const COLOR_LABEL_HEX: Record<string, string> = {
+  red: "#ef4444",
+  yellow: "#eab308",
+  green: "#22c55e",
+  blue: "#3b82f6",
+  purple: "#a855f7",
+};
+
+export const LibraryView: React.FC = () => {
+  const [ctxMenu, setCtxMenu] = useState<PhotoContextMenuState | null>(null);
+  const {
+    leftWidth,
+    rightWidth,
+    leftOpen,
+    rightOpen,
+    setLeftWidth,
+    setRightWidth,
+    toggleLeft,
+    toggleRight,
+  } = useLayoutStore();
+  const {
+    items,
+    folders,
+    collections,
+    activeId,
+    selectedIds,
+    activeCollectionId,
+    activeFolder,
+    filterRating,
+    filterFlag,
+    filterColor,
+    sortBy,
+    sortDir,
+    searchQuery,
+    importJob,
+    setFilter,
+    setMode,
+    setActiveId,
+    setImportModalOpen,
+    toggleSelectId,
+    startFileUploadImport,
+    removeItems,
+    deleteRejectedItems,
+    updateCulling,
+    addKeyword,
+    createCollection,
+    addSelectedToCollection,
+    removeSelectedFromCollection,
+    deleteCollection,
+    createVirtualCopy,
+    copiedSettings,
+    setCopyModalOpen,
+    pasteSettingsToSelection,
+    refreshCatalog,
+    presets,
+  } = useStudioStore();
+
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+  const [aiMatchModalOpen, setAiMatchModalOpen] = useState(false);
+  const [syncingFolder, setSyncingFolder] = useState<string | null>(null);
+  const [localDrives, setLocalDrives] = useState<
+    { name: string; label: string; path: string; driveType: string }[]
+  >([]);
+  const [cullBusy, setCullBusy] = useState(false);
+  const [cullFilter, setCullFilter] = useState<"all" | "sharp" | "soft" | "blink" | "best_burst">("all");
+  const [cullNotice, setCullNotice] = useState<string | null>(null);
+
+  // Phase 23: Live Tethering & Client Proofing Gallery state
+  const [tetherModalOpen, setTetherModalOpen] = useState(false);
+  const [tetherFolder, setTetherFolder] = useState("C:\\Users\\Administrator\\Pictures\\Tether");
+  const [tetherPresetId, setTetherPresetId] = useState<string>("");
+  const [tetherAutoJump, setTetherAutoJump] = useState(true);
+  const [tetherStatus, setTetherStatus] = useState<{
+    active: boolean;
+    folder: string | null;
+    presetId: string | null;
+    autoJump: boolean;
+    importedCount: number;
+    lastFile: string | null;
+  }>({ active: false, folder: null, presetId: null, autoJump: true, importedCount: 0, lastFile: null });
+  const [tetherError, setTetherError] = useState<string | null>(null);
+
+  const [galleryModalOpen, setGalleryModalOpen] = useState(false);
+  const [galleryTitle, setGalleryTitle] = useState("Client Proofing Gallery");
+  const [galleryPin, setGalleryPin] = useState("");
+  const [galleryWatermark, setGalleryWatermark] = useState("PROOF · AMEZI STUDIO");
+  const [galleries, setGalleries] = useState<
+    { id: string; token: string; title: string; hasPin: boolean; watermarkText: string; itemCount: number }[]
+  >([]);
+  const [galleryCopied, setGalleryCopied] = useState<string | null>(null);
+
+  useEffect(() => {
+    studioApi.getFsRoots().then((r) => setLocalDrives(r.drives)).catch(() => {});
+    studioApi.getTetherStatus().then(setTetherStatus).catch(() => {});
+    const ws = studioApi.connectTetherSocket((msg) => {
+      if (msg.status && typeof msg.status === "object") {
+        setTetherStatus(msg.status as typeof tetherStatus);
+      }
+      if (msg.type === "new_shot" && msg.item && typeof msg.item === "object") {
+        const shot = msg.item as { id?: string };
+        void refreshCatalog().then(() => {
+          if (msg.autoJump && shot.id) {
+            setActiveId(shot.id);
+          }
+        });
+      }
+    });
+    return () => ws.close();
+  }, [refreshCatalog, setActiveId]);
+
+  useEffect(() => {
+    if (!galleryModalOpen) return;
+    studioApi
+      .listGalleries()
+      .then((res) => setGalleries(res.galleries))
+      .catch(() => {});
+  }, [galleryModalOpen]);
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [newColName, setNewColName] = useState("");
+  const [newColSmart, setNewColSmart] = useState(false);
+  const [newKeyword, setNewKeyword] = useState("");
+  const [thumbBust, setThumbBust] = useState(0);
+  const [refreshingThumbs, setRefreshingThumbs] = useState(false);
+
+  // Safe Remove / Delete Rejected Modal state
+  const [deleteDialog, setDeleteDialog] = useState<{
+    mode: "selected" | "rejected";
+    count: number;
+  } | null>(null);
+  const [deleteFromDisk, setDeleteFromDisk] = useState(false);
+  const [deletingBusy, setDeletingBusy] = useState(false);
+
+  // Display state: Grid vs Loupe vs Survey (N), Thumbnail size, and Cursor-Anchored Zoom/Pan for Loupe
+  const [viewMode, setViewMode] = useState<"grid" | "loupe" | "survey">("grid");
+  const [thumbSize, setThumbSize] = useState(190);
+  const [loupeImgSize, setLoupeImgSize] = useState({ width: 0, height: 0 });
+  const rejectedCount = items.filter((it) => it.pickFlag === "reject").length;
+  const hasCullData = items.some((it) => Boolean(it.cullInfo));
+  const visibleItems = items.filter((it) => {
+    if (cullFilter === "all") return true;
+    const ci = it.cullInfo;
+    if (!ci) return false;
+    if (cullFilter === "sharp") return ci.status === "sharp";
+    if (cullFilter === "soft") return ci.status === "soft";
+    if (cullFilter === "blink") return ci.status === "blink" || ci.eyesClosed;
+    if (cullFilter === "best_burst") return ci.status === "sharp" && (ci.burstSize <= 1 || ci.burstRank === 1);
+    return true;
+  });
+
+  const handleRunAiCull = async () => {
+    if (cullBusy || items.length === 0) return;
+    setCullBusy(true);
+    try {
+      const targetIds = selectedIds.length > 1 ? selectedIds : undefined;
+      const res = await studioApi.runAiCull(targetIds);
+      await refreshCatalog();
+      setCullNotice(
+        `AI Cull: ${res.sharp} Sharp · ${res.soft} Soft · ${res.blink} Blink${
+          res.burstGroups > 0 ? ` · ${res.burstGroups} Bursts` : ""
+        }`
+      );
+      setTimeout(() => setCullNotice(null), 5000);
+    } finally {
+      setCullBusy(false);
+    }
+  };
+
+  const handleAutoFlagCull = async () => {
+    if (cullBusy) return;
+    setCullBusy(true);
+    try {
+      const targetIds = selectedIds.length > 1 ? selectedIds : undefined;
+      const res = await studioApi.autoFlagAiCull(targetIds);
+      await refreshCatalog();
+      setCullNotice(`Auto-Flagged: ${res.picked} Picks · ${res.rejected} Rejects`);
+      setTimeout(() => setCullNotice(null), 4000);
+    } finally {
+      setCullBusy(false);
+    }
+  };
+  const activeCollectionObj = collections.find((c) => c.id === activeCollectionId) ?? null;
+  const zoomPan = useZoomPan({
+    minScale: 0.1,
+    maxScale: 8.0,
+    contentWidth: loupeImgSize.width,
+    contentHeight: loupeImgSize.height,
+    disabled: viewMode !== "loupe",
+  });
+
+  const activeIndex = items.findIndex((i) => i.id === activeId);
+  const activeItem = activeIndex >= 0 ? items[activeIndex] : null;
+
+  // Non-passive wheel listener for smooth cursor-anchored Loupe zoom
+  useEffect(() => {
+    const el = zoomPan.containerRef.current;
+    if (!el || viewMode !== "loupe") return;
+    const onWheel = (e: WheelEvent) => zoomPan.handleWheel(e);
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [viewMode, zoomPan.containerRef, zoomPan.handleWheel]);
+
+  // Reset Loupe zoom/pan when switching photo
+  useEffect(() => {
+    zoomPan.resetToFit();
+  }, [activeId, zoomPan.resetToFit]);
+
+  // Lightroom keyboard shortcuts:
+  // 0-5 Star, P Pick, X Reject, U Unflag, G Grid, E/Space Loupe, Z/+/- Zoom, Arrows navigate, D Develop
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        document.activeElement instanceof HTMLInputElement ||
+        document.activeElement instanceof HTMLTextAreaElement ||
+        document.activeElement instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === "g") {
+        setViewMode("grid");
+        return;
+      }
+      if (key === "n") {
+        if (items.length > 0) {
+          setViewMode((m) => (m === "survey" ? "grid" : "survey"));
+        }
+        return;
+      }
+      if (key === "e" || e.code === "Space") {
+        if (items.length > 0) {
+          e.preventDefault();
+          if (!activeId) setActiveId(items[0].id);
+          setViewMode((m) => (e.code === "Space" ? (m === "grid" ? "loupe" : "grid") : "loupe"));
+        }
+        return;
+      }
+      if (viewMode === "loupe") {
+        if (key === "z") {
+          if (zoomPan.zoom === "fit") zoomPan.zoomToAtPoint(1.0);
+          else zoomPan.resetToFit();
+          return;
+        }
+        if (e.key === "=" || e.key === "+") {
+          e.preventDefault();
+          zoomPan.zoomIn();
+          return;
+        }
+        if (e.key === "-" || e.key === "_") {
+          e.preventDefault();
+          zoomPan.zoomOut();
+          return;
+        }
+      }
+      if (e.key === "ArrowRight" && items.length > 0) {
+        e.preventDefault();
+        const nextIdx = activeIndex < 0 ? 0 : Math.min(items.length - 1, activeIndex + 1);
+        setActiveId(items[nextIdx].id);
+        return;
+      }
+      if (e.key === "ArrowLeft" && items.length > 0) {
+        e.preventDefault();
+        const prevIdx = activeIndex <= 0 ? 0 : activeIndex - 1;
+        setActiveId(items[prevIdx].id);
+        return;
+      }
+
+      if (!activeId) return;
+      if (e.key >= "0" && e.key <= "5") {
+        void updateCulling(activeId, { rating: Number(e.key) });
+      } else if (e.key === "6") {
+        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "red" ? "none" : "red" });
+      } else if (e.key === "7") {
+        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "yellow" ? "none" : "yellow" });
+      } else if (e.key === "8") {
+        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "green" ? "none" : "green" });
+      } else if (e.key === "9") {
+        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "blue" ? "none" : "blue" });
+      } else if (key === "p") {
+        void updateCulling(activeId, { pickFlag: "pick" });
+      } else if (key === "x") {
+        void updateCulling(activeId, { pickFlag: "reject" });
+      } else if (key === "u") {
+        void updateCulling(activeId, { pickFlag: "unflagged" });
+      } else if (key === "d") {
+        setMode("develop");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    activeId,
+    activeIndex,
+    items,
+    viewMode,
+    setActiveId,
+    updateCulling,
+    setMode,
+    zoomPan.zoom,
+    zoomPan.zoomToAtPoint,
+    zoomPan.resetToFit,
+    zoomPan.zoomIn,
+    zoomPan.zoomOut,
+  ]);
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length > 0) {
+      void startFileUploadImport(files, {
+        skipDuplicates: true,
+        presetId: null,
+        keywords: [],
+      });
+    }
+  };
+
+  return (
+    <div
+      className="workspace-body"
+      style={{ position: "relative" }}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!isDragging) setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+        setIsDragging(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {isDragging && (
+        <div className="drop-overlay">
+          <Upload size={36} color="var(--accent)" />
+          <div style={{ fontSize: 16, fontWeight: 600 }}>Drop Photos or RAW Files to Import</div>
+          <div style={{ color: "var(--text-1)" }}>
+            Duplicate files are skipped automatically via SHA256
+          </div>
+        </div>
+      )}
+
+      {/* Left Sidebar: Catalog & Collections */}
+      {leftOpen && (
+        <aside className="sidebar-left" style={{ width: leftWidth }}>
+        <div className="panel-section">
+          <div className="panel-title">Import Media</div>
+          <button
+            className="btn btn-primary"
+            style={{ width: "100%", justifyContent: "center" }}
+            onClick={() => setImportModalOpen(true)}
+          >
+            <FolderPlus size={14} /> Import Photos / Folder...
+          </button>
+          <div style={{ marginTop: 6, fontSize: 11, color: "var(--text-2)" }}>
+            Or drag &amp; drop JPG, PNG, CR3, ARW, NEF, DNG anywhere here.
+          </div>
+        </div>
+
+        <div className="panel-section">
+          <div className="panel-title">Catalog</div>
+          <div
+            className={`list-item ${activeCollectionId === null && activeFolder === null ? "active" : ""}`}
+            onClick={() => setFilter({ collectionId: null, folder: null })}
+          >
+            <span>All Photographs</span>
+            <span>{items.length}</span>
+          </div>
+          <button
+            className="btn"
+            style={{ width: "100%", justifyContent: "center", marginTop: 8, fontSize: 11 }}
+            disabled={refreshingThumbs || items.length === 0}
+            onClick={async () => {
+              setRefreshingThumbs(true);
+              try {
+                await studioApi.refreshCameraThumbs();
+                setThumbBust((b) => b + 1);
+              } finally {
+                setRefreshingThumbs(false);
+              }
+            }}
+            title="Update all RAW thumbnails in Library to match exact back-of-camera LCD colors"
+          >
+            <Camera size={13} />{" "}
+            {refreshingThumbs ? "Refreshing Camera Thumbs..." : "Refresh Camera Thumbs"}
+          </button>
+          <button
+            className="btn"
+            style={{
+              width: "100%",
+              justifyContent: "center",
+              marginTop: 6,
+              fontSize: 11,
+              color: rejectedCount > 0 ? "#f87171" : "var(--text-2)",
+            }}
+            disabled={rejectedCount === 0}
+            onClick={() => {
+              setDeleteFromDisk(false);
+              setDeleteDialog({ mode: "rejected", count: rejectedCount });
+            }}
+            title="Remove all X-rejected photos from catalog"
+          >
+            <Trash2 size={12} /> Delete Rejected ({rejectedCount})
+          </button>
+        </div>
+
+        {/* Real Disk Folders Panel */}
+        <div className="panel-section">
+          <div className="panel-title">Folders ({folders.length})</div>
+          {folders.length === 0 ? (
+            <div style={{ fontSize: 11, color: "var(--text-2)" }}>No folders imported yet.</div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 150, overflowY: "auto" }}>
+              {folders.map((f) => (
+                <div
+                  key={f.path}
+                  className={`list-item ${activeFolder === f.path ? "active" : ""}`}
+                  onClick={() =>
+                    setFilter({
+                      folder: activeFolder === f.path ? null : f.path,
+                      collectionId: null,
+                    })
+                  }
+                  title={f.path}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <Folder size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{f.name}</span>
+                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <span style={{ fontSize: 10, color: "var(--text-2)" }}>{f.count}</span>
+                    <button
+                      className="btn"
+                      style={{ padding: "1px 3px", border: "none", background: "transparent", color: "var(--text-2)" }}
+                      disabled={syncingFolder === f.path}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSyncingFolder(f.path);
+                        void studioApi
+                          .syncFolder(f.path, false, false)
+                          .then(async (res) => {
+                            await refreshCatalog();
+                            setPasteNotice(
+                              res.added > 0
+                                ? `Synced +${res.added} new photo${res.added > 1 ? "s" : ""} from ${f.name}`
+                                : `${f.name} is up to date`
+                            );
+                            setTimeout(() => setPasteNotice(null), 3000);
+                          })
+                          .finally(() => setSyncingFolder(null));
+                      }}
+                      title={`Synchronize Folder "${f.name}" — detect & import new photos on disk`}
+                    >
+                      <RefreshCw size={10} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {localDrives.length > 0 && (
+            <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+              <div style={{ fontSize: 10, fontWeight: 700, color: "var(--text-2)", marginBottom: 4 }}>
+                LOCAL DRIVES &amp; SD CARDS
+              </div>
+              {localDrives.map((d) => (
+                <div
+                  key={d.path}
+                  className="list-item"
+                  onClick={() => setImportModalOpen(true, d.path)}
+                  title={`Open Import Studio at ${d.path}`}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {d.driveType === "removable" ? (
+                      <Usb size={12} color="#fbbf24" style={{ flexShrink: 0 }} />
+                    ) : (
+                      <HardDrive size={12} color="var(--text-2)" style={{ flexShrink: 0 }} />
+                    )}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{d.name}</span>
+                  </span>
+                  {d.driveType === "removable" && (
+                    <span style={{ fontSize: 9, color: "#fbbf24", fontWeight: 700 }}>SD</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="panel-section">
+          <div className="panel-title">Collections &amp; Smart</div>
+          {collections.map((c) => (
+            <div
+              key={c.id}
+              className={`list-item ${activeCollectionId === c.id ? "active" : ""}`}
+              onClick={() => setFilter({ collectionId: c.id, folder: null })}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {c.name}
+              </span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <span style={{ fontSize: 9, color: c.isSmart ? "var(--accent)" : "var(--text-2)" }}>
+                  {c.isSmart ? "SMART" : "SET"}
+                </span>
+                {!c.isSmart && selectedIds.length > 0 && (
+                  <button
+                    className="btn"
+                    style={{ padding: "1px 4px", fontSize: 10, border: "none", background: "transparent", color: "var(--accent)" }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void addSelectedToCollection(c.id);
+                    }}
+                    title={`Add ${selectedIds.length} selected photo(s) to "${c.name}"`}
+                  >
+                    <Plus size={11} />
+                  </button>
+                )}
+                <button
+                  className="btn"
+                  style={{ padding: "1px 3px", fontSize: 10, border: "none", background: "transparent", color: "#f87171" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void deleteCollection(c.id);
+                  }}
+                  title={`Delete collection "${c.name}"`}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            </div>
+          ))}
+          {activeCollectionObj && !activeCollectionObj.isSmart && selectedIds.length > 0 && (
+            <button
+              className="btn"
+              style={{ width: "100%", justifyContent: "center", marginTop: 6, fontSize: 10 }}
+              onClick={() => void removeSelectedFromCollection(activeCollectionObj.id)}
+            >
+              Remove Selected ({selectedIds.length}) from "{activeCollectionObj.name}"
+            </button>
+          )}
+          <div style={{ display: "flex", gap: 4, marginTop: 8 }}>
+            <input
+              className="input"
+              placeholder={newColSmart ? "New 4★ Smart Set..." : "New Manual Set..."}
+              value={newColName}
+              onChange={(e) => setNewColName(e.target.value)}
+            />
+            <button
+              className={`btn ${newColSmart ? "btn-primary" : ""}`}
+              style={{ padding: "3px 6px", fontSize: 10 }}
+              onClick={() => setNewColSmart((v) => !v)}
+              title="Toggle Manual Collection vs 4★ Smart Collection"
+            >
+              {newColSmart ? "4★" : "Set"}
+            </button>
+            <button
+              className="btn"
+              onClick={() => {
+                if (!newColName.trim()) return;
+                void createCollection(
+                  newColName.trim(),
+                  newColSmart,
+                  newColSmart ? { minRating: 4 } : undefined
+                );
+                setNewColName("");
+              }}
+              title="Create Collection"
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+        </div>
+      </aside>
+      )}
+
+      <ResizeHandle
+        direction="vertical"
+        side="left"
+        isOpen={leftOpen}
+        onResize={(dx) => setLeftWidth(leftWidth + dx)}
+        onToggleOpen={toggleLeft}
+        onResetSize={() => setLeftWidth(240)}
+      />
+
+      {/* Center: Filter Bar + Grid OR Loupe OR Survey View */}
+      <main className="center-stage">
+        <div className="grid-toolbar" style={{ flexWrap: "wrap", rowGap: 6, height: "auto", minHeight: 38, padding: "5px 10px" }}>
+          <div className="mode-tabs" style={{ marginRight: 4 }}>
+            <button
+              className={`mode-tab ${viewMode === "grid" ? "active" : ""}`}
+              onClick={() => setViewMode("grid")}
+              title="Grid View (G)"
+              style={{ padding: "3px 8px", display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <Grid2X2 size={13} /> Grid
+            </button>
+            <button
+              className={`mode-tab ${viewMode === "loupe" ? "active" : ""}`}
+              onClick={() => setViewMode("loupe")}
+              title="Loupe View (E / Space)"
+              style={{ padding: "3px 8px", display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <Maximize2 size={13} /> Loupe
+            </button>
+            <button
+              className={`mode-tab ${viewMode === "survey" ? "active" : ""}`}
+              onClick={() => setViewMode("survey")}
+              title="Survey Mode — compare 2-6 selected photos side-by-side (N)"
+              style={{ padding: "3px 8px", display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <LayoutGrid size={13} /> Survey
+            </button>
+          </div>
+
+          <Search size={14} color="var(--text-2)" />
+          <input
+            className="input"
+            style={{ width: 135 }}
+            placeholder="Search..."
+            value={searchQuery}
+            onChange={(e) => setFilter({ search: e.target.value })}
+          />
+          <select
+            className="select"
+            style={{ width: 88 }}
+            value={filterRating}
+            onChange={(e) => setFilter({ rating: Number(e.target.value) })}
+          >
+            <option value={0}>Rating</option>
+            <option value={1}>1★+</option>
+            <option value={3}>3★+</option>
+            <option value={4}>4★+</option>
+            <option value={5}>5★</option>
+          </select>
+          <select
+            className="select"
+            style={{ width: 88 }}
+            value={filterFlag}
+            onChange={(e) => setFilter({ flag: e.target.value })}
+          >
+            <option value="">Flags</option>
+            <option value="pick">Pick (P)</option>
+            <option value="reject">Reject (X)</option>
+            <option value="unflagged">Unflagged</option>
+          </select>
+          <select
+            className="select"
+            style={{ width: 84 }}
+            value={filterColor}
+            onChange={(e) => setFilter({ color: e.target.value })}
+            title="Filter by Color Label (Keys 6-9)"
+          >
+            <option value="">Colors</option>
+            <option value="red">Red (6)</option>
+            <option value="yellow">Yellow (7)</option>
+            <option value="green">Green (8)</option>
+            <option value="blue">Blue (9)</option>
+            <option value="purple">Purple</option>
+          </select>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+            <select
+              className="select"
+              style={{ width: 92 }}
+              value={sortBy}
+              onChange={(e) => setFilter({ sortBy: e.target.value as CatalogSortBy })}
+              title="Sort Catalog"
+            >
+              <option value="added">Added</option>
+              <option value="filename">Filename</option>
+              <option value="rating">Rating</option>
+              <option value="captured">Captured</option>
+            </select>
+            <button
+              className="btn"
+              style={{ padding: "3px 5px" }}
+              onClick={() => setFilter({ sortDir: sortDir === "asc" ? "desc" : "asc" })}
+              title={`Sort direction: ${sortDir.toUpperCase()}`}
+            >
+              <ArrowDownUp size={12} />
+            </button>
+          </div>
+
+          {/* Phase 21: AI Smart Culling Controls */}
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <button
+              className="btn btn-primary"
+              style={{ padding: "3px 8px", fontSize: 11 }}
+              disabled={cullBusy || items.length === 0}
+              onClick={() => void handleRunAiCull()}
+              title="Run AI Smart Culling (Focus/Sharpness, Eye-Blink & Burst Grouping)"
+            >
+              <Sparkles size={12} /> {cullBusy ? "Culling..." : "AI Cull"}
+            </button>
+            {hasCullData && (
+              <>
+                <select
+                  className="select"
+                  style={{ width: 96 }}
+                  value={cullFilter}
+                  onChange={(e) =>
+                    setCullFilter(e.target.value as "all" | "sharp" | "soft" | "blink" | "best_burst")
+                  }
+                  title="Filter by AI Smart Cull Quality"
+                >
+                  <option value="all">AI: All</option>
+                  <option value="sharp">Sharp ✓</option>
+                  <option value="best_burst">Best Picks</option>
+                  <option value="soft">Soft ⚠</option>
+                  <option value="blink">Blink 👁️</option>
+                </select>
+                <button
+                  className="btn"
+                  style={{ padding: "3px 7px", fontSize: 11 }}
+                  disabled={cullBusy}
+                  onClick={() => void handleAutoFlagCull()}
+                  title="Non-destructively set Pick/Reject flags from AI Cull results (never deletes files)"
+                >
+                  Auto-Flag
+                </button>
+              </>
+            )}
+            {cullNotice && (
+              <span style={{ fontSize: 10.5, color: "var(--accent)", fontWeight: 500 }}>
+                {cullNotice}
+              </span>
+            )}
+            <button
+              className={`btn ${tetherStatus.active ? "btn-primary" : ""}`}
+              style={{ padding: "3px 7px", fontSize: 11 }}
+              onClick={() => setTetherModalOpen(true)}
+              title="Live Tethering — Watch camera folder for instant auto-import"
+            >
+              <Radio size={12} /> {tetherStatus.active ? `Tether (${tetherStatus.importedCount})` : "Tether"}
+            </button>
+            <button
+              className="btn"
+              style={{ padding: "3px 7px", fontSize: 11 }}
+              onClick={() => setGalleryModalOpen(true)}
+              title="Share Client Proofing Web Gallery (/gallery/{token})"
+            >
+              <Share2 size={12} /> Client Gallery
+            </button>
+          </div>
+          {(activeId || selectedIds.length > 0) && (
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              <button
+                className="btn"
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                disabled={!activeId}
+                onClick={() => activeId && setCopyModalOpen(true)}
+                title="Copy Develop Settings from active photo (Ctrl+Shift+C)"
+              >
+                <ClipboardCopy size={12} /> Copy
+              </button>
+              <button
+                className={`btn ${copiedSettings ? "btn-primary" : ""}`}
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                disabled={!copiedSettings}
+                onClick={() => {
+                  void pasteSettingsToSelection().then((count) => {
+                    if (count > 0) {
+                      setPasteNotice(`Pasted to ${count} photo${count > 1 ? "s" : ""}`);
+                      setTimeout(() => setPasteNotice(null), 2500);
+                    }
+                  });
+                }}
+                title={
+                  copiedSettings
+                    ? `Paste settings from ${copiedSettings.sourceName} onto ${selectedIds.length || 1} photo(s) (Ctrl+Shift+V)`
+                    : "Copy settings first (Ctrl+Shift+C)"
+                }
+              >
+                <ClipboardPaste size={12} /> Paste
+                {selectedIds.length > 1 ? ` (${selectedIds.length})` : ""}
+              </button>
+              <button
+                className="btn"
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                disabled={!activeId || items.length < 2}
+                onClick={() => setAiMatchModalOpen(true)}
+                title="AI Batch Match Exposure, White Balance & Skin Tone from active Anchor photo"
+              >
+                <Sparkles size={12} /> AI Match
+              </button>
+              {pasteNotice && (
+                <span style={{ fontSize: 10.5, color: "var(--accent)", fontWeight: 500 }}>
+                  {pasteNotice}
+                </span>
+              )}
+            </div>
+          )}
+          {selectedIds.length > 0 && (
+            <button
+              className="btn"
+              style={{ padding: "3px 7px", fontSize: 11, color: "#f87171" }}
+              onClick={() => {
+                setDeleteFromDisk(false);
+                setDeleteDialog({ mode: "selected", count: selectedIds.length });
+              }}
+              title="Remove selected photo(s) from catalog"
+            >
+              <Trash2 size={12} /> ({selectedIds.length})
+            </button>
+          )}
+
+          {viewMode === "grid" ? (
+            <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
+              <span
+                style={{ color: "var(--text-2)", fontSize: 11, cursor: "pointer", userSelect: "none" }}
+                title="Double-click to reset thumbnail size"
+                onDoubleClick={() => setThumbSize(190)}
+              >
+                Size
+              </span>
+              <input
+                type="range"
+                min={120}
+                max={320}
+                step={10}
+                value={thumbSize}
+                onChange={(e) => setThumbSize(Number(e.target.value))}
+                onDoubleClick={() => setThumbSize(190)}
+                title="Double-click to reset thumbnail size"
+                style={{ width: 90, accentColor: "var(--accent)" }}
+              />
+            </div>
+          ) : (
+            <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4 }}>
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "var(--text-2)",
+                  fontVariantNumeric: "tabular-nums",
+                  minWidth: 42,
+                  textAlign: "right",
+                  paddingRight: 2,
+                }}
+              >
+                {zoomPan.zoomPercent}%
+              </span>
+              <button
+                className={`btn ${zoomPan.zoom === "fit" ? "btn-primary" : ""}`}
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                onClick={zoomPan.resetToFit}
+              >
+                Fit
+              </button>
+              <button
+                className={`btn ${typeof zoomPan.zoom === "number" && Math.abs(zoomPan.zoom - 1) < 0.02 ? "btn-primary" : ""}`}
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                onClick={() => zoomPan.zoomToAtPoint(1.0)}
+              >
+                100%
+              </button>
+              <button
+                className={`btn ${typeof zoomPan.zoom === "number" && Math.abs(zoomPan.zoom - 2) < 0.02 ? "btn-primary" : ""}`}
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                onClick={() => zoomPan.zoomToAtPoint(2.0)}
+              >
+                200%
+              </button>
+              <button
+                className={`btn ${typeof zoomPan.zoom === "number" && Math.abs(zoomPan.zoom - 4) < 0.02 ? "btn-primary" : ""}`}
+                style={{ padding: "3px 7px", fontSize: 11 }}
+                onClick={() => zoomPan.zoomToAtPoint(4.0)}
+              >
+                400%
+              </button>
+            </div>
+          )}
+        </div>
+
+        {importJob && importJob.status === "running" && (
+          <div className="import-banner">
+            <span style={{ color: "var(--accent)", fontWeight: 600 }}>
+              Importing {importJob.current}/{importJob.total}
+            </span>
+            <span style={{ color: "var(--text-1)" }}>{importJob.currentFile}</span>
+            <div className="progress-bar" style={{ flex: 1 }}>
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${
+                    importJob.total > 0 ? Math.round((importJob.current / importJob.total) * 100) : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <span style={{ color: "var(--text-2)" }}>
+              +{importJob.importedCount} added • {importJob.skippedDuplicates} dupes skipped
+            </span>
+          </div>
+        )}
+
+        {viewMode === "grid" ? (
+          <div className="photo-grid-scroll">
+            <div
+              className="photo-grid"
+              style={{ "--thumb-size": `${thumbSize}px` } as React.CSSProperties}
+            >
+            {visibleItems.length === 0 ? (
+              <div
+                style={{
+                  gridColumn: "1 / -1",
+                  textAlign: "center",
+                  padding: 60,
+                  color: "var(--text-2)",
+                }}
+              >
+                {items.length === 0 ? (
+                  <>
+                    No photographs in catalog yet. Click <strong>Import Photos / Folder</strong> or drag
+                    &amp; drop JPG, PNG, or RAW files here.
+                  </>
+                ) : (
+                  <>No photos match the current AI Cull filter.</>
+                )}
+              </div>
+            ) : (
+              visibleItems.map((item) => {
+                const isSelected = selectedIds.includes(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    className={`photo-card ${isSelected ? "selected" : ""} ${
+                      item.pickFlag === "reject" ? "rejected" : ""
+                    }`}
+                    onClick={(e) => toggleSelectId(item.id, e.ctrlKey || e.metaKey)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!selectedIds.includes(item.id)) {
+                        toggleSelectId(item.id, false);
+                      }
+                      setCtxMenu({ x: e.clientX, y: e.clientY, item });
+                    }}
+                    onDoubleClick={() => {
+                      toggleSelectId(item.id, false);
+                      setViewMode("loupe");
+                    }}
+                  >
+                    <div className="photo-card-thumb">
+                      <img
+                        src={studioApi.thumbUrl(item.id, thumbBust)}
+                        alt={item.fileName}
+                        loading="lazy"
+                        decoding="async"
+                      />
+                      {item.pickFlag !== "unflagged" && (
+                        <span className={`flag-badge ${item.pickFlag}`}>
+                          {item.pickFlag === "pick" ? "PICK" : "REJECT"}
+                        </span>
+                      )}
+                      {item.cullInfo && (
+                        <span
+                          style={{
+                            position: "absolute",
+                            bottom: 26,
+                            left: 6,
+                            padding: "1px 5px",
+                            borderRadius: 4,
+                            fontSize: 9.5,
+                            fontWeight: 600,
+                            background:
+                              item.cullInfo.status === "blink"
+                                ? "rgba(239,68,68,0.88)"
+                                : item.cullInfo.status === "soft"
+                                ? "rgba(245,158,11,0.88)"
+                                : "rgba(16,185,129,0.88)",
+                            color: "#fff",
+                            pointerEvents: "none",
+                            boxShadow: "0 1px 4px rgba(0,0,0,0.45)",
+                          }}
+                          title={`Sharpness: ${item.cullInfo.sharpness}/100${
+                            item.cullInfo.eyesClosed ? " • Eyes Closed" : ""
+                          }${
+                            item.cullInfo.burstGroup
+                              ? ` • Burst #${item.cullInfo.burstGroup} (Rank ${item.cullInfo.burstRank}/${item.cullInfo.burstSize})`
+                              : ""
+                          }`}
+                        >
+                          {item.cullInfo.status === "blink"
+                            ? "Blink"
+                            : item.cullInfo.status === "soft"
+                            ? `Soft ${Math.round(item.cullInfo.sharpness)}`
+                            : `Sharp ${Math.round(item.cullInfo.sharpness)}`}
+                          {item.cullInfo.burstGroup && item.cullInfo.burstSize > 1
+                            ? ` · B${item.cullInfo.burstRank}/${item.cullInfo.burstSize}`
+                            : ""}
+                        </span>
+                      )}
+                      {item.colorLabel && COLOR_LABEL_HEX[item.colorLabel] && (
+                        <span
+                          style={{
+                            position: "absolute",
+                            top: 6,
+                            right: 6,
+                            width: 9,
+                            height: 9,
+                            borderRadius: "50%",
+                            background: COLOR_LABEL_HEX[item.colorLabel],
+                            border: "1px solid rgba(0,0,0,0.7)",
+                            boxShadow: "0 0 6px rgba(0,0,0,0.6)",
+                          }}
+                          title={`Color Label: ${item.colorLabel}`}
+                        />
+                      )}
+                      {/* Hover Quick-Cull Action Bar */}
+                      <div
+                        className="photo-card-actions"
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                          <button
+                            className={`btn ${item.pickFlag === "pick" ? "btn-primary" : ""}`}
+                            style={{ padding: "1px 5px", fontSize: 10 }}
+                            onClick={() =>
+                              void updateCulling(item.id, {
+                                pickFlag: item.pickFlag === "pick" ? "unflagged" : "pick",
+                              })
+                            }
+                            title="Pick (P)"
+                          >
+                            P
+                          </button>
+                          <button
+                            className="btn"
+                            style={{
+                              padding: "1px 5px",
+                              fontSize: 10,
+                              color: item.pickFlag === "reject" ? "#f87171" : undefined,
+                            }}
+                            onClick={() =>
+                              void updateCulling(item.id, {
+                                pickFlag: item.pickFlag === "reject" ? "unflagged" : "reject",
+                              })
+                            }
+                            title="Reject (X)"
+                          >
+                            X
+                          </button>
+                        </div>
+                        <button
+                          className="btn btn-primary"
+                          style={{ padding: "1px 6px", fontSize: 10 }}
+                          onClick={() => {
+                            setActiveId(item.id);
+                            setMode("develop");
+                          }}
+                          title="Open in Develop (D)"
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    </div>
+                    <div className="photo-card-meta">
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          maxWidth: thumbSize - 64,
+                        }}
+                        title={item.fileName}
+                      >
+                        {item.fileName} {!item.isMaster ? `(${item.copyName})` : ""}
+                      </span>
+                      <span style={{ color: "var(--accent-warm)", display: "inline-flex", gap: 1 }}>
+                        {Array.from({ length: item.rating }).map((_, idx) => (
+                          <Star key={idx} size={10} fill="currentColor" />
+                        ))}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+            </div>
+          </div>
+        ) : viewMode === "survey" ? (
+          /* Survey Mode (N Key): Side-by-side 2-6 photo comparison & instant culling */
+          (() => {
+            const picked = items.filter((it) => selectedIds.includes(it.id));
+            let surveyItems = picked.slice(0, 6);
+            if (surveyItems.length < 2 && items.length > 0) {
+              const start = Math.max(0, activeIndex);
+              surveyItems = items.slice(start, start + 4);
+            }
+            const cols = surveyItems.length <= 2 ? 2 : surveyItems.length <= 4 ? 2 : 3;
+            return (
+              <div
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  padding: 12,
+                  display: "grid",
+                  gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                  gap: 10,
+                  overflow: "auto",
+                  background: "#121212",
+                }}
+              >
+                {surveyItems.map((it) => {
+                  const isAct = it.id === activeId;
+                  return (
+                    <div
+                      key={it.id}
+                      onClick={() => setActiveId(it.id)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (!selectedIds.includes(it.id)) {
+                          setActiveId(it.id);
+                        }
+                        setCtxMenu({ x: e.clientX, y: e.clientY, item: it });
+                      }}
+                      onDoubleClick={() => {
+                        setActiveId(it.id);
+                        setMode("develop");
+                      }}
+                      style={{
+                        position: "relative",
+                        display: "flex",
+                        flexDirection: "column",
+                        background: "#1a1a1a",
+                        borderRadius: 6,
+                        overflow: "hidden",
+                        border: isAct ? "2px solid var(--accent)" : "1px solid var(--border)",
+                        opacity: it.pickFlag === "reject" ? 0.45 : 1,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div
+                        style={{
+                          flex: 1,
+                          minHeight: 180,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          padding: 8,
+                          background: "#111",
+                          position: "relative",
+                        }}
+                      >
+                        <img
+                          src={studioApi.proxyUrl(it.id)}
+                          alt={it.fileName}
+                          style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
+                        />
+                        {surveyItems.length > 1 && (
+                          <button
+                            className="btn"
+                            style={{
+                              position: "absolute",
+                              top: 6,
+                              right: 6,
+                              padding: 3,
+                              background: "rgba(0,0,0,0.7)",
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSelectId(it.id, true);
+                            }}
+                            title="Dismiss from Survey"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          padding: "6px 10px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          fontSize: 11,
+                          borderTop: "1px solid var(--border)",
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {it.fileName}
+                        </span>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          {[1, 2, 3, 4, 5].map((st) => (
+                            <Star
+                              key={st}
+                              size={11}
+                              style={{ cursor: "pointer", color: "var(--accent-warm)" }}
+                              fill={st <= it.rating ? "currentColor" : "none"}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void updateCulling(it.id, { rating: st });
+                              }}
+                            />
+                          ))}
+                          <button
+                            className={`btn ${it.pickFlag === "pick" ? "btn-primary" : ""}`}
+                            style={{ padding: "1px 5px", fontSize: 10 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void updateCulling(it.id, { pickFlag: it.pickFlag === "pick" ? "unflagged" : "pick" });
+                            }}
+                          >
+                            P
+                          </button>
+                          <button
+                            className="btn"
+                            style={{
+                              padding: "1px 5px",
+                              fontSize: 10,
+                              color: it.pickFlag === "reject" ? "#f87171" : undefined,
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void updateCulling(it.id, { pickFlag: it.pickFlag === "reject" ? "unflagged" : "reject" });
+                            }}
+                          >
+                            X
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()
+        ) : (
+          /* Loupe Single View with Cursor-Anchored Zoom/Pan & Arrow Navigation */
+          <div
+            ref={zoomPan.containerRef}
+            className="loupe-stage"
+            style={{
+              cursor: zoomPan.isDragging
+                ? "grabbing"
+                : zoomPan.canPan
+                  ? "grab"
+                  : "zoom-in",
+              userSelect: "none",
+            }}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              zoomPan.startPan(e.clientX, e.clientY);
+            }}
+            onMouseMove={(e) => zoomPan.movePan(e.clientX, e.clientY)}
+            onMouseUp={zoomPan.endPan}
+            onMouseLeave={zoomPan.endPan}
+            onDoubleClick={(e) => zoomPan.handleDoubleClick(e.clientX, e.clientY)}
+          >
+            {activeItem ? (
+              <>
+                <img
+                  src={studioApi.proxyUrl(activeItem.id)}
+                  alt={activeItem.fileName}
+                  draggable={false}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    setLoupeImgSize({ width: img.naturalWidth, height: img.naturalHeight });
+                  }}
+                  style={{
+                    transform: `translate(${zoomPan.pan.x}px, ${zoomPan.pan.y}px) scale(${zoomPan.effectiveScale})`,
+                    transformOrigin: "center center",
+                    maxWidth: "none",
+                    maxHeight: "none",
+                    boxShadow: "0 12px 44px rgba(0,0,0,0.7)",
+                    willChange: "transform",
+                  }}
+                />
+
+                {/* Prev / Next Navigation Buttons */}
+                <button
+                  className="btn"
+                  style={{ position: "absolute", left: 14, top: "50%", transform: "translateY(-50%)" }}
+                  disabled={activeIndex <= 0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (activeIndex > 0) setActiveId(items[activeIndex - 1].id);
+                  }}
+                >
+                  <ChevronLeft size={18} />
+                </button>
+                <button
+                  className="btn"
+                  style={{ position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)" }}
+                  disabled={activeIndex < 0 || activeIndex >= items.length - 1}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (activeIndex < items.length - 1) setActiveId(items[activeIndex + 1].id);
+                  }}
+                >
+                  <ChevronRight size={18} />
+                </button>
+
+                {/* Bottom Loupe HUD */}
+                <div className="loupe-hud" onClick={(e) => e.stopPropagation()}>
+                  <strong>
+                    {activeIndex + 1} / {items.length}
+                  </strong>
+                  <span>{activeItem.fileName}</span>
+                  <span style={{ color: "var(--accent-warm)", display: "inline-flex", gap: 2 }}>
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <Star
+                        key={star}
+                        size={12}
+                        style={{ cursor: "pointer" }}
+                        fill={star <= activeItem.rating ? "currentColor" : "none"}
+                        onClick={() => void updateCulling(activeItem.id, { rating: star })}
+                      />
+                    ))}
+                  </span>
+                  <span style={{ color: "var(--text-2)" }}>
+                    {zoomPan.zoom === "fit" ? `Fit (${zoomPan.zoomPercent}%)` : `${zoomPan.zoomPercent}%`} • Keys: ←/→ • Z/+/- Zoom •
+                    G Grid • D Develop
+                  </span>
+                </div>
+              </>
+            ) : (
+              <div style={{ color: "var(--text-2)" }}>Select a photograph to inspect.</div>
+            )}
+          </div>
+        )}
+      </main>
+
+      <ResizeHandle
+        direction="vertical"
+        side="right"
+        isOpen={rightOpen}
+        onResize={(dx) => setRightWidth(rightWidth - dx)}
+        onToggleOpen={toggleRight}
+        onResetSize={() => setRightWidth(300)}
+      />
+
+      {/* Right Sidebar: EXIF Metadata & Keyword Tagger */}
+      {rightOpen && (
+        <aside className="sidebar-right" style={{ width: rightWidth }}>
+        <div className="panel-section">
+          <div className="panel-title">Metadata &amp; EXIF</div>
+          {activeItem ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, color: "var(--text-1)" }}>
+              <div>
+                <strong>File:</strong> {activeItem.fileName} ({activeItem.copyName})
+              </div>
+              <div>
+                <strong>Dimensions:</strong> {activeItem.width} × {activeItem.height}
+              </div>
+              <div>
+                <strong>Camera:</strong> {activeItem.cameraModel ?? "—"}
+              </div>
+              <div>
+                <strong>Lens:</strong> {activeItem.lensModel ?? "—"}
+              </div>
+              <div>
+                <strong>Exposure:</strong>{" "}
+                {[
+                  activeItem.iso ? `ISO ${activeItem.iso}` : null,
+                  activeItem.aperture ? `f/${activeItem.aperture}` : null,
+                  activeItem.shutter ? `${activeItem.shutter}s` : null,
+                  activeItem.focalLength ? `${activeItem.focalLength}mm` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" • ") || "—"}
+              </div>
+                {activeItem.clientNote && (
+                  <div
+                    style={{
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: "rgba(250,204,21,0.12)",
+                      border: "1px solid rgba(250,204,21,0.35)",
+                      color: "#fde68a",
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <strong>Client Retouch Note:</strong> {activeItem.clientNote}
+                  </div>
+                )}
+              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                <button className="btn" onClick={() => void createVirtualCopy(activeItem.id)}>
+                  Create Virtual Copy
+                </button>
+                <button className="btn btn-primary" onClick={() => setMode("develop")}>
+                  Develop →
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div style={{ color: "var(--text-2)" }}>Select a photo to inspect metadata.</div>
+          )}
+        </div>
+
+        <div className="panel-section">
+          <div className="panel-title">Keywords</div>
+          {activeItem && (
+            <>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
+                {activeItem.keywords.map((kw) => (
+                  <span
+                    key={kw}
+                    style={{
+                      padding: "2px 7px",
+                      borderRadius: 999,
+                      background: "var(--bg-2)",
+                      border: "1px solid var(--border)",
+                      fontSize: 11,
+                    }}
+                  >
+                    #{kw}
+                  </span>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="input"
+                  placeholder="Add keyword (e.g. wedding)"
+                  value={newKeyword}
+                  onChange={(e) => setNewKeyword(e.target.value)}
+                />
+                <button
+                  className="btn"
+                  onClick={() => {
+                    if (!newKeyword.trim()) return;
+                    void addKeyword(activeItem.assetId, newKeyword.trim());
+                    setNewKeyword("");
+                  }}
+                >
+                  <Tag size={13} />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+      )}
+      {/* Safe Remove / Delete Rejected Confirmation Modal */}
+      {deleteDialog && (
+        <div
+          className="modal-backdrop"
+          onClick={() => !deletingBusy && setDeleteDialog(null)}
+        >
+          <div
+            className="modal-card"
+            style={{ width: 410 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <span>
+                {deleteDialog.mode === "rejected"
+                  ? `Delete Rejected Photos (${deleteDialog.count})`
+                  : `Remove Selected Photos (${deleteDialog.count})`}
+              </span>
+              <button
+                className="btn"
+                style={{ padding: 4 }}
+                onClick={() => setDeleteDialog(null)}
+                disabled={deletingBusy}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ padding: "12px 0", fontSize: 12, color: "var(--text-1)", lineHeight: 1.5 }}>
+              <p style={{ margin: "0 0 12px" }}>
+                By default, photos are only removed from this catalog — your original RAW/JPEG files on disk remain completely untouched.
+              </p>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  background: deleteFromDisk ? "rgba(239,68,68,0.14)" : "rgba(255,255,255,0.04)",
+                  border: deleteFromDisk ? "1px solid rgba(239,68,68,0.45)" : "1px solid var(--border)",
+                  cursor: "pointer",
+                  fontSize: 12,
+                  color: deleteFromDisk ? "#fca5a5" : "var(--text-1)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={deleteFromDisk}
+                  onChange={(e) => setDeleteFromDisk(e.target.checked)}
+                />
+                <span>Also permanently delete original file(s) from disk</span>
+              </label>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
+              <button
+                className="btn"
+                disabled={deletingBusy}
+                onClick={() => setDeleteDialog(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                style={deleteFromDisk ? { background: "#dc2626", borderColor: "#ef4444" } : undefined}
+                disabled={deletingBusy}
+                onClick={async () => {
+                  setDeletingBusy(true);
+                  try {
+                    if (deleteDialog.mode === "rejected") {
+                      await deleteRejectedItems(deleteFromDisk);
+                    } else {
+                      await removeItems(selectedIds, deleteFromDisk);
+                    }
+                    setDeleteDialog(null);
+                  } finally {
+                    setDeletingBusy(false);
+                  }
+                }}
+              >
+                {deletingBusy
+                  ? "Removing..."
+                  : deleteFromDisk
+                    ? "Delete from Disk"
+                    : "Remove from Catalog"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 23: Live Tethering (Watched Folder) Modal */}
+      {tetherModalOpen && (
+        <div className="modal-backdrop" onClick={() => setTetherModalOpen(false)}>
+          <div className="modal-card" style={{ width: 440, gap: 10 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3 style={{ margin: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 6 }}>
+                <Radio size={15} color={tetherStatus.active ? "#34d399" : "var(--accent)"} />
+                Live Tethering (Watched Folder)
+              </h3>
+              <button className="btn" style={{ padding: 4 }} onClick={() => setTetherModalOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-2)" }}>
+              Point to the folder where Sony Imaging Edge, Canon EOS Utility, Nikon NX Tether, or Fujifilm X Acquire saves shots.
+            </div>
+            <div>
+              <label className="label-sm">Watched Folder Path</label>
+              <input
+                className="input"
+                value={tetherFolder}
+                onChange={(e) => setTetherFolder(e.target.value)}
+                placeholder="C:\Users\...\Pictures\Tether"
+              />
+            </div>
+            <div>
+              <label className="label-sm">Auto-Apply Studio Preset (Optional)</label>
+              <select
+                className="select"
+                value={tetherPresetId}
+                onChange={(e) => setTetherPresetId(e.target.value)}
+              >
+                <option value="">None (As Shot)</option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    [{p.category}] {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={tetherAutoJump}
+                onChange={(e) => setTetherAutoJump(e.target.checked)}
+              />
+              Auto-jump to latest incoming shot immediately
+            </label>
+            {tetherStatus.active && (
+              <div
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 6,
+                  background: "rgba(16,185,129,0.12)",
+                  border: "1px solid rgba(16,185,129,0.35)",
+                  fontSize: 11.5,
+                  color: "#34d399",
+                }}
+              >
+                Live Watching: {tetherStatus.folder} · {tetherStatus.importedCount} shots imported
+                {tetherStatus.lastFile ? ` (Last: ${tetherStatus.lastFile})` : ""}
+              </div>
+            )}
+            {tetherError && <div style={{ fontSize: 11.5, color: "#f87171" }}>{tetherError}</div>}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              {tetherStatus.active ? (
+                <button
+                  className="btn"
+                  style={{ color: "#f87171" }}
+                  onClick={async () => {
+                    const st = await studioApi.stopTether();
+                    setTetherStatus(st);
+                  }}
+                >
+                  Stop Tethering
+                </button>
+              ) : (
+                <button
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    setTetherError(null);
+                    try {
+                      const st = await studioApi.startTether(
+                        tetherFolder,
+                        tetherPresetId || null,
+                        tetherAutoJump
+                      );
+                      setTetherStatus(st);
+                    } catch (err) {
+                      setTetherError(String(err));
+                    }
+                  }}
+                >
+                  Start Live Tether
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 23: Client Proofing Web Gallery Modal */}
+      {galleryModalOpen && (
+        <div className="modal-backdrop" onClick={() => setGalleryModalOpen(false)}>
+          <div className="modal-card" style={{ width: 500, gap: 10 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3 style={{ margin: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 6 }}>
+                <Share2 size={15} color="var(--accent)" /> Client Proofing Web Gallery
+              </h3>
+              <button className="btn" style={{ padding: 4 }} onClick={() => setGalleryModalOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-2)" }}>
+              Create a mobile-friendly proofing link for {selectedIds.length > 0 ? `${selectedIds.length} selected photo(s)` : `all ${items.length} visible photo(s)`}. Client ♥ Picks, ★ Stars &amp; Retouch Notes sync straight back into your Catalog.
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 120px", gap: 8 }}>
+              <div>
+                <label className="label-sm">Gallery Title</label>
+                <input
+                  className="input"
+                  value={galleryTitle}
+                  onChange={(e) => setGalleryTitle(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="label-sm">PIN (Optional)</label>
+                <input
+                  className="input"
+                  value={galleryPin}
+                  onChange={(e) => setGalleryPin(e.target.value)}
+                  placeholder="e.g. 1234"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="label-sm">Proofing Watermark Text</label>
+              <input
+                className="input"
+                value={galleryWatermark}
+                onChange={(e) => setGalleryWatermark(e.target.value)}
+              />
+            </div>
+            <button
+              className="btn btn-primary"
+              style={{ justifyContent: "center" }}
+              disabled={items.length === 0}
+              onClick={async () => {
+                const targetIds = selectedIds.length > 0 ? selectedIds : items.map((i) => i.id);
+                const created = await studioApi.createGallery({
+                  title: galleryTitle,
+                  itemIds: targetIds,
+                  pin: galleryPin,
+                  watermarkText: galleryWatermark,
+                });
+                setGalleries((prev) => [created, ...prev]);
+              }}
+            >
+              Generate Client Proofing Link
+            </button>
+
+            {galleries.length > 0 && (
+              <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8, maxHeight: 200, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+                {galleries.map((g) => {
+                  const url = studioApi.galleryPublicUrl(g.token);
+                  return (
+                    <div
+                      key={g.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "rgba(255,255,255,0.04)",
+                        border: "1px solid var(--border)",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 600 }}>
+                          {g.title} ({g.itemCount} photos{g.hasPin ? " · PIN" : ""})
+                        </div>
+                        <div style={{ fontSize: 10, color: "var(--text-2)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {url}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <button
+                          className="btn"
+                          style={{ fontSize: 10.5, padding: "3px 7px" }}
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(url);
+                            setGalleryCopied(g.id);
+                            setTimeout(() => setGalleryCopied(null), 1800);
+                          }}
+                        >
+                          {galleryCopied === g.id ? "Copied!" : "Copy"}
+                        </button>
+                        <a
+                          className="btn"
+                          style={{ fontSize: 10.5, padding: "3px 7px", textDecoration: "none" }}
+                          href={url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open
+                        </a>
+                        <button
+                          className="btn"
+                          style={{ fontSize: 10.5, padding: "3px 6px", color: "#f87171" }}
+                          onClick={async () => {
+                            await studioApi.deleteGallery(g.id);
+                            setGalleries((prev) => prev.filter((x) => x.id !== g.id));
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <AiBatchMatchModal
+        open={aiMatchModalOpen}
+        onClose={() => setAiMatchModalOpen(false)}
+        anchorItem={items.find((it) => it.id === activeId) ?? items[0] ?? null}
+        targetItems={(() => {
+          const anchor = items.find((it) => it.id === activeId) ?? items[0] ?? null;
+          if (!anchor) return [];
+          const selectedTargets = visibleItems.filter(
+            (it) => it.id !== anchor.id && selectedIds.includes(it.id)
+          );
+          return selectedTargets.length > 0
+            ? selectedTargets
+            : visibleItems.filter((it) => it.id !== anchor.id);
+        })()}
+      />
+
+      <PhotoContextMenu
+        menu={ctxMenu}
+        surface="library"
+        onClose={() => setCtxMenu(null)}
+      />
+    </div>
+  );
+};

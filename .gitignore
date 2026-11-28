@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Builds
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Local caches & catalogs
+.lumina_cache/
+*.lumina_catalog.db
+*.lumina_catalog.db-wal
+*.lumina_catalog.db-shm
+.env
+
+# Installer & PyInstaller outputs (upload Setup.exe via GitHub Releases)
+installer/build/
+installer/dist/
+installer/output/
+*.spec.bak
+
+# Local AI model weights & runtime data
+/models/
+*.onnx
+*.bin
+.amezi_lumina/
+*.egg-info/

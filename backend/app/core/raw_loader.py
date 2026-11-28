@@ -1,0 +1,573 @@
+"""16-bit RAW & Standard Image Loader, EXIF Extractor, 16-bit PNG Proxy & RGBA16F Buffer Cache."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import threading
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import cv2
+import exifread
+import numpy as np
+from PIL import Image, ImageCms, ImageOps
+
+from app.core.camera_profiles import (
+    _extract_embedded_raw_preview,
+    align_embedded_to_raw,
+    apply_camera_profile,
+)
+from app.core.recipe import RawSettings
+
+try:
+    import rawpy
+except ImportError:  # pragma: no cover
+    rawpy = None
+
+RAW_EXTENSIONS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef"}
+STANDARD_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
+SUPPORTED_EXTENSIONS = RAW_EXTENSIONS | STANDARD_EXTENSIONS
+
+
+def is_supported_image(path: Path) -> bool:
+    return path.suffix.lower() in SUPPORTED_EXTENSIONS
+
+
+def is_raw_file(path: Path) -> bool:
+    return path.suffix.lower() in RAW_EXTENSIONS
+
+
+def compute_file_hash(path: Path) -> str:
+    """Fast content fingerprint using file size + first/last 64KB."""
+    stat = path.stat()
+    h = hashlib.sha256()
+    h.update(str(stat.st_size).encode("utf-8"))
+    with path.open("rb") as f:
+        h.update(f.read(65536))
+        if stat.st_size > 65536:
+            f.seek(max(0, stat.st_size - 65536))
+            h.update(f.read(65536))
+    return h.hexdigest()[:24]
+
+
+def extract_exif(path: Path) -> dict[str, Any]:
+    """Extract common Lightroom-style EXIF metadata from RAW or JPEG files."""
+    meta: dict[str, Any] = {
+        "capture_time": None,
+        "camera_model": None,
+        "lens_model": None,
+        "iso": None,
+        "shutter": None,
+        "aperture": None,
+        "focal_length": None,
+    }
+    try:
+        with path.open("rb") as f:
+            tags = exifread.process_file(f, details=False)
+        if "EXIF DateTimeOriginal" in tags:
+            meta["capture_time"] = str(tags["EXIF DateTimeOriginal"])
+        if "Image Model" in tags:
+            meta["camera_model"] = str(tags["Image Model"]).strip()
+        if "EXIF LensModel" in tags:
+            meta["lens_model"] = str(tags["EXIF LensModel"]).strip()
+        if "EXIF ISOSpeedRatings" in tags:
+            try:
+                meta["iso"] = int(str(tags["EXIF ISOSpeedRatings"]).split()[0])
+            except ValueError:
+                pass
+        if "EXIF ExposureTime" in tags:
+            meta["shutter"] = str(tags["EXIF ExposureTime"])
+        if "EXIF FNumber" in tags:
+            val = tags["EXIF FNumber"].values[0]
+            if getattr(val, "den", 0):
+                meta["aperture"] = round(val.num / val.den, 1)
+        if "EXIF FocalLength" in tags:
+            val = tags["EXIF FocalLength"].values[0]
+            if getattr(val, "den", 0):
+                meta["focal_length"] = round(val.num / val.den, 1)
+    except Exception:
+        pass
+    return meta
+
+
+def load_raw_linear_scene(
+    path: Path,
+    max_edge: int | None = None,
+    raw_settings: RawSettings | None = None,
+) -> np.ndarray:
+    """
+    True Scene-Referred Linear RAW decoder (Lightroom Process v6 style):
+    Uses gamma=(1.0, 1.0) and bright=0.25 (-2 EV inside LibRaw) then multiplies by 4.0 in float32,
+    preserving +2 full stops of unclipped highlight headroom [0.0 .. 4.0] for true RAW recovery!
+    """
+    if rawpy is None:
+        raise RuntimeError("rawpy is not installed; cannot decode RAW files.")
+    rs = raw_settings or RawSettings()
+    hl_map = {
+        "clip": rawpy.HighlightMode.Clip,
+        "blend": rawpy.HighlightMode.Blend,
+        "rebuild": rawpy.HighlightMode.ReconstructDefault,
+    }
+    fbdd = rawpy.FBDDNoiseReductionMode.Light if rs.hotPixelClean else rawpy.FBDDNoiseReductionMode.Off
+    with rawpy.imread(str(path)) as raw:
+        # Phase 31: Use LibRaw half_size=True for fast preview decodes when sensor is >= 2x max_edge
+        # (3-4x faster RAW preview with zero quality loss at 1600px; full-res export keeps full AHD!)
+        use_half = False
+        if max_edge is not None:
+            try:
+                raw_long = max(int(raw.sizes.width), int(raw.sizes.height))
+                if raw_long >= int(max_edge) * 2:
+                    use_half = True
+            except Exception:
+                use_half = False
+        rgb16 = raw.postprocess(
+            demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+            half_size=use_half,
+            output_bps=16,
+            use_camera_wb=True,
+            no_auto_bright=True,
+            bright=0.25,
+            highlight_mode=hl_map.get(rs.highlightMode, rawpy.HighlightMode.ReconstructDefault),
+            fbdd_noise_reduction=fbdd,
+            median_filter_passes=1 if rs.hotPixelClean else 0,
+            chromatic_aberration=(1.0, 1.0) if not rs.chromaticAberration else None,
+            output_color=rawpy.ColorSpace.sRGB,
+            gamma=(1.0, 1.0),
+        )
+    # Restore true linear scene exposure: [0.0 .. 4.0] with +2 stops unclipped highlight headroom!
+    img = (rgb16.astype(np.float32) / 65535.0) * 4.0
+
+    # Match baseline linear exposure gain to camera's embedded JPEG mid-tone (scalar only — zero clipping!)
+    embedded = _extract_embedded_raw_preview(path)
+    if embedded is not None:
+        aligned = align_embedded_to_raw(np.clip(img, 0.0, 1.0), embedded)
+        ref_lin = np.power(np.clip(aligned, 0.0, 1.0), 2.2)
+        src_med = float(np.median(img))
+        ref_med = float(np.median(ref_lin))
+        if src_med > 1e-3 and ref_med > 1e-3:
+            gain = float(np.clip(ref_med / src_med, 0.5, 3.0))
+            img = img * gain
+
+    if max_edge is not None:
+        h, w = img.shape[:2]
+        long_edge = max(h, w)
+        if long_edge > max_edge:
+            scale = max_edge / float(long_edge)
+            interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
+            img = cv2.resize(
+                img,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=interp,
+            )
+    return np.maximum(img, 0.0)
+
+
+# Exact 16-bit float32 linear color-space conversion matrices to Linear sRGB (D65)
+# (Bradford chromatic adaptation applied for D50 spaces like ProPhoto RGB / ROMM RGB)
+_M_PROPHOTO_TO_SRGB = np.array(
+    [
+        [2.0343675, -0.7276345, -0.3067330],
+        [-0.2288272, 1.2317522, -0.0029250],
+        [-0.0085697, -0.1532735, 1.1618432],
+    ],
+    dtype=np.float32,
+)
+_M_ADOBE_RGB_TO_SRGB = np.array(
+    [
+        [1.3983557, -0.3983557, 0.0000000],
+        [0.0000000, 1.0000000, 0.0000000],
+        [0.0000000, -0.0429383, 1.0429383],
+    ],
+    dtype=np.float32,
+)
+_M_DISPLAY_P3_TO_SRGB = np.array(
+    [
+        [1.2249401, -0.2249401, 0.0000000],
+        [-0.0420569, 1.0420569, 0.0000000],
+        [-0.0196376, -0.0786361, 1.0982737],
+    ],
+    dtype=np.float32,
+)
+
+
+def _linear_to_srgb_f32(lin: np.ndarray) -> np.ndarray:
+    lin_c = np.clip(lin, 0.0, 1.0)
+    return np.where(
+        lin_c <= 0.0031308,
+        12.92 * lin_c,
+        1.055 * np.power(np.maximum(lin_c, 0.0031308), 1.0 / 2.4) - 0.055,
+    ).astype(np.float32)
+
+
+def _srgb_to_linear_f32(srgb: np.ndarray) -> np.ndarray:
+    s = np.clip(srgb, 0.0, 1.0)
+    return np.where(
+        s <= 0.04045,
+        s / 12.92,
+        np.power((s + 0.055) / 1.055, 2.4),
+    ).astype(np.float32)
+
+
+def convert_icc_to_srgb_float32(img: np.ndarray, icc_bytes: bytes | None) -> np.ndarray:
+    """
+    Convert an RGB float32 [0..1] image from its embedded ICC profile to sRGB.
+    Uses exact analytical 16-bit float32 math (zero 8-bit banding!) for ProPhoto RGB /
+    ROMM RGB, Adobe RGB (1998), and Display P3, with LittleCMS fallback for custom ICCs.
+    """
+    if not icc_bytes:
+        return img
+    try:
+        prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+        desc = (
+            f"{ImageCms.getProfileDescription(prof) or ''} "
+            f"{ImageCms.getProfileName(prof) or ''}"
+        ).lower()
+    except Exception:
+        return img
+
+    # Fast-path: already sRGB
+    if "srgb" in desc and not any(k in desc for k in ("prophoto", "romm", "adobe", "p3", "2020")):
+        return img
+
+    # 1. ProPhoto RGB / ROMM RGB (Lightroom & Photoshop default 16-bit TIFF edit space)
+    if "prophoto" in desc or "romm" in desc:
+        c = np.clip(img, 0.0, 1.0)
+        et = 16.0 / 512.0
+        lin_pp = np.where(c < et, c / 16.0, np.power(np.maximum(c, 0.0), 1.8)).astype(np.float32)
+        lin_srgb = lin_pp @ _M_PROPHOTO_TO_SRGB.T
+        return _linear_to_srgb_f32(lin_srgb)
+
+    # 2. Adobe RGB (1998)
+    if "adobe rgb" in desc or "adobergb" in desc:
+        c = np.clip(img, 0.0, 1.0)
+        lin_ar = np.power(c, 563.0 / 256.0).astype(np.float32)
+        lin_srgb = lin_ar @ _M_ADOBE_RGB_TO_SRGB.T
+        return _linear_to_srgb_f32(lin_srgb)
+
+    # 3. Display P3 / DCI-P3 (Apple / macOS / iPhone wide gamut)
+    if "display p3" in desc or "dci-p3" in desc or " p3" in desc:
+        lin_p3 = _srgb_to_linear_f32(img)
+        lin_srgb = lin_p3 @ _M_DISPLAY_P3_TO_SRGB.T
+        return _linear_to_srgb_f32(lin_srgb)
+
+    # 4. Generic / custom ICC profile fallback via LittleCMS (Pillow ImageCms)
+    try:
+        srgb_prof = ImageCms.createProfile("sRGB")
+        u8 = np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        pil_in = Image.fromarray(u8, mode="RGB")
+        pil_out = ImageCms.profileToProfile(
+            pil_in,
+            prof,
+            srgb_prof,
+            renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
+            outputMode="RGB",
+        )
+        if pil_out is not None:
+            return np.asarray(pil_out, dtype=np.float32) / 255.0
+    except Exception:
+        pass
+    return img
+
+
+def load_image_float32(
+    path: Path,
+    max_edge: int | None = None,
+    raw_settings: RawSettings | None = None,
+) -> np.ndarray:
+    """
+    Decode RAW (16-bit via rawpy with Highlight Reconstruction & CA/Hot-Pixel Clean)
+    or standard/16-bit PNG/TIFF image into ICC-managed sRGB float32 array in [0.0, 1.0].
+    """
+    ext = path.suffix.lower()
+    if ext in RAW_EXTENSIONS:
+        if rawpy is None:
+            raise RuntimeError("rawpy is not installed; cannot decode RAW files.")
+        rs = raw_settings or RawSettings()
+        hl_map = {
+            "clip": rawpy.HighlightMode.Clip,
+            "blend": rawpy.HighlightMode.Blend,
+            "rebuild": rawpy.HighlightMode.ReconstructDefault,
+        }
+        fbdd = rawpy.FBDDNoiseReductionMode.Light if rs.hotPixelClean else rawpy.FBDDNoiseReductionMode.Off
+        with rawpy.imread(str(path)) as raw:
+            rgb16 = raw.postprocess(
+                demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+                output_bps=16,
+                use_camera_wb=True,
+                no_auto_bright=True,
+                highlight_mode=hl_map.get(rs.highlightMode, rawpy.HighlightMode.Blend),
+                fbdd_noise_reduction=fbdd,
+                median_filter_passes=1 if rs.hotPixelClean else 0,
+                chromatic_aberration=(1.0, 1.0) if not rs.chromaticAberration else None,
+                output_color=rawpy.ColorSpace.sRGB,
+                gamma=(2.222, 4.5),
+            )
+        img = rgb16.astype(np.float32) / 65535.0
+    else:
+        # Read embedded ICC profile lazily from header (<1ms) so 16-bit TIFF/PNG/JPEG wide-gamut
+        # files (ProPhoto RGB, Adobe RGB, Display P3) are accurately color-managed into sRGB!
+        icc_bytes: bytes | None = None
+        try:
+            with Image.open(path) as hdr_img:
+                icc_bytes = hdr_img.info.get("icc_profile")
+        except Exception:
+            icc_bytes = None
+
+        # Use OpenCV IMREAD_UNCHANGED first to preserve 16-bit PNG / TIFF proxies!
+        cv_img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if cv_img is not None and cv_img.dtype == np.uint16:
+            if cv_img.ndim == 2:
+                cv_img = np.stack([cv_img, cv_img, cv_img], axis=-1)
+            elif cv_img.shape[2] == 4:
+                cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGRA2RGB)
+            else:
+                cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
+            img = cv_img.astype(np.float32) / 65535.0
+            if icc_bytes:
+                img = convert_icc_to_srgb_float32(img, icc_bytes)
+        else:
+            with Image.open(path) as pil_img:
+                if icc_bytes is None:
+                    icc_bytes = pil_img.info.get("icc_profile")
+                pil_img = ImageOps.exif_transpose(pil_img)
+                rgb8 = pil_img.convert("RGB")
+                img = np.asarray(rgb8, dtype=np.float32) / 255.0
+            if icc_bytes:
+                img = convert_icc_to_srgb_float32(img, icc_bytes)
+
+    if max_edge is not None:
+        h, w = img.shape[:2]
+        long_edge = max(h, w)
+        if long_edge > max_edge:
+            scale = max_edge / float(long_edge)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return np.clip(img, 0.0, 1.0)
+
+
+def _save_proxy16_png(arr_f32: np.ndarray, out_path: Path, max_dim: int = 2048) -> tuple[int, int]:
+    h, w = arr_f32.shape[:2]
+    if max(h, w) > max_dim:
+        scale = max_dim / float(max(h, w))
+        resized = cv2.resize(
+            arr_f32,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        resized = arr_f32
+    u16_bgr = cv2.cvtColor(np.clip(resized * 65535.0, 0, 65535).astype(np.uint16), cv2.COLOR_RGB2BGR)
+    cv2.imwrite(str(out_path), u16_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    return resized.shape[1], resized.shape[0]
+
+
+def _save_fast_jpeg(arr_f32: np.ndarray, out_path: Path, max_dim: int, quality: int = 90) -> tuple[int, int]:
+    h, w = arr_f32.shape[:2]
+    if max(h, w) > max_dim:
+        scale = max_dim / float(max(h, w))
+        resized = cv2.resize(
+            arr_f32,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        resized = arr_f32
+    u8 = np.clip(resized * 255.0, 0, 255).astype(np.uint8)
+    Image.fromarray(u8, mode="RGB").save(out_path, format="JPEG", quality=quality, subsampling=0)
+    return resized.shape[1], resized.shape[0]
+
+
+def ensure_proxy_and_thumbnail(
+    src_path: Path,
+    cache_dir: Path,
+    file_hash: str,
+    proxy_edge: int = 2048,
+    thumb_edge: int = 320,
+    raw_settings: RawSettings | None = None,
+    force_redecode: bool = False,
+) -> tuple[Path, Path, int, int]:
+    """
+    Phase 31: Generate ultra-fast 8-bit JPEG display proxy (~250 KB vs 15 MB 16-bit PNG)
+    and 320px JPEG thumbnail. For RAW files, extracts the camera's embedded JPEG directly
+    (~20ms per RAW, 10-15x faster import!) with full RAW demosaic fallback only if needed.
+    Returns (proxy_path, thumb_path, orig_width, orig_height).
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    proxy8_path = cache_dir / f"{file_hash}_proxy8.jpg"
+    thumb_path = cache_dir / f"{file_hash}_thumb.jpg"
+
+    if not force_redecode and proxy8_path.exists() and thumb_path.exists():
+        with Image.open(proxy8_path) as p:
+            w, h = p.size
+        return proxy8_path, thumb_path, w, h
+
+    orig_w = 0
+    orig_h = 0
+    proxy_source: np.ndarray | None = None
+
+    if is_raw_file(src_path):
+        # Fast path: extract camera's embedded JPEG preview (~15ms, zero LibRaw demosaic!)
+        embedded = _extract_embedded_raw_preview(src_path)
+        if embedded is not None and embedded.size > 0:
+            proxy_source = embedded
+            orig_h, orig_w = embedded.shape[:2]
+            if rawpy is not None:
+                try:
+                    with rawpy.imread(str(src_path)) as raw:
+                        orig_w = int(raw.sizes.width) or orig_w
+                        orig_h = int(raw.sizes.height) or orig_h
+                except Exception:
+                    pass
+
+    if proxy_source is None:
+        full_img = load_image_float32(src_path, max_edge=None, raw_settings=raw_settings)
+        orig_h, orig_w = full_img.shape[:2]
+        proxy_source = full_img
+
+    _save_fast_jpeg(proxy_source, proxy8_path, max_dim=proxy_edge, quality=90)
+    _save_fast_jpeg(proxy_source, thumb_path, max_dim=thumb_edge, quality=86)
+
+    return proxy8_path, thumb_path, orig_w, orig_h
+
+
+_PROXY16_CACHE_LOCK = threading.Lock()
+_PROXY16_MAX_ITEMS = 12
+_PROXY16_RAM_CACHE: OrderedDict[tuple[str, int, str], tuple[int, int, bytes, str]] = OrderedDict()
+_PROXY16_STATS = {"hits": 0, "misses": 0}
+
+
+def get_proxy_cache_stats(cache_dir: Path) -> dict[str, Any]:
+    """Return live RAM LRU & disk proxy cache statistics."""
+    with _PROXY16_CACHE_LOCK:
+        ram_items = len(_PROXY16_RAM_CACHE)
+        ram_bytes = sum(len(v[2]) for v in _PROXY16_RAM_CACHE.values())
+        hits = int(_PROXY16_STATS["hits"])
+        misses = int(_PROXY16_STATS["misses"])
+
+    disk_files = 0
+    disk_bytes = 0
+    if cache_dir.exists():
+        for p in cache_dir.iterdir():
+            if p.is_file():
+                disk_files += 1
+                try:
+                    disk_bytes += p.stat().st_size
+                except OSError:
+                    pass
+
+    total_req = hits + misses
+    hit_rate = round((hits / total_req) * 100.0, 1) if total_req > 0 else 0.0
+    return {
+        "ramItems": ram_items,
+        "ramMaxItems": _PROXY16_MAX_ITEMS,
+        "ramMb": round(ram_bytes / (1024 * 1024), 2),
+        "ramHits": hits,
+        "ramMisses": misses,
+        "hitRatePct": hit_rate,
+        "diskFiles": disk_files,
+        "diskMb": round(disk_bytes / (1024 * 1024), 2),
+    }
+
+
+def clear_proxy_cache(cache_dir: Path, *, clear_disk: bool = False) -> dict[str, Any]:
+    """Clear RAM LRU proxy16 cache and optionally remove cached linear16/proxy16 disk files."""
+    with _PROXY16_CACHE_LOCK:
+        cleared_ram = len(_PROXY16_RAM_CACHE)
+        _PROXY16_RAM_CACHE.clear()
+        _PROXY16_STATS["hits"] = 0
+        _PROXY16_STATS["misses"] = 0
+
+    cleared_disk = 0
+    if clear_disk and cache_dir.exists():
+        for p in list(cache_dir.iterdir()):
+            if p.is_file() and (p.name.endswith("_linear16.npy") or p.name.endswith("_proxy16.png")):
+                try:
+                    p.unlink()
+                    cleared_disk += 1
+                except OSError:
+                    pass
+
+    stats = get_proxy_cache_stats(cache_dir)
+    stats["clearedRamItems"] = cleared_ram
+    stats["clearedDiskFiles"] = cleared_disk
+    return stats
+
+
+def load_proxy16_rgba_float16(
+    src_path: Path,
+    cache_dir: Path,
+    file_hash: str,
+    raw_settings: RawSettings | None = None,
+    max_edge: int = 2048,
+    force_redecode: bool = False,
+) -> tuple[int, int, bytes, str]:
+    """
+    For RAW files: returns TRUE UNCLIPPED Scene-Referred Linear float16 RGBA [0.0 .. 4.0+]
+    cached in RAM LRU (12 items) + disk {file_hash}_linear16.npy so WebGL2 Develop switching is instant!
+    For standard images: returns sRGB float16 RGBA [0.0 .. 1.0].
+    Returns (width, height, rgba_float16_bytes, encoding: "linear" | "srgb").
+    """
+    profile_key = (
+        f"{raw_settings.highlightMode}:{int(raw_settings.chromaticAberration)}:{int(raw_settings.hotPixelClean)}"
+        if raw_settings is not None
+        else "default"
+    )
+    cache_key = (file_hash, int(max_edge), profile_key)
+
+    if not force_redecode:
+        with _PROXY16_CACHE_LOCK:
+            cached = _PROXY16_RAM_CACHE.get(cache_key)
+            if cached is not None:
+                _PROXY16_RAM_CACHE.move_to_end(cache_key)
+                _PROXY16_STATS["hits"] += 1
+                return cached
+            _PROXY16_STATS["misses"] += 1
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if is_raw_file(src_path):
+        # Phase 34: Separate disk cache for HD zoom (>2048px) vs standard Fit proxy so 100% zoom is razor-sharp!
+        lin_cache = cache_dir / (f"{file_hash}_linear16_{int(max_edge)}.npy" if max_edge > 2048 else f"{file_hash}_linear16.npy")
+        img_f32: np.ndarray | None = None
+        if not force_redecode and lin_cache.exists():
+            loaded = np.load(lin_cache).astype(np.float32)
+            # Only reuse cached array if it meets requested resolution (prevents old 1600px cache from softening 2048px!)
+            if max(loaded.shape[:2]) >= int(max_edge) - 8:
+                img_f32 = loaded
+        if img_f32 is None:
+            img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
+            np.save(lin_cache, img_f32.astype(np.float16))
+        h, w = img_f32.shape[:2]
+        if max(h, w) > max_edge:
+            scale = max_edge / float(max(h, w))
+            interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
+            img_f32 = cv2.resize(
+                img_f32,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=interp,
+            )
+            h, w = img_f32.shape[:2]
+        rgba = np.ones((h, w, 4), dtype=np.float16)
+        rgba[..., :3] = np.clip(img_f32, 0.0, 65000.0).astype(np.float16)
+        result = (w, h, rgba.tobytes(), "linear")
+    else:
+        # Phase 31: Load directly from source file (or cached proxy8) without bloated 16-bit PNGs
+        load_src = src_path if src_path.exists() else (cache_dir / f"{file_hash}_proxy8.jpg")
+        if not load_src.exists():
+            proxy_p, _, _, _ = ensure_proxy_and_thumbnail(src_path, cache_dir, file_hash, raw_settings=raw_settings)
+            load_src = proxy_p
+        img_f32 = load_image_float32(load_src, max_edge=max_edge)
+        h, w = img_f32.shape[:2]
+        rgba = np.ones((h, w, 4), dtype=np.float16)
+        rgba[..., :3] = img_f32.astype(np.float16)
+        result = (w, h, rgba.tobytes(), "srgb")
+
+    with _PROXY16_CACHE_LOCK:
+        _PROXY16_RAM_CACHE[cache_key] = result
+        _PROXY16_RAM_CACHE.move_to_end(cache_key)
+        while len(_PROXY16_RAM_CACHE) > _PROXY16_MAX_ITEMS:
+            _PROXY16_RAM_CACHE.popitem(last=False)
+
+    return result

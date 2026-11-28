@@ -1,0 +1,7153 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Bandage,
+  ChevronDown,
+  ChevronRight,
+  ClipboardCopy,
+  ClipboardPaste,
+  Copy,
+  Columns2,
+  Crop,
+  Eye,
+  History,
+  Layers,
+  MoveHorizontal,
+  Pipette,
+  Redo2,
+  RefreshCw,
+  Save,
+  Sparkles,
+  SplitSquareHorizontal,
+  Undo2,
+  Upload,
+} from "lucide-react";
+import { studioApi } from "../api/client";
+import { AiBatchMatchModal } from "../components/AiBatchMatchModal";
+import { ColorGradingPanel } from "../components/ColorGradingPanel";
+import {
+  CropFloatingToolbar,
+  CropFrameOverlay,
+  fitBoxToAspect,
+  type CropGuide,
+  type CropRect,
+} from "../components/CropOverlay";
+import { Filmstrip } from "../components/Filmstrip";
+import { FlarePinOverlay } from "../components/FlarePinOverlay";
+import { Histogram } from "../components/Histogram";
+import { MaskCanvasOverlay } from "../components/MaskCanvasOverlay";
+import { MaskingPanel } from "../components/MaskingPanel";
+import { PhotoContextMenu, type PhotoContextMenuState } from "../components/PhotoContextMenu";
+import { ResizeHandle } from "../components/ResizeHandle";
+import { loadStudioSession, saveStudioSessionPatch } from "../utils/sessionStorage";
+import { SpotHealOverlay } from "../components/SpotHealOverlay";
+import { SpotHealPanel } from "../components/SpotHealPanel";
+import { ToneCurveEditor } from "../components/ToneCurveEditor";
+import { computePortraitAutoTone } from "../engine/autoTone";
+import { packMasksToRgba } from "../engine/maskRasterizer";
+import { blendPresetSafely } from "../engine/presetBlend";
+import { WebGLDevelopEngine } from "../engine/webglDevelop";
+import { useZoomPan } from "../hooks/useZoomPan";
+import { useHistoryStore } from "../stores/historyStore";
+import { useLayoutStore } from "../stores/layoutStore";
+import { useStudioStore } from "../stores/studioStore";
+import {
+  defaultAiDenoise,
+  defaultBackdropReplace,
+  defaultBodyReshape,
+  defaultCalibration,
+  defaultColorTransfer,
+  defaultEffects,
+  defaultFaceReshape,
+  defaultLensBlur,
+  defaultLensTransform,
+  defaultMakeup,
+  defaultMaskAdjustments,
+  defaultRawSettings,
+  defaultRecipe,
+  defaultRelighting,
+  defaultSkyReplace,
+  type AiDenoiseSettings,
+  type BackdropReplaceSettings,
+  type BodyReshapeSettings,
+  type CalibrationSettings,
+  type CameraProfileEntry,
+  type LensBlurSettings,
+  type MakeupSettings,
+  type RelightingSettings,
+  type SkyReplaceSettings,
+  type ColorTransferSettings,
+  type EditRecipe,
+  type EffectsSettings,
+  type FaceReshapeSettings,
+  type HealSpot,
+  type HSLChannels,
+  type LensTransformSettings,
+  type LocalMaskLayer,
+  type PointColorSwatch,
+  type PresetItem,
+  type RawSettings,
+  type SnapshotItem,
+} from "../types/studio";
+
+interface SliderProps {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  defaultValue?: number;
+  gradientClass?: string;
+  formatValue?: (val: number) => string;
+  onChange: (val: number) => void;
+  onCommit: (valOverride?: number) => void;
+}
+
+const SliderControl: React.FC<SliderProps> = ({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  defaultValue = 0,
+  gradientClass,
+  formatValue,
+  onChange,
+  onCommit,
+}) => {
+  const isModified = Math.abs(value - defaultValue) > 1e-4;
+  const displayVal = formatValue
+    ? formatValue(value)
+    : step < 1
+      ? value.toFixed(2)
+      : String(Math.round(value));
+  return (
+    <div className="slider-row">
+      <div
+        className="slider-header"
+        title="Double-click to reset"
+        style={{ cursor: "pointer", userSelect: "none" }}
+        onDoubleClick={() => {
+          onChange(defaultValue);
+          onCommit(defaultValue);
+        }}
+      >
+        <span style={{ color: isModified ? "var(--text-0)" : undefined }}>{label}</span>
+        <span style={{ color: isModified ? "var(--accent)" : undefined, fontWeight: isModified ? 600 : 400 }}>
+          {displayVal}
+        </span>
+      </div>
+      <div className="slider-track-wrap">
+        {min < 0 && max > 0 && <span className="slider-center-tick" />}
+        <input
+          type="range"
+          className={gradientClass ? `lr-grad ${gradientClass}` : undefined}
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          onChange={(e) => onChange(Number(e.target.value))}
+          onMouseUp={() => onCommit()}
+          onTouchEnd={() => onCommit()}
+          onDoubleClick={() => {
+            onChange(defaultValue);
+            onCommit(defaultValue);
+          }}
+        />
+      </div>
+    </div>
+  );
+};
+
+interface CollapsiblePanelProps {
+  title: string;
+  defaultOpen?: boolean;
+  modified?: boolean;
+  rightSlot?: React.ReactNode;
+  onReset?: () => void;
+  children: React.ReactNode;
+}
+
+const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
+  title,
+  defaultOpen = true,
+  modified = false,
+  rightSlot,
+  onReset,
+  children,
+}) => {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="panel-section">
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <button className="accordion-header" onClick={() => setOpen((o) => !o)}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {title}
+            {modified && <span className="panel-modified-dot" title="Active adjustments in this panel" />}
+          </span>
+        </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {onReset && (
+            <button
+              className="btn"
+              style={{ padding: "1px 6px", fontSize: 10, color: "var(--text-2)" }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onReset();
+              }}
+              title={`Reset ${title} to defaults`}
+            >
+              Reset
+            </button>
+          )}
+          {rightSlot}
+        </div>
+      </div>
+      {open && <div style={{ marginTop: 8 }}>{children}</div>}
+    </div>
+  );
+};
+
+const WB_PRESETS: Record<RawSettings["wbPreset"], { temp: number; tint: number } | null> = {
+  as_shot: { temp: 0, tint: 0 },
+  daylight: { temp: 8, tint: 2 },
+  cloudy: { temp: 22, tint: 5 },
+  tungsten: { temp: -35, tint: -4 },
+  fluorescent: { temp: -12, tint: 18 },
+  custom: null,
+};
+
+const RAW_EXT_RE = /\.(cr2|cr3|nef|arw|dng|raf|orf|rw2|pef)$/i;
+
+const HSL_BANDS: { key: keyof HSLChannels; label: string; color: string }[] = [
+  { key: "red", label: "Red", color: "#ef4444" },
+  { key: "orange", label: "Orange", color: "#f97316" },
+  { key: "yellow", label: "Yellow", color: "#eab308" },
+  { key: "green", label: "Green", color: "#22c55e" },
+  { key: "aqua", label: "Aqua", color: "#06b6d4" },
+  { key: "blue", label: "Blue", color: "#3b82f6" },
+  { key: "purple", label: "Purple", color: "#a855f7" },
+  { key: "magenta", label: "Magenta", color: "#ec4899" },
+];
+
+export const DevelopView: React.FC = () => {
+  const {
+    leftWidth,
+    rightWidth,
+    filmstripHeight,
+    leftOpen,
+    rightOpen,
+    filmstripOpen,
+    setLeftWidth,
+    setRightWidth,
+    setFilmstripHeight,
+    toggleLeft,
+    toggleRight,
+    toggleFilmstrip,
+  } = useLayoutStore();
+
+  const {
+    items,
+    presets,
+    activeId,
+    selectedIds,
+    setActiveId,
+    toggleSelectId,
+    updateActiveRecipe,
+    createVirtualCopy,
+    syncSelectedFromActive,
+    savePreset,
+    importPresetFiles,
+    deletePreset,
+    copiedSettings,
+    setCopyModalOpen,
+    pasteSettingsToSelection,
+    pendingRefPhotoId,
+    clearPendingRefPhotoId,
+  } = useStudioStore();
+
+  const activeItem = items.find((i) => i.id === activeId) ?? null;
+  const recipe: EditRecipe = activeItem?.recipe ?? defaultRecipe();
+  const rawSettings: RawSettings = {
+    ...defaultRawSettings(),
+    ...(recipe.raw ?? {}),
+    profile:
+      !recipe.raw?.profile || recipe.raw.profile === "standard"
+        ? "camera_match"
+        : recipe.raw.profile,
+  };
+  const faceReshape: FaceReshapeSettings = recipe.faceReshape ?? defaultFaceReshape();
+  const bodyReshape: BodyReshapeSettings = { ...defaultBodyReshape(), ...(recipe.bodyReshape ?? {}) };
+  const backdropReplace: BackdropReplaceSettings = {
+    ...defaultBackdropReplace(),
+    ...(recipe.backdropReplace ?? {}),
+  };
+  const aiDenoise: AiDenoiseSettings = { ...defaultAiDenoise(), ...(recipe.aiDenoise ?? {}) };
+  const lensBlur: LensBlurSettings = { ...defaultLensBlur(), ...(recipe.lensBlur ?? {}) };
+  const makeup: MakeupSettings = { ...defaultMakeup(), ...(recipe.makeup ?? {}) };
+  const relighting: RelightingSettings = { ...defaultRelighting(), ...(recipe.relighting ?? {}) };
+  const skyReplace: SkyReplaceSettings = { ...defaultSkyReplace(), ...(recipe.skyReplace ?? {}) };
+  const skyInputRef = useRef<HTMLInputElement | null>(null);
+  const [aiMatchModalOpen, setAiMatchModalOpen] = useState(false);
+  const [skyLibrary, setSkyLibrary] = useState<{ filename: string; name: string; path: string }[]>([]);
+  const [skyModelInstalled, setSkyModelInstalled] = useState<boolean>(false);
+  const [skyModelDownloading, setSkyModelDownloading] = useState<boolean>(false);
+  const [lamaInstalled, setLamaInstalled] = useState<boolean>(false);
+  const [lamaDownloading, setLamaDownloading] = useState<boolean>(false);
+  const [modelDownloadErr, setModelDownloadErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    studioApi
+      .listSkies()
+      .then((res) => setSkyLibrary(res.skies))
+      .catch(() => {});
+    studioApi
+      .listModels()
+      .then((res) => {
+        const m = res.models.find((x) => x.id === "skyseg_u2net");
+        setSkyModelInstalled(Boolean(m?.installed));
+        const lm = res.models.find((x) => x.id === "lama_inpaint");
+        setLamaInstalled(Boolean(lm?.installed));
+      })
+      .catch(() => {});
+  }, []);
+  const [focusPickActive, setFocusPickActive] = useState(false);
+  const [lightPickActive, setLightPickActive] = useState(false);
+  const colorTransfer: ColorTransferSettings = recipe.colorTransfer ?? defaultColorTransfer();
+  const effects: EffectsSettings = { ...defaultEffects(), ...(recipe.effects ?? {}) };
+  const calibration: CalibrationSettings = { ...defaultCalibration(), ...(recipe.calibration ?? {}) };
+  const lensTransform: LensTransformSettings = {
+    ...defaultLensTransform(),
+    ...(recipe.lensTransform ?? {}),
+  };
+  const pointColors: PointColorSwatch[] = recipe.pointColor ?? [];
+  const refInputRef = useRef<HTMLInputElement | null>(null);
+  const backdropInputRef = useRef<HTMLInputElement | null>(null);
+  const dcpInputRef = useRef<HTMLInputElement | null>(null);
+  const [cameraProfiles, setCameraProfiles] = useState<CameraProfileEntry[]>([]);
+  const [detectedBrand, setDetectedBrand] = useState<string | null>(null);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const engineRef = useRef<WebGLDevelopEngine | null>(null);
+  const [histRev, setHistRev] = useState(0);
+  const [compareMode, setCompareMode] = useState<"off" | "split" | "side-by-side" | "before">("off");
+  const [holdBefore, setHoldBefore] = useState(false);
+  const [split, setSplit] = useState(0.5);
+  const splitDragRef = useRef(false);
+  const effectiveCompare: "off" | "split" | "side-by-side" | "before" = holdBefore ? "before" : compareMode;
+  const [is16BitActive, setIs16BitActive] = useState(false);
+  const [hdrFallbackReason, setHdrFallbackReason] = useState<string | null>(null);
+  const [rawLoading, setRawLoading] = useState(false);
+  const [rawDecodeRev, setRawDecodeRev] = useState(0);
+  const [eyedropperActive, setEyedropperActive] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiPreviewUrl, setAiPreviewUrl] = useState<string | null>(null);
+  const [aiBuffer16, setAiBuffer16] = useState<{
+    width: number;
+    height: number;
+    data: Uint16Array;
+    isLinear: boolean;
+  } | null>(null);
+  const [aiEngineLabel, setAiEngineLabel] = useState<string | null>(null);
+  const [autoAi, setAutoAi] = useState(true);
+  const [showMaskOverlay, setShowMaskOverlay] = useState(false);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiTimerRef = useRef<number | null>(null);
+  const [presetName, setPresetName] = useState("");
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [hslTab, setHslTab] = useState<"hue" | "saturation" | "luminance">("hue");
+  const [contentSize, setContentSize] = useState({ width: 0, height: 0 });
+  const sourceSizeRef = useRef({ width: 0, height: 0 });
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const beforePaneRef = useRef<HTMLDivElement | null>(null);
+
+  // Interactive Crop & Straighten Overlay state (R key)
+  const [cropMode, setCropMode] = useState(false);
+  const [cropDraft, setCropDraft] = useState<CropRect | null>(null);
+  const [cropGuide, setCropGuide] = useState<CropGuide>("thirds");
+  const CROP_GUIDES: CropGuide[] = ["thirds", "golden", "diagonals", "center", "none"];
+
+  // Local Masking & AI Selective Edit state (M key)
+  const [maskMode, setMaskMode] = useState(false);
+  const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
+  const [showMaskRedOverlay, setShowMaskRedOverlay] = useState(true);
+  const [maskOverlayMode, setMaskOverlayMode] = useState<"red" | "bw">("red");
+  const [brushRadius, setBrushRadius] = useState(0.055);
+  const [maskBrushMode, setMaskBrushMode] = useState<"off" | "add" | "subtract">("off");
+  const [aiMaskLoading, setAiMaskLoading] = useState<string | null>(null);
+  const [aiMaskRev, setAiMaskRev] = useState(0);
+  const aiMaskImagesRef = useRef<Record<string, HTMLImageElement>>({});
+  const recipeMasks: LocalMaskLayer[] = recipe.masks ?? [];
+  const activeMaskObj = recipeMasks.find((m) => m.id === activeMaskId) ?? null;
+
+  const loadAiMaskKind = (
+    photoId: string,
+    kind: "subject" | "background" | "skin" | "hair" | "clothing"
+  ) => {
+    const cacheKey = `${photoId}:${kind}`;
+    if (aiMaskImagesRef.current[cacheKey]?.complete) return;
+    setAiMaskLoading(kind);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.src = studioApi.aiMaskUrl(photoId, kind);
+    img.onload = () => {
+      aiMaskImagesRef.current[cacheKey] = img;
+      setAiMaskLoading((cur) => (cur === kind ? null : cur));
+      setAiMaskRev((r) => r + 1);
+    };
+    img.onerror = () => {
+      setAiMaskLoading((cur) => (cur === kind ? null : cur));
+    };
+  };
+
+  const handleAddMask = (type: LocalMaskLayer["type"]) => {
+    if (!activeItem) return;
+    const latest = getLatestRecipe();
+    const curMasks = latest.masks ?? [];
+    if (curMasks.length >= 8) return;
+
+    const labelMap: Record<LocalMaskLayer["type"], string> = {
+      radial: "Radial",
+      linear: "Linear",
+      brush: "Brush",
+      ai_subject: "AI Subject",
+      ai_background: "AI Background",
+      ai_skin: "AI Skin",
+      ai_hair: "AI Hair",
+      ai_clothing: "AI Clothing",
+    };
+    const newMask: LocalMaskLayer = {
+      id: `mask_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: `${labelMap[type]} ${curMasks.length + 1}`,
+      type,
+      enabled: true,
+      invert: false,
+      opacity: 1.0,
+      feather: type === "radial" ? 0.55 : type === "brush" ? 0.45 : 0.12,
+      radial: { cx: 0.5, cy: 0.45, rx: 0.25, ry: 0.3, angleDeg: 0 },
+      linear: { x0: 0.5, y0: 0.12, x1: 0.5, y1: 0.68 },
+      strokes: [],
+      adjustments: defaultMaskAdjustments(),
+    };
+
+    if (type === "ai_subject") loadAiMaskKind(activeItem.id, "subject");
+    else if (type === "ai_background") loadAiMaskKind(activeItem.id, "background");
+    else if (type === "ai_skin") loadAiMaskKind(activeItem.id, "skin");
+    else if (type === "ai_hair") loadAiMaskKind(activeItem.id, "hair");
+    else if (type === "ai_clothing") loadAiMaskKind(activeItem.id, "clothing");
+
+    setMaskMode(true);
+    setCropMode(false);
+    setEyedropperActive(false);
+    setActiveMaskId(newMask.id);
+    setMaskBrushMode(type === "brush" ? "add" : "off");
+    setShowMaskRedOverlay(true);
+    void updateActiveRecipe(
+      { ...latest, masks: [...curMasks, newMask] },
+      true,
+      `Add ${newMask.name}`
+    );
+  };
+
+  const handleUpdateMask = (next: LocalMaskLayer, commit: boolean) => {
+    const latest = getLatestRecipe();
+    const curMasks = latest.masks ?? [];
+    const updated = curMasks.map((m) => (m.id === next.id ? next : m));
+    void updateActiveRecipe(
+      { ...latest, masks: updated },
+      commit,
+      commit ? `Mask: ${next.name}` : undefined
+    );
+  };
+
+  const handleDeleteMask = (id: string) => {
+    const latest = getLatestRecipe();
+    const curMasks = latest.masks ?? [];
+    const removed = curMasks.find((m) => m.id === id);
+    const updated = curMasks.filter((m) => m.id !== id);
+    if (activeMaskId === id) {
+      setActiveMaskId(updated[0]?.id ?? null);
+    }
+    void updateActiveRecipe(
+      { ...latest, masks: updated },
+      true,
+      removed ? `Delete ${removed.name}` : "Delete Mask"
+    );
+  };
+
+  // Spot Healing & Clone Brush state (Q key)
+  const [healMode, setHealMode] = useState(false);
+  const [selectedSpotId, setSelectedSpotId] = useState<string | null>(null);
+  const [showHealPins, setShowHealPins] = useState(true);
+  const [healToolMode, setHealToolMode] = useState<"heal" | "clone" | "erase">("heal");
+  const [healRadius, setHealRadius] = useState(0.018);
+  const [healFeather, setHealFeather] = useState(0.45);
+  const [healOpacity, setHealOpacity] = useState(1.0);
+  const [showFlarePin, setShowFlarePin] = useState(true);
+  const _initDevSession = useMemo(() => loadStudioSession().develop, []);
+  const [devTab, setDevTab] = useState<"all" | "color" | "ai" | "fx">(_initDevSession.devTab);
+  const [showInfoOverlay, setShowInfoOverlay] = useState(false);
+  const [clipShadow, setClipShadow] = useState(false);
+  const [clipHighlight, setClipHighlight] = useState(false);
+  const [pcPickerActive, setPcPickerActive] = useState(false);
+  const [activePcIdx, setActivePcIdx] = useState(0);
+  const [pcVisualize, setPcVisualize] = useState(false);
+  const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
+  const [snapName, setSnapName] = useState("");
+  const [hoveredSnap, setHoveredSnap] = useState<SnapshotItem | null>(null);
+  const [refCompareMode, setRefCompareMode] = useState(_initDevSession.refCompareMode);
+  const [refPhotoId, setRefPhotoId] = useState<string | null>(_initDevSession.refPhotoId);
+  const [refLayout, setRefLayout] = useState<"lr" | "tb">(_initDevSession.refLayout);
+  const [refSyncZoom, setRefSyncZoom] = useState(_initDevSession.refSyncZoom);
+  const [refExternal, setRefExternal] = useState<{ file: File; url: string; name: string } | null>(null);
+  const [refLoadedUrl, setRefLoadedUrl] = useState<string | null>(null);
+  const [refLoading, setRefLoading] = useState(false);
+  const [refMatching, setRefMatching] = useState(false);
+  const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<(PhotoContextMenuState & { surface: "develop" | "filmstrip" }) | null>(null);
+
+  // Persist Develop inspector tab & Pro Reference View state across refreshes/reopens
+  useEffect(() => {
+    saveStudioSessionPatch({
+      develop: { devTab, refCompareMode, refPhotoId, refLayout, refSyncZoom },
+    });
+  }, [devTab, refCompareMode, refPhotoId, refLayout, refSyncZoom]);
+
+  // Apply right-click "Set as Reference Photo" trigger from Library or Filmstrip
+  useEffect(() => {
+    if (!pendingRefPhotoId) return;
+    setRefExternal(null);
+    setRefPhotoId(pendingRefPhotoId);
+    setRefCompareMode(true);
+    clearPendingRefPhotoId();
+  }, [pendingRefPhotoId, clearPendingRefPhotoId]);
+
+  // Validate restored refPhotoId once catalog items load
+  useEffect(() => {
+    if (!refCompareMode || refExternal || items.length === 0) return;
+    if (refPhotoId && items.some((it) => it.id === refPhotoId)) return;
+    const fallback = items.find((it) => it.id !== activeId) ?? items[0] ?? null;
+    if (fallback) {
+      setRefPhotoId(fallback.id);
+    } else {
+      setRefCompareMode(false);
+    }
+  }, [items, activeId, refCompareMode, refPhotoId, refExternal]);
+  const studioSettings = useStudioStore((s) => s.studioSettings);
+  const previewMaxEdge = studioSettings.rawPreviewMaxEdge || 2048;
+  const precacheRadius = studioSettings.precacheRadius ?? 2;
+  const autoRawCaptureSharpening = studioSettings.autoRawCaptureSharpening ?? true;
+  const hdZoomLoadedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    engineRef.current?.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      renderViewport(getLatestRecipe());
+    }
+  }, [autoRawCaptureSharpening]);
+  const [lensProfiles, setLensProfiles] = useState<
+    { id: string; make: string; name: string; source: string }[]
+  >([]);
+  const [detectedLens, setDetectedLens] = useState<string | null>(null);
+  const [autoLensMatchId, setAutoLensMatchId] = useState<string | null>(null);
+  const [resolvedLensName, setResolvedLensName] = useState<string | null>(null);
+  const lcpInputRef = useRef<HTMLInputElement | null>(null);
+  const [hoveredPreset, setHoveredPreset] = useState<PresetItem | null>(null);
+  const [appliedPreset, setAppliedPreset] = useState<{
+    preset: PresetItem;
+    baseRecipe: EditRecipe;
+    amount: number;
+  } | null>(null);
+  const [openPresetGroups, setOpenPresetGroups] = useState<Record<string, boolean>>({
+    Favorites: true,
+    "Retro 70s–80s": true,
+    "90s & Y2K CCD": true,
+    "Wedding & Bridal": true,
+    "Portrait & Skin Glow": true,
+    "Cafe & Travel": false,
+    "Moody & Fashion": false,
+    Fujifilm: false,
+    Kodak: false,
+    Cinema: false,
+    "Street & Classic": false,
+    "Asian Mood": false,
+    "B&W": false,
+    User: true,
+  });
+  const [presetQuery, setPresetQuery] = useState("");
+  const [presetNotice, setPresetNotice] = useState<string | null>(null);
+  const xmpFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lutFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [lutLibrary, setLutLibrary] = useState<
+    { id: string; name: string; filename: string; path: string; size: number }[]
+  >([]);
+  const [hoveredLutPath, setHoveredLutPath] = useState<string | null>(null);
+  const [lutNotice, setLutNotice] = useState<string | null>(null);
+  const lutCacheRef = useRef<
+    Map<
+      string,
+      {
+        size: number;
+        data: Uint8Array;
+        domainMin: [number, number, number];
+        domainMax: [number, number, number];
+      }
+    >
+  >(new Map());
+
+  useEffect(() => {
+    studioApi
+      .listLuts()
+      .then((res) => setLutLibrary(res.luts))
+      .catch(() => {});
+  }, []);
+  const [favoritePresetIds, setFavoritePresetIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("amezi_favorite_presets");
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const toggleFavoritePreset = (id: string) => {
+    setFavoritePresetIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      try {
+        localStorage.setItem("amezi_favorite_presets", JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+  const recipeHealSpots: HealSpot[] = recipe.healSpots ?? [];
+
+  useEffect(() => {
+    setHoveredPreset(null);
+    setAppliedPreset(null);
+    setHoveredSnap(null);
+    setPcPickerActive(false);
+    setPcVisualize(false);
+    if (!activeItem) {
+      setSnapshots([]);
+      return;
+    }
+    studioApi
+      .listSnapshots(activeItem.id)
+      .then((res) => setSnapshots(res.snapshots))
+      .catch(() => setSnapshots([]));
+    studioApi
+      .listLensProfiles(activeItem.id)
+      .then((res) => {
+        setLensProfiles(res.profiles);
+        setDetectedLens(res.detectedLens);
+        setAutoLensMatchId(res.autoMatchId);
+      })
+      .catch(() => {});
+    // Auto-pick a sensible default reference photo (previous item in filmstrip) if none pinned
+    if (!refPhotoId || refPhotoId === activeItem.id) {
+      const idx = items.findIndex((i) => i.id === activeItem.id);
+      const cand = idx > 0 ? items[idx - 1] : items[idx + 1] ?? null;
+      setRefPhotoId(cand?.id ?? null);
+    }
+  }, [activeItem?.id]);
+
+  const isCurvePtsModified = (pts?: [number, number][]) =>
+    Boolean(
+      pts &&
+        (pts.length !== 2 ||
+          Math.abs(pts[0][0]) > 1e-3 ||
+          Math.abs(pts[0][1]) > 1e-3 ||
+          Math.abs(pts[1][0] - 1) > 1e-3 ||
+          Math.abs(pts[1][1] - 1) > 1e-3)
+    );
+  const toneCurveModified =
+    isCurvePtsModified(recipe.toneCurve.luma) ||
+    isCurvePtsModified(recipe.toneCurve.rgb) ||
+    isCurvePtsModified(recipe.toneCurve.r) ||
+    isCurvePtsModified(recipe.toneCurve.g) ||
+    isCurvePtsModified(recipe.toneCurve.b);
+  const calibrationModified = Object.values(calibration).some((v) => Math.abs(Number(v)) > 1e-4);
+  const colorModified =
+    Object.values(recipe.basic).some((v) => Math.abs(Number(v)) > 1e-4) ||
+    toneCurveModified ||
+    JSON.stringify(recipe.hsl) !== JSON.stringify(defaultRecipe().hsl) ||
+    JSON.stringify(recipe.colorGrading) !== JSON.stringify(defaultRecipe().colorGrading) ||
+    calibrationModified;
+  const aiModified =
+    recipe.retouch.enabled ||
+    Boolean(faceReshape.enabled) ||
+    Boolean(bodyReshape.enabled) ||
+    Boolean(backdropReplace.enabled) ||
+    Boolean(aiDenoise.enabled) ||
+    Boolean(lensBlur.enabled) ||
+    Boolean(makeup.enabled) ||
+    Boolean(relighting.enabled) ||
+    Boolean(skyReplace.enabled) ||
+    Boolean(colorTransfer.enabled);
+  const fxModified =
+    Math.abs(effects.vignetteAmount) > 1e-4 ||
+    effects.grainAmount > 1e-4 ||
+    effects.glowAmount > 1e-4 ||
+    effects.halationAmount > 1e-4 ||
+    effects.flareAmount > 1e-4 ||
+    recipe.detail.sharpening > 0 ||
+    recipe.detail.noiseReduction > 0;
+  const showColor = devTab === "all" || devTab === "color";
+  const showAi = devTab === "all" || devTab === "ai";
+  const showFx = devTab === "all" || devTab === "fx";
+
+  const applyHealSpotsUpdate = (nextSpots: HealSpot[], commit: boolean, label?: string) => {
+    const latest = getLatestRecipe();
+    const nextRec: EditRecipe = { ...latest, healSpots: nextSpots };
+    void updateActiveRecipe(nextRec, commit, label);
+    if (commit) {
+      const stillHasAi =
+        nextRec.retouch.enabled ||
+        Boolean(nextRec.faceReshape?.enabled) ||
+        Boolean(nextRec.bodyReshape?.enabled) ||
+        Boolean(nextRec.backdropReplace?.enabled) ||
+        Boolean(nextRec.aiDenoise?.enabled) ||
+        Boolean(nextRec.lensBlur?.enabled) ||
+        Boolean(nextRec.makeup?.enabled) ||
+        Boolean(nextRec.relighting?.enabled) ||
+        Boolean(nextRec.skyReplace?.enabled) ||
+        Boolean(nextRec.colorTransfer?.enabled) ||
+        nextSpots.length > 0;
+      if (stillHasAi) {
+        void runAiRetouchPreview(nextRec);
+      } else {
+        setAiBuffer16(null);
+        setAiPreviewUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+      }
+    }
+  };
+
+  const handleAddHealSpot = (spot: HealSpot) => {
+    const latest = getLatestRecipe();
+    const nextSpots = [...(latest.healSpots ?? []), spot];
+    setSelectedSpotId(spot.id);
+    applyHealSpotsUpdate(
+      nextSpots,
+      true,
+      spot.mode === "erase" ? "AI Magic Eraser" : spot.mode === "heal" ? "Spot Heal" : "Clone Spot"
+    );
+  };
+
+  const handleUpdateHealSpot = (spot: HealSpot, commit: boolean) => {
+    const latest = getLatestRecipe();
+    const nextSpots = (latest.healSpots ?? []).map((s) => (s.id === spot.id ? spot : s));
+    applyHealSpotsUpdate(nextSpots, commit, commit ? "Adjust Heal Spot" : undefined);
+  };
+
+  const handleDeleteSelectedSpot = () => {
+    if (!selectedSpotId) return;
+    const latest = getLatestRecipe();
+    const nextSpots = (latest.healSpots ?? []).filter((s) => s.id !== selectedSpotId);
+    setSelectedSpotId(nextSpots[nextSpots.length - 1]?.id ?? null);
+    applyHealSpotsUpdate(nextSpots, true, "Delete Heal Spot");
+  };
+
+  // Per-photo Undo / Redo History Store
+  const historyByPhoto = useHistoryStore((s) => s.byPhoto);
+  const initPhotoHistory = useHistoryStore((s) => s.initPhoto);
+  const undoHistory = useHistoryStore((s) => s.undo);
+  const redoHistory = useHistoryStore((s) => s.redo);
+  const jumpHistory = useHistoryStore((s) => s.jumpTo);
+  const activeHistory = activeItem ? historyByPhoto[activeItem.id] : undefined;
+  const canUndo = Boolean(activeHistory && activeHistory.index > 0);
+  const canRedo = Boolean(activeHistory && activeHistory.index < activeHistory.entries.length - 1);
+
+  useEffect(() => {
+    if (activeItem) {
+      initPhotoHistory(activeItem.id, activeItem.recipe);
+    }
+  }, [activeItem?.id, initPhotoHistory]);
+
+  const handleUndo = () => {
+    if (!activeItem) return;
+    const prev = undoHistory(activeItem.id);
+    if (prev) {
+      void updateActiveRecipe(prev, true, false);
+      scheduleAutoAi(prev);
+    }
+  };
+
+  const handleRedo = () => {
+    if (!activeItem) return;
+    const next = redoHistory(activeItem.id);
+    if (next) {
+      void updateActiveRecipe(next, true, false);
+      scheduleAutoAi(next);
+    }
+  };
+
+  const enterCropMode = () => {
+    if (!activeItem) return;
+    setEyedropperActive(false);
+    setCompareMode("off");
+    setCropDraft({
+      x: recipe.crop.x ?? 0,
+      y: recipe.crop.y ?? 0,
+      w: recipe.crop.w ?? 1,
+      h: recipe.crop.h ?? 1,
+      angleDeg: recipe.crop.angleDeg ?? 0,
+      rotate90: recipe.crop.rotate90 ?? 0,
+      flipH: recipe.crop.flipH ?? false,
+      flipV: recipe.crop.flipV ?? false,
+      aspectRatio: recipe.crop.aspectRatio ?? "original",
+    });
+    setCropMode(true);
+    zoomPan.resetToFit();
+  };
+
+  const confirmCropMode = () => {
+    if (cropDraft) {
+      const latest = getLatestRecipe();
+      void updateActiveRecipe({ ...latest, crop: cropDraft }, true, "Crop & Transform");
+    }
+    setCropMode(false);
+    setCropDraft(null);
+    zoomPan.resetToFit();
+  };
+
+  const cancelCropMode = () => {
+    setCropMode(false);
+    setCropDraft(null);
+    zoomPan.resetToFit();
+  };
+
+  const resetCropDraft = () => {
+    setCropDraft({
+      x: 0,
+      y: 0,
+      w: 1,
+      h: 1,
+      angleDeg: 0,
+      rotate90: 0,
+      flipH: false,
+      flipV: false,
+      aspectRatio: "original",
+    });
+  };
+
+  const zoomPan = useZoomPan({
+    minScale: 0.1,
+    maxScale: 8.0,
+    contentWidth: contentSize.width,
+    contentHeight: contentSize.height,
+    disabled: !activeItem,
+  });
+
+  // Non-passive wheel listener so cursor-anchored zoom & trackpad pinch never trigger browser zoom
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const target = e.target as Node | null;
+      const inBeforePane =
+        effectiveCompare === "side-by-side" &&
+        beforePaneRef.current &&
+        target &&
+        beforePaneRef.current.contains(target);
+      const anchorRect = inBeforePane
+        ? beforePaneRef.current!.getBoundingClientRect()
+        : zoomPan.containerRef.current?.getBoundingClientRect();
+      zoomPan.handleWheel(e, anchorRect);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [effectiveCompare, zoomPan.handleWheel, zoomPan.containerRef]);
+
+  // Keyboard shortcuts: '\' Full Before/After, Hold Space Peek Before, 'Y' Side-by-Side, 'Z'/'0'/'1'/'+'/'-' Zoom, 'W' WB Eyedropper, Arrows step photos
+  useEffect(() => {
+    const isTypingTarget = () =>
+      document.activeElement instanceof HTMLInputElement ||
+      document.activeElement instanceof HTMLTextAreaElement ||
+      document.activeElement instanceof HTMLSelectElement;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget()) return;
+
+      // Undo / Redo (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      // Interactive Crop shortcuts
+      if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (cropMode) confirmCropMode();
+        else enterCropMode();
+        return;
+      }
+      if (cropMode) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          confirmCropMode();
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          cancelCropMode();
+          return;
+        }
+        if (e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          setCropGuide((g) => CROP_GUIDES[(CROP_GUIDES.indexOf(g) + 1) % CROP_GUIDES.length]);
+          return;
+        }
+        if (e.key.toLowerCase() === "x" && cropDraft) {
+          e.preventDefault();
+          const sw = sourceSizeRef.current.width || 1;
+          const sh = sourceSizeRef.current.height || 1;
+          const postRotAspect = (cropDraft.rotate90 ?? 0) % 2 === 1 ? sh / sw : sw / sh;
+          const curPixAspect = (cropDraft.w * postRotAspect) / Math.max(1e-4, cropDraft.h);
+          const fitted = fitBoxToAspect(
+            1 / Math.max(1e-4, curPixAspect),
+            postRotAspect,
+            cropDraft.x + cropDraft.w / 2,
+            cropDraft.y + cropDraft.h / 2,
+            1,
+            1
+          );
+          setCropDraft({ ...cropDraft, ...fitted });
+          return;
+        }
+      }
+
+      // Spot Healing shortcuts (Q toggle, H pins, Delete/Backspace remove pin, [ / ] size)
+      if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setHealMode((v) => {
+          const next = !v;
+          if (next) {
+            setCropMode(false);
+            setMaskMode(false);
+            setEyedropperActive(false);
+          }
+          return next;
+        });
+        return;
+      }
+      if (healMode && !cropMode) {
+        if (e.key.toLowerCase() === "h") {
+          e.preventDefault();
+          setShowHealPins((s) => !s);
+          return;
+        }
+        if ((e.key === "Delete" || e.key === "Backspace") && selectedSpotId) {
+          e.preventDefault();
+          handleDeleteSelectedSpot();
+          return;
+        }
+        if (e.key === "[") {
+          e.preventDefault();
+          setHealRadius((r) => Math.max(0.004, Number((r - 0.004).toFixed(4))));
+          return;
+        }
+        if (e.key === "]") {
+          e.preventDefault();
+          setHealRadius((r) => Math.min(0.12, Number((r + 0.004).toFixed(4))));
+          return;
+        }
+      }
+
+      // Local Masking shortcuts (M toggle, O overlay, [ / ] brush size)
+      if (e.key.toLowerCase() === "m" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setMaskMode((v) => {
+          const next = !v;
+          if (next) {
+            setCropMode(false);
+            setHealMode(false);
+            setEyedropperActive(false);
+          }
+          return next;
+        });
+        return;
+      }
+      if (maskMode && !cropMode) {
+        if (e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          setShowMaskRedOverlay((s) => !s);
+          return;
+        }
+        if (e.key === "[") {
+          e.preventDefault();
+          setBrushRadius((r) => Math.max(0.01, Number((r - 0.01).toFixed(3))));
+          return;
+        }
+        if (e.key === "]") {
+          e.preventDefault();
+          setBrushRadius((r) => Math.min(0.25, Number((r + 0.01).toFixed(3))));
+          return;
+        }
+      }
+
+      if (e.key.toLowerCase() === "i" && !e.ctrlKey && !e.metaKey) {
+        setShowInfoOverlay((s) => !s);
+        return;
+      }
+      if (e.key.toLowerCase() === "j" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        const nextOn = !(clipShadow || clipHighlight);
+        setClipShadow(nextOn);
+        setClipHighlight(nextOn);
+        return;
+      }
+      if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        setRefCompareMode((v) => {
+          const next = !v;
+          if (next) setCompareMode("off");
+          return next;
+        });
+        return;
+      }
+      if (e.key === "\\") {
+        setCompareMode((m) => (m === "before" ? "off" : "before"));
+      }
+      if (e.key.toLowerCase() === "y") {
+        setCompareMode((m) => (m === "side-by-side" ? "off" : "side-by-side"));
+      }
+      if (e.code === "Space" && !e.repeat) {
+        if (document.activeElement instanceof HTMLButtonElement) {
+          document.activeElement.blur();
+        }
+        e.preventDefault();
+        setHoldBefore(true);
+      }
+      if (e.key.toLowerCase() === "z") {
+        if (zoomPan.zoom === "fit") zoomPan.zoomToAtPoint(1.0);
+        else zoomPan.resetToFit();
+      }
+      if (e.key === "0") {
+        zoomPan.resetToFit();
+      }
+      if (e.key === "1") {
+        zoomPan.zoomToAtPoint(1.0);
+      }
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        zoomPan.zoomIn();
+      }
+      if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomPan.zoomOut();
+      }
+      if (e.key === "Escape") {
+        setEyedropperActive(false);
+        setPcPickerActive(false);
+        setFocusPickActive(false);
+        setLightPickActive(false);
+      }
+      if (e.key.toLowerCase() === "w") {
+        setEyedropperActive((a) => !a);
+      }
+      if (e.key === "ArrowRight" && items.length > 0) {
+        e.preventDefault();
+        const idx = items.findIndex((i) => i.id === activeId);
+        const nextIdx = idx < 0 ? 0 : Math.min(items.length - 1, idx + 1);
+        setActiveId(items[nextIdx].id);
+      }
+      if (e.key === "ArrowLeft" && items.length > 0) {
+        e.preventDefault();
+        const idx = items.findIndex((i) => i.id === activeId);
+        const prevIdx = idx <= 0 ? 0 : idx - 1;
+        setActiveId(items[prevIdx].id);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        setHoldBefore(false);
+      }
+    };
+    const onBlur = () => setHoldBefore(false);
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [
+    items,
+    activeId,
+    setActiveId,
+    cropMode,
+    cropDraft,
+    zoomPan.zoom,
+    zoomPan.zoomToAtPoint,
+    zoomPan.resetToFit,
+    zoomPan.zoomIn,
+    zoomPan.zoomOut,
+  ]);
+
+  // Phase 23: Live Tethering WS Auto-Jump in Develop View
+  useEffect(() => {
+    const ws = studioApi.connectTetherSocket((msg) => {
+      if (msg.type === "new_shot" && msg.item && typeof msg.item === "object") {
+        const shot = msg.item as { id?: string };
+        void useStudioStore.getState().refreshCatalog().then(() => {
+          if (msg.autoJump && shot.id) {
+            setActiveId(shot.id);
+          }
+        });
+      }
+    });
+    return () => ws.close();
+  }, [setActiveId]);
+
+  const histTimerRef = useRef<number | null>(null);
+  const hadMasksRef = useRef<boolean>(false);
+
+  // Reset AI preview, pickers, crop overlay & zoom when switching image; auto-load AI if saved on photo
+  useEffect(() => {
+    zoomPan.resetToFit();
+    setEyedropperActive(false);
+    setFocusPickActive(false);
+    setLightPickActive(false);
+    setCropMode(false);
+    setCropDraft(null);
+    if (aiTimerRef.current !== null) {
+      window.clearTimeout(aiTimerRef.current);
+      aiTimerRef.current = null;
+    }
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+    setAiBuffer16(null);
+    setAiPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+
+    if (activeId) {
+      const cur = useStudioStore.getState().items.find((i) => i.id === activeId);
+      if (cur && hasAnyAiEnabled(cur.recipe)) {
+        aiTimerRef.current = window.setTimeout(() => {
+          void runAiRetouchPreview(cur.recipe);
+        }, 250);
+      }
+    }
+  }, [activeId, zoomPan.resetToFit]);
+
+  // Fetch available Camera Profiles (Camera Match, Brand Profiles, Adobe .dcp) for active photo
+  useEffect(() => {
+    if (!activeItem) return;
+    let cancelled = false;
+    studioApi
+      .listCameraProfiles(activeItem.id)
+      .then((res) => {
+        if (!cancelled) {
+          setCameraProfiles(res.profiles);
+          setDetectedBrand(res.detectedBrand);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem?.id]);
+
+  const renderViewport = (
+    rec: EditRecipe,
+    mode: "off" | "split" | "side-by-side" | "before" = effectiveCompare,
+    sp: number = split,
+    editingCrop: boolean = cropMode,
+    draftCrop: CropRect | null = cropDraft
+  ) => {
+    const engine = engineRef.current;
+    const glCanvas = canvasRef.current;
+    const sw = sourceSizeRef.current.width;
+    const sh = sourceSizeRef.current.height;
+    if (!engine || !glCanvas || sw === 0 || sh === 0) return;
+
+    const effectiveRec: EditRecipe =
+      editingCrop && draftCrop ? { ...rec, crop: draftCrop } : rec;
+    const c = effectiveRec.crop;
+    const rot90 = ((c.rotate90 ?? 0) % 4 + 4) % 4;
+    const postW = rot90 % 2 === 1 ? sh : sw;
+    const postH = rot90 % 2 === 1 ? sw : sh;
+    const targetW = editingCrop ? postW : Math.max(1, Math.round(postW * Math.max(0.05, c.w)));
+    const targetH = editingCrop ? postH : Math.max(1, Math.round(postH * Math.max(0.05, c.h)));
+
+    if (glCanvas.width !== targetW || glCanvas.height !== targetH) {
+      glCanvas.width = targetW;
+      glCanvas.height = targetH;
+      setContentSize({ width: targetW, height: targetH });
+    }
+
+    const srcAspect = sw / Math.max(1, sh);
+    if (mode === "side-by-side" && !editingCrop) {
+      engine.render(effectiveRec, "before", sp, false, srcAspect);
+      const bCanvas = beforeCanvasRef.current;
+      if (bCanvas) {
+        if (bCanvas.width !== glCanvas.width || bCanvas.height !== glCanvas.height) {
+          bCanvas.width = glCanvas.width;
+          bCanvas.height = glCanvas.height;
+        }
+        const bCtx = bCanvas.getContext("2d");
+        if (bCtx) bCtx.drawImage(glCanvas, 0, 0);
+      }
+      engine.render(effectiveRec, "off", sp, false, srcAspect);
+    } else {
+      engine.render(
+        effectiveRec,
+        editingCrop || mode === "side-by-side" ? "off" : mode,
+        sp,
+        editingCrop,
+        srcAspect
+      );
+    }
+    // Debounce Histogram/Vectorscope state bump so rapid photo switches never trigger 6x React re-renders
+    if (histTimerRef.current !== null) {
+      window.clearTimeout(histTimerRef.current);
+    }
+    histTimerRef.current = window.setTimeout(() => {
+      histTimerRef.current = null;
+      setHistRev((r) => r + 1);
+    }, 80);
+  };
+
+  // Effect A: Load TRUE UNTOUCHED original image (16-bit Linear RAW or 8-bit JPG/PNG) into origTexture
+  useEffect(() => {
+    if (!activeItem || !canvasRef.current) return;
+    if (!engineRef.current) {
+      engineRef.current = new WebGLDevelopEngine(canvasRef.current);
+    }
+
+    let cancelled = false;
+    let loaded16Bit = false;
+
+    const applyDecodedImg = (img: HTMLImageElement, isProgressiveStage1 = false) => {
+      if (cancelled || !canvasRef.current || !engineRef.current) return;
+      if (isProgressiveStage1 && loaded16Bit) return;
+      sourceSizeRef.current = { width: img.naturalWidth, height: img.naturalHeight };
+      canvasRef.current.width = img.naturalWidth;
+      canvasRef.current.height = img.naturalHeight;
+      setContentSize({ width: img.naturalWidth, height: img.naturalHeight });
+      engineRef.current.uploadImage(img, true);
+      setIs16BitActive(false);
+      renderViewport(getLatestRecipe());
+    };
+
+    const loadOrigImg = (src: string, isProgressiveStage1 = false) => {
+      // 0ms Synchronous RAM Hit: if already decoded in JS LRU cache, upload on the exact same frame!
+      const cached = studioApi.getCachedImage(src);
+      if (cached) {
+        applyDecodedImg(cached, isProgressiveStage1);
+        return;
+      }
+      studioApi
+        .loadCachedImage(src)
+        .then((img) => applyDecodedImg(img, isProgressiveStage1))
+        .catch(() => {});
+    };
+
+    const isRaw = RAW_EXT_RE.test(activeItem.fileName);
+    if (!isRaw) {
+      setRawLoading(false);
+      setHdrFallbackReason(null);
+      engineRef.current.setBeforeCameraMatchLut(null);
+      loadOrigImg(studioApi.proxyUrl(activeItem.id));
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Fetch Camera Match (As Shot) LUT for RAW Before baseline so Before matches back-of-camera color
+    studioApi
+      .fetchProfileParams(activeItem.id, "camera_match")
+      .then((params) => {
+        if (cancelled || !engineRef.current) return;
+        engineRef.current.setBeforeCameraMatchLut(params.lut256 ?? null);
+        if (canvasRef.current && canvasRef.current.width > 0) {
+          renderViewport(getLatestRecipe());
+        }
+      })
+      .catch(() => {
+        if (!cancelled && engineRef.current) {
+          engineRef.current.setBeforeCameraMatchLut(null);
+        }
+      });
+
+    // Phase 31 & 34: Progressive 2-Stage RAW Display (default 2048px crisp Fit preview)
+    hdZoomLoadedRef.current = null;
+    const targetEdge = previewMaxEdge || 2048;
+    const alreadyInRam = studioApi.hasCachedProxy16(
+      activeItem.id,
+      targetEdge,
+      rawSettings.profile,
+      rawSettings.profileAmount ?? 1.0
+    );
+    if (!alreadyInRam) {
+      loadOrigImg(studioApi.proxyUrl(activeItem.id), true);
+    }
+
+    setRawLoading(!alreadyInRam);
+    studioApi
+      .fetchProxy16(activeItem.id, targetEdge, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
+      .then(({ width, height, data, isLinear }) => {
+        if (cancelled || !canvasRef.current || !engineRef.current) return;
+        loaded16Bit = true;
+        sourceSizeRef.current = { width, height };
+        canvasRef.current.width = width;
+        canvasRef.current.height = height;
+        setContentSize({ width, height });
+        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true);
+        setIs16BitActive(true);
+        setHdrFallbackReason(null);
+        renderViewport(getLatestRecipe());
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[AMEZI 16-bit HDR fallback]", msg);
+          setHdrFallbackReason(msg);
+          loadOrigImg(studioApi.proxyUrl(activeItem.id));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRawLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem?.id, rawDecodeRev, previewMaxEdge]);
+
+  // Phase 34: Smart 2-Tier HD Zoom Upgrade — when zooming >= 100%, upgrade to razor-sharp 3200px buffer
+  useEffect(() => {
+    if (!activeItem || !is16BitActive || aiBuffer16) return;
+    if (zoomPan.zoom === "fit" || zoomPan.zoom < 0.99) return;
+    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
+    const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
+    if (curLong >= 3000 || (origLong > 0 && origLong <= curLong + 32)) return;
+    const zoomKey = `${activeItem.id}:${rawDecodeRev}`;
+    if (hdZoomLoadedRef.current === zoomKey) return;
+    hdZoomLoadedRef.current = zoomKey;
+
+    let cancelled = false;
+    const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
+    studioApi
+      .fetchProxy16(activeItem.id, 3200, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
+      .then(({ width, height, data, isLinear }) => {
+        if (cancelled || !canvasRef.current || !engineRef.current) return;
+        sourceSizeRef.current = { width, height };
+        canvasRef.current.width = width;
+        canvasRef.current.height = height;
+        setContentSize({ width, height });
+        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true);
+        renderViewport(getLatestRecipe());
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem?.id, zoomPan.zoom, is16BitActive, aiBuffer16, rawDecodeRev, autoRawCaptureSharpening]);
+
+  // Phase 31: Smart ±2 Filmstrip Pre-Cache (warms JS RAM LRU & browser cache for instant ←/→ browsing)
+  useEffect(() => {
+    if (!activeItem || items.length < 2 || precacheRadius <= 0) return;
+    const idx = items.findIndex((it) => it.id === activeItem.id);
+    if (idx < 0) return;
+    const offsets = precacheRadius === 1 ? [1, -1] : [1, -1, 2, -2];
+    const targetEdge = previewMaxEdge || 2048;
+    const timer = window.setTimeout(() => {
+      for (const offset of offsets) {
+        const neighbor = items[idx + offset];
+        if (!neighbor) continue;
+        studioApi.prefetchImage(studioApi.proxyUrl(neighbor.id));
+        if (RAW_EXT_RE.test(neighbor.fileName)) {
+          const nRaw = neighbor.recipe?.raw;
+          const prof = !nRaw?.profile || nRaw.profile === "standard" ? "camera_match" : nRaw.profile;
+          studioApi.prefetchProxy16(neighbor.id, targetEdge, prof, nRaw?.profileAmount ?? 1.0);
+          void studioApi.fetchProfileParams(neighbor.id, prof).catch(() => {});
+        }
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeItem?.id, items, previewMaxEdge, precacheRadius]);
+
+  // Effect B: Overlay AI-processed texture onto active texture while keeping origTexture 100% untouched!
+  useEffect(() => {
+    if (!activeItem || !canvasRef.current || !engineRef.current) return;
+    let cancelled = false;
+
+    if (aiBuffer16) {
+      canvasRef.current.width = aiBuffer16.width;
+      canvasRef.current.height = aiBuffer16.height;
+      setContentSize({ width: aiBuffer16.width, height: aiBuffer16.height });
+      engineRef.current.uploadFloat16Buffer(
+        aiBuffer16.data,
+        aiBuffer16.width,
+        aiBuffer16.height,
+        aiBuffer16.isLinear,
+        false
+      );
+      setIs16BitActive(true);
+      setHdrFallbackReason(null);
+      renderViewport(getLatestRecipe());
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (aiPreviewUrl) {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.src = aiPreviewUrl;
+      img.onload = () => {
+        if (cancelled || !canvasRef.current || !engineRef.current) return;
+        canvasRef.current.width = img.naturalWidth;
+        canvasRef.current.height = img.naturalHeight;
+        setContentSize({ width: img.naturalWidth, height: img.naturalHeight });
+        engineRef.current.uploadImage(img, false);
+        setIs16BitActive(false);
+        renderViewport(getLatestRecipe());
+      };
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // AI cleared -> switch seamlessly back to untouched origTexture
+    engineRef.current.clearAiTexture();
+    setIs16BitActive(RAW_EXT_RE.test(activeItem.fileName) && engineRef.current.is16Bit);
+    if (canvasRef.current.width > 0) {
+      renderViewport(getLatestRecipe());
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [aiBuffer16, aiPreviewUrl]);
+
+  // Fetch unified Camera Profile parameters (256x3 Camera Match LUT / Brand Matrix / .dcp Curve)
+  // so WebGL2 Develop Preview matches Python Batch Export 100% WYSIWYG!
+  useEffect(() => {
+    if (!activeItem) return;
+    let cancelled = false;
+    studioApi
+      .fetchProfileParams(activeItem.id, rawSettings.profile)
+      .then((params) => {
+        if (cancelled || !engineRef.current) return;
+        engineRef.current.setProfileParams(params);
+        if (canvasRef.current && canvasRef.current.width > 0) {
+          renderViewport(getLatestRecipe());
+        }
+      })
+      .catch(() => {
+        if (!cancelled && engineRef.current) {
+          engineRef.current.setProfileParams(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem?.id, rawSettings.profile, rawDecodeRev]);
+
+  // Re-rasterize & pack up to 8 Local Masks into WebGL2 TEXTURE5 + TEXTURE6 ONLY when mask geometry/strokes/AI mattes change
+  const maskGeoSignature = JSON.stringify(
+    recipeMasks.slice(0, 8).map((m) => ({
+      id: m.id,
+      type: m.type,
+      enabled: m.enabled,
+      invert: m.invert,
+      opacity: m.opacity,
+      feather: m.feather,
+      radial: m.radial,
+      linear: m.linear,
+      strokes: m.strokes,
+    }))
+  );
+
+  useEffect(() => {
+    if (!activeItem || !engineRef.current) return;
+    // Fast skip: if neither previous nor current photo has any local masks, avoid allocating/uploading empty RGBA mask textures!
+    if (recipeMasks.length === 0 && !hadMasksRef.current) {
+      return;
+    }
+    hadMasksRef.current = recipeMasks.length > 0;
+    // Ensure any AI mask layers on this photo have their cached grayscale matte loaded
+    for (const m of recipeMasks.slice(0, 8)) {
+      if (m.type === "ai_subject") loadAiMaskKind(activeItem.id, "subject");
+      else if (m.type === "ai_background") loadAiMaskKind(activeItem.id, "background");
+      else if (m.type === "ai_skin") loadAiMaskKind(activeItem.id, "skin");
+      else if (m.type === "ai_hair") loadAiMaskKind(activeItem.id, "hair");
+      else if (m.type === "ai_clothing") loadAiMaskKind(activeItem.id, "clothing");
+    }
+    const aiMap: Record<string, HTMLImageElement> = {};
+    for (const kind of ["subject", "background", "skin", "hair", "clothing"] as const) {
+      const img = aiMaskImagesRef.current[`${activeItem.id}:${kind}`];
+      if (img) aiMap[kind] = img;
+    }
+    const { pack0, pack1, width, height } = packMasksToRgba(recipeMasks, aiMap);
+    engineRef.current.uploadMaskPacks(pack0, pack1, width, height);
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
+    }
+  }, [activeItem?.id, maskGeoSignature, aiMaskRev]);
+
+  // Update Ruby Red / B&W Matte mask overlay index & mode in WebGL2
+  useEffect(() => {
+    if (!engineRef.current) return;
+    const idx =
+      maskMode && showMaskRedOverlay && activeMaskId
+        ? recipeMasks.slice(0, 8).findIndex((m) => m.id === activeMaskId)
+        : -1;
+    engineRef.current.setMaskOverlayIndex(idx);
+    engineRef.current.setMaskOverlayMode(maskOverlayMode);
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
+    }
+  }, [maskMode, showMaskRedOverlay, maskOverlayMode, activeMaskId, recipeMasks.length]);
+
+  // Upload active or hovered 3D .cube LUT to WebGL2 hardware sampler3D (TEXTURE7) with LRU cache
+  const effectiveLutPath = hoveredLutPath ?? recipe.lut.path ?? null;
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (!effectiveLutPath) {
+      engine.uploadLut3D(0, null);
+      if (canvasRef.current && canvasRef.current.width > 0) {
+        const baseRec = hoveredPreset
+          ? blendPresetSafely(recipe, hoveredPreset.recipe, 1.0)
+          : recipe;
+        renderViewport(baseRec, effectiveCompare, split, cropMode, cropDraft);
+      }
+      return;
+    }
+    let cancelled = false;
+    const applyLoaded = (entry: {
+      size: number;
+      data: Uint8Array;
+      domainMin: [number, number, number];
+      domainMax: [number, number, number];
+    }) => {
+      if (cancelled || !engineRef.current) return;
+      engineRef.current.uploadLut3D(entry.size, entry.data, entry.domainMin, entry.domainMax);
+      if (canvasRef.current && canvasRef.current.width > 0) {
+        const latest = getLatestRecipe();
+        const recWithLut: EditRecipe = hoveredLutPath
+          ? {
+              ...latest,
+              lut: {
+                path: hoveredLutPath,
+                intensity: latest.lut.intensity > 0.01 ? latest.lut.intensity : 1.0,
+              },
+            }
+          : latest;
+        renderViewport(recWithLut, effectiveCompare, split, cropMode, cropDraft);
+      }
+    };
+    const cached = lutCacheRef.current.get(effectiveLutPath);
+    if (cached) {
+      applyLoaded(cached);
+    } else {
+      studioApi
+        .fetchLutData(effectiveLutPath)
+        .then((loaded) => {
+          lutCacheRef.current.set(effectiveLutPath, loaded);
+          applyLoaded(loaded);
+        })
+        .catch(() => {
+          if (!cancelled && engineRef.current) {
+            engineRef.current.uploadLut3D(0, null);
+          }
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveLutPath]);
+
+  // Sync Lens Profile optical params (k1, k2, v1, v2) into WebGL2 GPU shader
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || !activeItem) return;
+    if (!lensTransform.profileEnabled) {
+      engine.setLensProfileParams(0, 0, 0, 0);
+      setResolvedLensName(null);
+      if (canvasRef.current && canvasRef.current.width > 0) {
+        renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
+      }
+      return;
+    }
+    let cancelled = false;
+    studioApi
+      .fetchLensProfileParams(activeItem.id, lensTransform.profileId ?? "auto")
+      .then((p) => {
+        if (cancelled || !engineRef.current) return;
+        engineRef.current.setLensProfileParams(p.k1, p.k2, p.v1, p.v2);
+        setResolvedLensName(p.name);
+        if (canvasRef.current && canvasRef.current.width > 0) {
+          renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
+        }
+      })
+      .catch(() => {
+        if (!cancelled && engineRef.current) {
+          engineRef.current.setLensProfileParams(0, 0, 0, 0);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem?.id, lensTransform.profileEnabled, lensTransform.profileId]);
+
+  // Sync Clipping Warning (J) & Point Color Visualize Range into WebGL2 engine
+  useEffect(() => {
+    if (!engineRef.current) return;
+    engineRef.current.setClippingOverlay(clipShadow, clipHighlight);
+    engineRef.current.setPointColorVisualizeIdx(
+      pcVisualize && pointColors[activePcIdx] ? activePcIdx : -1
+    );
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
+    }
+  }, [clipShadow, clipHighlight, pcVisualize, activePcIdx, pointColors.length]);
+
+  // Re-render WebGL2 at 60fps whenever sliders, curve, HSL, grading, hover preset/snapshot/LUT, compareMode, split, or cropMode change
+  useEffect(() => {
+    let previewRecipe = hoveredSnap
+      ? hoveredSnap.recipe
+      : hoveredPreset
+      ? blendPresetSafely(recipe, hoveredPreset.recipe, 1.0)
+      : recipe;
+    if (hoveredLutPath) {
+      previewRecipe = {
+        ...previewRecipe,
+        lut: {
+          path: hoveredLutPath,
+          intensity: previewRecipe.lut.intensity > 0.01 ? previewRecipe.lut.intensity : 1.0,
+        },
+      };
+    }
+    renderViewport(previewRecipe, effectiveCompare, split, cropMode, cropDraft);
+  }, [recipe, hoveredSnap, hoveredPreset, hoveredLutPath, effectiveCompare, split, cropMode, cropDraft]);
+
+  const patchBasic = (key: keyof EditRecipe["basic"], val: number) => {
+    void updateActiveRecipe({ ...recipe, basic: { ...recipe.basic, [key]: val } }, false);
+  };
+
+  const patchRaw = (patch: Partial<RawSettings>, persist = true) => {
+    const nextRaw: RawSettings = { ...rawSettings, ...patch };
+    void updateActiveRecipe({ ...recipe, raw: nextRaw }, persist);
+  };
+
+  const patchRetouch = (patch: Partial<EditRecipe["retouch"]>) => {
+    void updateActiveRecipe({ ...recipe, retouch: { ...recipe.retouch, ...patch } }, false);
+  };
+
+  const patchFaceReshape = (patch: Partial<FaceReshapeSettings>) => {
+    void updateActiveRecipe({ ...recipe, faceReshape: { ...faceReshape, ...patch } }, false);
+  };
+
+  const patchBodyReshape = (patch: Partial<BodyReshapeSettings>) => {
+    void updateActiveRecipe({ ...recipe, bodyReshape: { ...bodyReshape, ...patch } }, false);
+  };
+
+  const patchBackdropReplace = (patch: Partial<BackdropReplaceSettings>, persist = false) => {
+    void updateActiveRecipe({ ...recipe, backdropReplace: { ...backdropReplace, ...patch } }, persist);
+  };
+
+  const patchAiDenoise = (patch: Partial<AiDenoiseSettings>) => {
+    void updateActiveRecipe({ ...recipe, aiDenoise: { ...aiDenoise, ...patch } }, false);
+  };
+
+  const patchLensBlur = (patch: Partial<LensBlurSettings>) => {
+    void updateActiveRecipe({ ...recipe, lensBlur: { ...lensBlur, ...patch } }, false);
+  };
+
+  const patchMakeup = (patch: Partial<MakeupSettings>) => {
+    void updateActiveRecipe({ ...recipe, makeup: { ...makeup, ...patch } }, false);
+  };
+
+  const patchRelighting = (patch: Partial<RelightingSettings>) => {
+    void updateActiveRecipe({ ...recipe, relighting: { ...relighting, ...patch } }, false);
+  };
+
+  const patchSkyReplace = (patch: Partial<SkyReplaceSettings>) => {
+    void updateActiveRecipe({ ...recipe, skyReplace: { ...skyReplace, ...patch } }, false);
+  };
+
+  const patchColorTransfer = (patch: Partial<ColorTransferSettings>) => {
+    void updateActiveRecipe({ ...recipe, colorTransfer: { ...colorTransfer, ...patch } }, false);
+  };
+
+  const patchEffects = (patch: Partial<EffectsSettings>) => {
+    void updateActiveRecipe({ ...recipe, effects: { ...effects, ...patch } }, false);
+  };
+
+  const patchCalibration = (patch: Partial<CalibrationSettings>) => {
+    void updateActiveRecipe({ ...recipe, calibration: { ...calibration, ...patch } }, false);
+  };
+
+  const patchLensTransform = (patch: Partial<LensTransformSettings>) => {
+    void updateActiveRecipe(
+      { ...recipe, lensTransform: { ...lensTransform, ...patch } },
+      false
+    );
+  };
+
+  const patchPointColorAt = (idx: number, patch: Partial<PointColorSwatch>, commit = false) => {
+    const next = pointColors.map((sw, i) => (i === idx ? { ...sw, ...patch } : sw));
+    void updateActiveRecipe({ ...recipe, pointColor: next }, commit);
+  };
+
+  const handleAutoTone = () => {
+    const glCanvas = canvasRef.current;
+    const engine = engineRef.current;
+    if (!glCanvas || !engine || glCanvas.width === 0) return;
+    // Sample neutral Before image so clicking Auto multiple times stays idempotent!
+    const sw = sourceSizeRef.current.width || glCanvas.width;
+    const sh = sourceSizeRef.current.height || glCanvas.height;
+    engine.render(recipe, "before", split, false, sw / Math.max(1, sh));
+    const autoBasic = computePortraitAutoTone(glCanvas, recipe.basic);
+    const nextRec: EditRecipe = {
+      ...getLatestRecipe(),
+      basic: { ...recipe.basic, ...autoBasic },
+    };
+    void updateActiveRecipe(nextRec, true, "Auto Tone");
+  };
+
+  const getLatestRecipe = (): EditRecipe => {
+    const st = useStudioStore.getState();
+    const cur = st.items.find((i) => i.id === st.activeId);
+    return cur?.recipe ?? defaultRecipe();
+  };
+
+  const commitRecipe = () => {
+    const latest = getLatestRecipe();
+    void updateActiveRecipe(latest, true);
+  };
+
+  const handleRedecodeRaw = async () => {
+    if (!activeItem) return;
+    setRawLoading(true);
+    try {
+      await updateActiveRecipe({ ...recipe, raw: rawSettings }, true);
+      await studioApi.redecodeRaw(activeItem.id, rawSettings);
+      setAiPreviewUrl(null);
+      setRawDecodeRev((r) => r + 1);
+    } finally {
+      setRawLoading(false);
+    }
+  };
+
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (
+      (!eyedropperActive && !pcPickerActive && !focusPickActive && !lightPickActive) ||
+      !canvasRef.current ||
+      !engineRef.current
+    )
+      return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+
+    if (lightPickActive) {
+      const nextRecipe: EditRecipe = {
+        ...recipe,
+        relighting: {
+          ...relighting,
+          enabled: true,
+          preset: "custom",
+          lightX: Number(nx.toFixed(3)),
+          lightY: Number(ny.toFixed(3)),
+        },
+      };
+      setLightPickActive(false);
+      void updateActiveRecipe(nextRecipe, true, "3D Studio Key Light Position");
+      if (autoAi) scheduleAutoAi(nextRecipe);
+      return;
+    }
+
+    if (focusPickActive) {
+      const nextRecipe: EditRecipe = {
+        ...recipe,
+        lensBlur: {
+          ...lensBlur,
+          enabled: true,
+          focusX: Number(nx.toFixed(3)),
+          focusY: Number(ny.toFixed(3)),
+        },
+      };
+      setFocusPickActive(false);
+      void updateActiveRecipe(nextRecipe, true, "AI Lens Blur Focus Point");
+      if (autoAi) scheduleAutoAi(nextRecipe);
+      return;
+    }
+
+    const [r, g, b] = engineRef.current.samplePixel(nx, ny);
+
+    if (pcPickerActive) {
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const d = maxC - minC;
+      let h = 0;
+      if (d > 1e-4) {
+        if (maxC === r) h = 60 * (((g - b) / d) % 6);
+        else if (maxC === g) h = 60 * ((b - r) / d + 2);
+        else h = 60 * ((r - g) / d + 4);
+      }
+      if (h < 0) h += 360;
+      const s = maxC > 1e-4 ? d / maxC : 0;
+      const v = maxC;
+      const newSw: PointColorSwatch = {
+        id: `pc_${Date.now()}`,
+        srcHue: Math.round(h),
+        srcSat: Number(s.toFixed(3)),
+        srcLum: Number(v.toFixed(3)),
+        hueShift: 0,
+        satShift: 0,
+        lumShift: 0,
+        range: 50,
+        enabled: true,
+      };
+      const nextList = [...pointColors.slice(0, 3), newSw];
+      setActivePcIdx(nextList.length - 1);
+      setPcPickerActive(false);
+      void updateActiveRecipe({ ...recipe, pointColor: nextList }, true, "Add Point Color Swatch");
+      return;
+    }
+
+    const avg = (r + g + b) / 3;
+    if (avg > 0.02) {
+      // Compute neutralizing temperature (Blue vs Red) and tint (Green vs Magenta) delta
+      const tempDelta = Math.max(-100, Math.min(100, recipe.basic.temperature + (b - r) * 140));
+      const tintDelta = Math.max(-100, Math.min(100, recipe.basic.tint + (g - avg) * 180));
+      void updateActiveRecipe(
+        {
+          ...recipe,
+          raw: { ...rawSettings, wbPreset: "custom" },
+          basic: {
+            ...recipe.basic,
+            temperature: Math.round(tempDelta),
+            tint: Math.round(tintDelta),
+          },
+        },
+        true
+      );
+    }
+    setEyedropperActive(false);
+  };
+
+  const runAiRetouchPreview = async (recipeOverride?: EditRecipe, maskOverride?: boolean) => {
+    if (!activeItem) return;
+    const targetRecipe = recipeOverride ?? {
+      ...recipe,
+      retouch: { ...recipe.retouch, enabled: true },
+    };
+    const wantMask = maskOverride ?? showMaskOverlay;
+
+    if (aiAbortRef.current) aiAbortRef.current.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+
+    setAiLoading(true);
+    try {
+      await updateActiveRecipe(targetRecipe, true);
+      const isRaw = RAW_EXT_RE.test(activeItem.fileName);
+      const aiEdge = previewMaxEdge || 2048;
+      if (isRaw) {
+        const res16 = await studioApi.renderAiPreview16(
+          activeItem.id,
+          targetRecipe,
+          wantMask,
+          controller.signal,
+          aiEdge
+        );
+        if (controller.signal.aborted) return;
+        setAiEngineLabel(res16.engine);
+        setAiPreviewUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+        setAiBuffer16({
+          width: res16.width,
+          height: res16.height,
+          data: res16.data,
+          isLinear: res16.isLinear,
+        });
+      } else {
+        const { url, engine } = await studioApi.renderAiPreview(
+          activeItem.id,
+          targetRecipe,
+          wantMask,
+          controller.signal,
+          aiEdge
+        );
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        setAiEngineLabel(engine);
+        setAiBuffer16(null);
+        setAiPreviewUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
+      }
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") {
+        console.warn("[AI Preview error]", err);
+      }
+    } finally {
+      if (!controller.signal.aborted) setAiLoading(false);
+    }
+  };
+
+  const hasAnyAiEnabled = (r: EditRecipe): boolean =>
+    Boolean(
+      r.retouch?.enabled ||
+        r.faceReshape?.enabled ||
+        r.bodyReshape?.enabled ||
+        r.backdropReplace?.enabled ||
+        r.aiDenoise?.enabled ||
+        r.lensBlur?.enabled ||
+        r.makeup?.enabled ||
+        r.relighting?.enabled ||
+        r.skyReplace?.enabled ||
+        r.colorTransfer?.enabled ||
+        (r.healSpots?.length ?? 0) > 0
+    );
+
+  const scheduleAutoAi = (nextRecipe: EditRecipe, maskOverride?: boolean) => {
+    const anyAiActive = hasAnyAiEnabled(nextRecipe);
+    if (aiTimerRef.current !== null) {
+      window.clearTimeout(aiTimerRef.current);
+      aiTimerRef.current = null;
+    }
+    if (!anyAiActive) {
+      // Immediately clear stale AI preview so canvas snaps back to untouched 16-bit RAW!
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
+      }
+      setAiLoading(false);
+      setAiBuffer16(null);
+      setAiPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    if (!autoAi) return;
+    aiTimerRef.current = window.setTimeout(() => {
+      void runAiRetouchPreview(nextRecipe, maskOverride);
+    }, 350);
+  };
+
+  const commitRetouch = () => {
+    const latest = getLatestRecipe();
+    void updateActiveRecipe(latest, true);
+    scheduleAutoAi(latest);
+  };
+
+  const handleSync = async () => {
+    const count = await syncSelectedFromActive();
+    setSyncNotice(count > 0 ? `Synced to ${count} photos` : "Select multiple photos in filmstrip first");
+    setTimeout(() => setSyncNotice(null), 2500);
+  };
+
+  // Phase 42: Load WYSIWYG Edited Preview for Reference photo (with instant proxy fallback)
+  const refItem = useMemo(
+    () => (refPhotoId ? items.find((it) => it.id === refPhotoId) ?? null : null),
+    [items, refPhotoId]
+  );
+  const refEditedUrl = useMemo(() => {
+    if (!refCompareMode || refExternal || !refItem) return null;
+    const s = JSON.stringify(refItem.recipe ?? {});
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return studioApi.exportPreviewUrl(refItem.id, 1600, `${refItem.updatedAt ?? ""}_${(h >>> 0).toString(36)}`);
+  }, [refCompareMode, refExternal, refItem]);
+
+  useEffect(() => {
+    if (!refEditedUrl) {
+      setRefLoadedUrl(null);
+      setRefLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRefLoading(true);
+    const img = new Image();
+    img.onload = () => {
+      if (!cancelled) {
+        setRefLoadedUrl(refEditedUrl);
+        setRefLoading(false);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setRefLoadedUrl(refPhotoId ? studioApi.proxyUrl(refPhotoId) : null);
+        setRefLoading(false);
+      }
+    };
+    img.src = refEditedUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [refEditedUrl, refPhotoId]);
+
+  useEffect(() => {
+    return () => {
+      if (refExternal?.url) URL.revokeObjectURL(refExternal.url);
+    };
+  }, [refExternal]);
+
+  const handleMatchFromRef = async () => {
+    if (!activeItem || refMatching) return;
+    setRefMatching(true);
+    try {
+      if (refExternal) {
+        const uploaded = await studioApi.uploadColorReference(refExternal.file);
+        const latest = getLatestRecipe();
+        const nextRecipe: EditRecipe = {
+          ...latest,
+          colorTransfer: {
+            ...(latest.colorTransfer ?? defaultColorTransfer()),
+            enabled: true,
+            referencePath: uploaded.path,
+            strength: Math.max(latest.colorTransfer?.strength ?? 0, 0.65),
+            protectSkin: true,
+          },
+        };
+        await updateActiveRecipe(nextRecipe, true, `Match Color: ${refExternal.name}`);
+        if (autoAi) scheduleAutoAi(nextRecipe);
+        setSyncNotice(`Matched look from ${refExternal.name}`);
+        setTimeout(() => setSyncNotice(null), 2500);
+      } else if (refPhotoId && refPhotoId !== activeItem.id) {
+        await studioApi.aiBatchMatch({
+          anchorId: refPhotoId,
+          targetIds: [activeItem.id],
+          copyCreativeLook: true,
+          matchExposure: true,
+          matchWhiteBalance: true,
+          matchSkinTone: true,
+          strength: 0.85,
+        });
+        await useStudioStore.getState().refreshCatalog();
+        setSyncNotice("Matched Exposure, WB & Look from Reference ✓");
+        setTimeout(() => setSyncNotice(null), 2500);
+      }
+    } catch {
+      setSyncNotice("Could not match reference color");
+      setTimeout(() => setSyncNotice(null), 2500);
+    } finally {
+      setRefMatching(false);
+    }
+  };
+
+  // Phase 41: Complete Reset All — resets Color, ALL AI stages, Masks, Spot Heal, 3D LUT & AI viewport texture
+  const handleResetAll = () => {
+    if (aiTimerRef.current !== null) {
+      window.clearTimeout(aiTimerRef.current);
+      aiTimerRef.current = null;
+    }
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+    setAiLoading(false);
+    setShowMaskOverlay(false);
+    setAiEngineLabel(null);
+    setAiBuffer16(null);
+    setAiPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setActiveMaskId(null);
+    setSelectedSpotId(null);
+    engineRef.current?.clearAiTexture();
+    const fresh = defaultRecipe();
+    void updateActiveRecipe(fresh, true, "Reset All");
+  };
+
+  // Phase 41: Reactive AI Viewport Clear Guard — if Undo/History/Snapshot turns off all AI stages,
+  // automatically clear any stale AI buffer/preview so the untouched original image is shown immediately!
+  const hasHealSpots = (recipe.healSpots?.length ?? 0) > 0;
+  useEffect(() => {
+    if (!aiModified && !hasHealSpots && !showMaskOverlay && (aiBuffer16 !== null || aiPreviewUrl !== null)) {
+      if (aiTimerRef.current !== null) {
+        window.clearTimeout(aiTimerRef.current);
+        aiTimerRef.current = null;
+      }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
+      }
+      setAiLoading(false);
+      setAiEngineLabel(null);
+      setAiBuffer16(null);
+      setAiPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+    }
+  }, [aiModified, hasHealSpots, showMaskOverlay, aiBuffer16, aiPreviewUrl]);
+
+  return (
+    <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
+      <div className="workspace-body">
+        {/* Left Sidebar: Presets & .xmp / .cube Import */}
+        {leftOpen && (
+          <aside className="sidebar-left" style={{ width: leftWidth }}>
+          <div className="panel-section">
+            <div
+              className="panel-title"
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}
+            >
+              <span>Presets & Film Lab</span>
+              <span style={{ fontSize: 10, color: "var(--text-2)", fontWeight: 400 }}>
+                Hover to preview
+              </span>
+            </div>
+
+            {/* Lightroom Classic Style Preset Amount Slider (0% - 150%) */}
+            {appliedPreset && (
+              <div
+                style={{
+                  marginBottom: 8,
+                  padding: "6px 7px",
+                  borderRadius: 4,
+                  background: "rgba(59, 130, 246, 0.10)",
+                  border: "1px solid rgba(59, 130, 246, 0.28)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    fontSize: 10.5,
+                    marginBottom: 4,
+                  }}
+                >
+                  <span style={{ color: "var(--accent)", fontWeight: 600 }}>
+                    {appliedPreset.preset.name}
+                  </span>
+                  <span style={{ fontVariantNumeric: "tabular-nums", color: "var(--text-1)" }}>
+                    {Math.round(appliedPreset.amount * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="lr-slider"
+                  min={0}
+                  max={1.5}
+                  step={0.01}
+                  value={appliedPreset.amount}
+                  onChange={(e) => {
+                    const nextAmt = Number(e.target.value);
+                    setAppliedPreset((prev) => (prev ? { ...prev, amount: nextAmt } : null));
+                    const nextRec = blendPresetSafely(
+                      appliedPreset.baseRecipe,
+                      appliedPreset.preset.recipe,
+                      nextAmt
+                    );
+                    void updateActiveRecipe(nextRec, false);
+                  }}
+                  onMouseUp={() => {
+                    if (!appliedPreset) return;
+                    const nextRec = blendPresetSafely(
+                      appliedPreset.baseRecipe,
+                      appliedPreset.preset.recipe,
+                      appliedPreset.amount
+                    );
+                    void updateActiveRecipe(
+                      nextRec,
+                      true,
+                      `Preset: ${appliedPreset.preset.name} (${Math.round(appliedPreset.amount * 100)}%)`
+                    );
+                  }}
+                  onDoubleClick={() => {
+                    setAppliedPreset((prev) => (prev ? { ...prev, amount: 1.0 } : null));
+                    const nextRec = blendPresetSafely(
+                      appliedPreset.baseRecipe,
+                      appliedPreset.preset.recipe,
+                      1.0
+                    );
+                    void updateActiveRecipe(nextRec, true, `Preset: ${appliedPreset.preset.name}`);
+                  }}
+                />
+              </div>
+            )}
+
+            {/* Instant Film Search */}
+            <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
+              <input
+                className="input"
+                style={{ fontSize: 11, padding: "4px 7px" }}
+                placeholder="Search 70+ tones (70s, Y2K, CCD, Fuji...)"
+                value={presetQuery}
+                onChange={(e) => setPresetQuery(e.target.value)}
+              />
+              {presetQuery && (
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => setPresetQuery("")}
+                  title="Clear search"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+
+            {/* Collapsible Film Simulation & User Preset Folders */}
+            <div
+              style={{ maxHeight: 300, overflowY: "auto", paddingRight: 2 }}
+              onMouseLeave={() => setHoveredPreset(null)}
+            >
+              {(() => {
+                const q = presetQuery.trim().toLowerCase();
+                const filtered = q
+                  ? presets.filter(
+                      (p) =>
+                        p.name.toLowerCase().includes(q) ||
+                        (p.category || "User").toLowerCase().includes(q)
+                    )
+                  : presets;
+                const favSet = new Set(favoritePresetIds);
+                const grouped = new Map<string, PresetItem[]>();
+                const favItems = filtered.filter((p) => favSet.has(p.id));
+                if (favItems.length > 0) {
+                  grouped.set("Favorites", favItems);
+                }
+                for (const p of filtered) {
+                  const cat = p.category || "User";
+                  if (!grouped.has(cat)) grouped.set(cat, []);
+                  grouped.get(cat)!.push(p);
+                }
+                const preferredOrder = [
+                  "Favorites",
+                  "Retro 70s–80s",
+                  "90s & Y2K CCD",
+                  "Wedding & Bridal",
+                  "Portrait & Skin Glow",
+                  "Cafe & Travel",
+                  "Moody & Fashion",
+                  "Fujifilm",
+                  "Kodak",
+                  "Cinema",
+                  "Street & Classic",
+                  "Asian Mood",
+                  "B&W",
+                  "User",
+                ];
+                const cats = [
+                  ...preferredOrder.filter((c) => grouped.has(c)),
+                  ...[...grouped.keys()].filter((c) => !preferredOrder.includes(c)),
+                ];
+                const catAccent: Record<string, string> = {
+                  Favorites: "#facc15",
+                  "Retro 70s–80s": "#fbbf24",
+                  "90s & Y2K CCD": "#22d3ee",
+                  "Wedding & Bridal": "#f9a8d4",
+                  "Portrait & Skin Glow": "#fda4af",
+                  "Cafe & Travel": "#34d399",
+                  "Moody & Fashion": "#818cf8",
+                  Fujifilm: "#22c55e",
+                  Kodak: "#f59e0b",
+                  Cinema: "#38bdf8",
+                  "Street & Classic": "#f97316",
+                  "Asian Mood": "#ec4899",
+                  "B&W": "#a1a1aa",
+                  User: "#c084fc",
+                };
+                if (cats.length === 0) {
+                  return (
+                    <div style={{ fontSize: 11, color: "var(--text-2)", padding: "8px 4px" }}>
+                      No matching presets
+                    </div>
+                  );
+                }
+                return cats.map((cat) => {
+                  const list = grouped.get(cat) ?? [];
+                  const isOpen = q ? true : (openPresetGroups[cat] ?? true);
+                  return (
+                    <div key={cat} style={{ marginBottom: 4 }}>
+                      <div
+                        className="list-item"
+                        style={{
+                          padding: "3px 6px",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: "var(--text-1)",
+                          background: "rgba(255,255,255,0.03)",
+                          borderRadius: 4,
+                        }}
+                        onClick={() =>
+                          setOpenPresetGroups((prev) => ({ ...prev, [cat]: !isOpen }))
+                        }
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: "50%",
+                              background: catAccent[cat] ?? "#94a3b8",
+                            }}
+                          />
+                          {cat === "Favorites" ? "★ Favorites" : cat}
+                        </span>
+                        <span style={{ fontSize: 10, color: "var(--text-2)" }}>{list.length}</span>
+                      </div>
+                      {isOpen && (
+                        <div style={{ paddingLeft: 8, marginTop: 2 }}>
+                          {list.map((p) => {
+                            const isSelected = appliedPreset?.preset.id === p.id;
+                            const isFav = favSet.has(p.id);
+                            return (
+                              <div
+                                key={`${cat}:${p.id}`}
+                                className="list-item"
+                                style={{
+                                  padding: "4px 7px",
+                                  fontSize: 11.5,
+                                  background: isSelected ? "rgba(59,130,246,0.20)" : undefined,
+                                  borderLeft: isSelected
+                                    ? "2px solid var(--accent)"
+                                    : "2px solid transparent",
+                                }}
+                                onMouseEnter={() => setHoveredPreset(p)}
+                                onClick={() => {
+                                  const baseSnap = JSON.parse(
+                                    JSON.stringify(
+                                      appliedPreset ? appliedPreset.baseRecipe : getLatestRecipe()
+                                    )
+                                  ) as EditRecipe;
+                                  const blended = blendPresetSafely(baseSnap, p.recipe, 1.0);
+                                  setHoveredPreset(null);
+                                  setAppliedPreset({
+                                    preset: p,
+                                    baseRecipe: baseSnap,
+                                    amount: 1.0,
+                                  });
+                                  void updateActiveRecipe(blended, true, `Preset: ${p.name}`);
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    minWidth: 0,
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  {p.swatch && p.swatch.length >= 3 && (
+                                    <span
+                                      style={{
+                                        display: "inline-flex",
+                                        borderRadius: 3,
+                                        overflow: "hidden",
+                                        border: "1px solid rgba(255,255,255,0.18)",
+                                        flexShrink: 0,
+                                      }}
+                                      aria-hidden="true"
+                                    >
+                                      {p.swatch.slice(0, 3).map((hex, si) => (
+                                        <span
+                                          key={si}
+                                          style={{
+                                            width: 5,
+                                            height: 11,
+                                            background: hex,
+                                            display: "block",
+                                          }}
+                                        />
+                                      ))}
+                                    </span>
+                                  )}
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {p.name}
+                                  </span>
+                                </span>
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <span
+                                    role="button"
+                                    title={isFav ? "Remove from Favorites" : "Add to Favorites"}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleFavoritePreset(p.id);
+                                    }}
+                                    style={{
+                                      fontSize: 12,
+                                      lineHeight: 1,
+                                      color: isFav ? "#facc15" : "var(--text-2)",
+                                      opacity: isFav ? 1 : 0.45,
+                                      padding: "0 2px",
+                                      cursor: "pointer",
+                                    }}
+                                  >
+                                    {isFav ? "★" : "☆"}
+                                  </span>
+                                  {!p.id.startsWith("film_") &&
+                                    !p.id.startsWith("tone_") &&
+                                    !p.id.startsWith("retro_") && (
+                                    <span
+                                      role="button"
+                                      title="Delete preset"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (appliedPreset?.preset.id === p.id) {
+                                          setAppliedPreset(null);
+                                        }
+                                        void deletePreset(p.id);
+                                      }}
+                                      style={{
+                                        fontSize: 12,
+                                        lineHeight: 1,
+                                        color: "var(--text-2)",
+                                        opacity: 0.55,
+                                        padding: "0 2px",
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      ×
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+
+            <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+              <input
+                className="input"
+                placeholder="Save preset name..."
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+              />
+              <button
+                className="btn"
+                title="Save current recipe as preset"
+                onClick={() => {
+                  if (!presetName.trim()) return;
+                  void savePreset(presetName.trim(), recipe);
+                  setPresetName("");
+                }}
+              >
+                <Save size={13} />
+              </button>
+            </div>
+
+            {/* Pro Lightroom .xmp / .lrtemplate / .zip Multi-Import & .xmp Export */}
+            <input
+              ref={xmpFileInputRef}
+              type="file"
+              accept=".xmp,.lrtemplate,.zip"
+              multiple
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const fl = e.target.files ? Array.from(e.target.files) : [];
+                e.target.value = "";
+                if (fl.length === 0) return;
+                void importPresetFiles(fl)
+                  .then((res) => {
+                    const cats = new Set(res.imported.map((p) => p.category || "Imported XMP"));
+                    if (cats.size > 0) {
+                      setOpenPresetGroups((prev) => {
+                        const next = { ...prev };
+                        for (const c of cats) next[c] = true;
+                        return next;
+                      });
+                    }
+                    const msg =
+                      res.imported.length > 0
+                        ? `Imported ${res.imported.length} Lightroom preset${res.imported.length > 1 ? "s" : ""}`
+                        : `No valid presets found (${res.skipped.length} skipped)`;
+                    setPresetNotice(msg);
+                    setTimeout(() => setPresetNotice(null), 3500);
+                  })
+                  .catch((err) => {
+                    setPresetNotice(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+                    setTimeout(() => setPresetNotice(null), 4000);
+                  });
+              }}
+            />
+            <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+              <button
+                className="btn"
+                style={{
+                  flex: 1,
+                  fontSize: 10.5,
+                  padding: "4px 6px",
+                  justifyContent: "center",
+                  whiteSpace: "nowrap",
+                }}
+                onClick={() => xmpFileInputRef.current?.click()}
+                title="Import Lightroom .xmp, .lrtemplate, or .zip preset packs"
+              >
+                <Upload size={11} /> Import XMP
+              </button>
+              <button
+                className="btn"
+                style={{
+                  flex: 1,
+                  fontSize: 10.5,
+                  padding: "4px 6px",
+                  justifyContent: "center",
+                  whiteSpace: "nowrap",
+                }}
+                disabled={!activeItem}
+                onClick={() => {
+                  const expName =
+                    presetName.trim() ||
+                    appliedPreset?.preset.name ||
+                    (activeItem ? activeItem.fileName.replace(/\.[^.]+$/, "") : "AMEZI_Preset");
+                  void studioApi
+                    .exportPresetXmp(expName, recipe)
+                    .then((blob) => {
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `${expName}.xmp`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      setPresetNotice(`Exported ${expName}.xmp`);
+                      setTimeout(() => setPresetNotice(null), 3000);
+                    })
+                    .catch((err) => {
+                      setPresetNotice(`Export error: ${err instanceof Error ? err.message : String(err)}`);
+                      setTimeout(() => setPresetNotice(null), 3500);
+                    });
+                }}
+                title="Export current Develop recipe as a Lightroom .xmp preset"
+              >
+                Export XMP
+              </button>
+            </div>
+            {presetNotice && (
+              <div style={{ fontSize: 10, color: "var(--accent)", marginTop: 5 }}>
+                {presetNotice}
+              </div>
+            )}
+          </div>
+
+          {/* Per-Photo Snapshots Panel (Save Named Drafts + 60fps Hover Preview) */}
+          <div className="panel-section">
+            <div
+              className="panel-title"
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}
+            >
+              <span>Snapshots ({snapshots.length})</span>
+              <span style={{ fontSize: 10, color: "var(--text-2)", fontWeight: 400 }}>
+                Hover to preview
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
+              <input
+                className="input"
+                style={{ fontSize: 11, padding: "4px 6px" }}
+                placeholder="Snapshot name..."
+                value={snapName}
+                onChange={(e) => setSnapName(e.target.value)}
+              />
+              <button
+                className="btn"
+                disabled={!activeItem}
+                title="Save Snapshot of current edit"
+                onClick={() => {
+                  if (!activeItem) return;
+                  const label = snapName.trim() || `Snapshot ${snapshots.length + 1}`;
+                  void studioApi.createSnapshot(activeItem.id, label, recipe).then((created) => {
+                    setSnapshots((prev) => [created, ...prev]);
+                    setSnapName("");
+                  });
+                }}
+              >
+                <Save size={12} />
+              </button>
+            </div>
+            <div
+              style={{ maxHeight: 110, overflowY: "auto", display: "flex", flexDirection: "column", gap: 2 }}
+              onMouseLeave={() => setHoveredSnap(null)}
+            >
+              {snapshots.length > 0 ? (
+                snapshots.map((sn) => (
+                  <div
+                    key={sn.id}
+                    className="list-item"
+                    style={{ padding: "4px 7px", fontSize: 11 }}
+                    onMouseEnter={() => setHoveredSnap(sn)}
+                    onClick={() => {
+                      setHoveredSnap(null);
+                      void updateActiveRecipe(sn.recipe, true, `Snapshot: ${sn.name}`);
+                    }}
+                    title="Click to restore snapshot"
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {sn.name}
+                    </span>
+                    <span
+                      role="button"
+                      title="Delete snapshot"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void studioApi.deleteSnapshot(sn.id).then(() => {
+                          setSnapshots((prev) => prev.filter((x) => x.id !== sn.id));
+                        });
+                      }}
+                      style={{ color: "var(--text-2)", fontSize: 12, padding: "0 2px", cursor: "pointer" }}
+                    >
+                      ×
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <div style={{ fontSize: 10.5, color: "var(--text-2)", padding: "2px 2px" }}>
+                  No snapshots saved yet.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Per-Photo History Panel (Lightroom Classic Style — up to 50 steps) */}
+          <div className="panel-section">
+            <div
+              className="panel-title"
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <History size={12} /> History ({activeHistory?.entries.length ?? 0})
+              </span>
+              <span style={{ fontSize: 10, color: "var(--text-2)", fontWeight: 400 }}>
+                Ctrl+Z / Ctrl+Y
+              </span>
+            </div>
+            <div
+              style={{
+                maxHeight: 170,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {activeHistory ? (
+                [...activeHistory.entries].reverse().map((entry, revIdx) => {
+                  const realIdx = activeHistory.entries.length - 1 - revIdx;
+                  const isCurrent = realIdx === activeHistory.index;
+                  const isFuture = realIdx > activeHistory.index;
+                  return (
+                    <div
+                      key={entry.id}
+                      className="list-item"
+                      style={{
+                        padding: "4px 7px",
+                        fontSize: 11,
+                        background: isCurrent ? "rgba(59,130,246,0.22)" : undefined,
+                        borderLeft: isCurrent ? "2px solid var(--accent)" : "2px solid transparent",
+                        opacity: isFuture ? 0.45 : 1,
+                      }}
+                      onClick={() => {
+                        if (!activeItem) return;
+                        const target = jumpHistory(activeItem.id, realIdx);
+                        if (target) void updateActiveRecipe(target, true, false);
+                      }}
+                      title="Click to jump to this edit step"
+                    >
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          color: isCurrent ? "#fff" : "var(--text-1)",
+                        }}
+                      >
+                        {entry.label}
+                      </span>
+                      <span style={{ fontSize: 9, color: "var(--text-2)", flexShrink: 0 }}>
+                        #{realIdx + 1}
+                      </span>
+                    </div>
+                  );
+                })
+              ) : (
+                <div style={{ fontSize: 11, color: "var(--text-2)", padding: "4px 2px" }}>
+                  No edits recorded yet.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="panel-section">
+            <div
+              className="panel-title"
+              style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}
+            >
+              <span>3D .cube LUT</span>
+              <span style={{ fontSize: 10, color: "var(--text-2)", fontWeight: 400 }}>
+                GPU 60fps
+              </span>
+            </div>
+
+            <input
+              ref={lutFileInputRef}
+              type="file"
+              accept=".cube,.zip"
+              multiple
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const fl = e.target.files ? Array.from(e.target.files) : [];
+                e.target.value = "";
+                if (fl.length === 0) return;
+                void studioApi
+                  .importLutFiles(fl)
+                  .then(async (res) => {
+                    const updated = await studioApi.listLuts();
+                    setLutLibrary(updated.luts);
+                    const msg =
+                      res.imported.length > 0
+                        ? `Imported ${res.imported.length} LUT${res.imported.length > 1 ? "s" : ""}`
+                        : `No valid .cube LUTs (${res.skipped.length} skipped)`;
+                    setLutNotice(msg);
+                    setTimeout(() => setLutNotice(null), 3500);
+                  })
+                  .catch((err) => {
+                    setLutNotice(`LUT error: ${err instanceof Error ? err.message : String(err)}`);
+                    setTimeout(() => setLutNotice(null), 4000);
+                  });
+              }}
+            />
+
+            <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+              <button
+                className="btn"
+                style={{
+                  flex: 1,
+                  fontSize: 10.5,
+                  padding: "4px 6px",
+                  justifyContent: "center",
+                  whiteSpace: "nowrap",
+                }}
+                onClick={() => lutFileInputRef.current?.click()}
+                title="Import .cube or .zip 3D LUT packs"
+              >
+                <Upload size={11} /> Import .cube
+              </button>
+              <button
+                className="btn"
+                style={{
+                  flex: 1,
+                  fontSize: 10.5,
+                  padding: "4px 6px",
+                  justifyContent: "center",
+                  whiteSpace: "nowrap",
+                }}
+                disabled={!activeItem}
+                onClick={() => {
+                  const expName =
+                    presetName.trim() ||
+                    appliedPreset?.preset.name ||
+                    (activeItem ? activeItem.fileName.replace(/\.[^.]+$/, "") : "AMEZI_Grade");
+                  void studioApi
+                    .exportCubeLut(expName, recipe, 33)
+                    .then((blob) => {
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `${expName}.cube`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      setLutNotice(`Exported ${expName}.cube (33³)`);
+                      setTimeout(() => setLutNotice(null), 3000);
+                    })
+                    .catch((err) => {
+                      setLutNotice(`Export error: ${err instanceof Error ? err.message : String(err)}`);
+                      setTimeout(() => setLutNotice(null), 3500);
+                    });
+                }}
+                title="Export current color grade as a 33x33x33 .cube LUT for DaVinci Resolve / cameras"
+              >
+                Export .cube
+              </button>
+            </div>
+
+            {/* Scrollable LUT Library with 60fps Hover Preview */}
+            <div
+              style={{ maxHeight: 130, overflowY: "auto", paddingRight: 2 }}
+              onMouseLeave={() => setHoveredLutPath(null)}
+            >
+              <div
+                className="list-item"
+                style={{
+                  padding: "4px 7px",
+                  fontSize: 11,
+                  background: !recipe.lut.path ? "rgba(59,130,246,0.18)" : undefined,
+                  borderLeft: !recipe.lut.path
+                    ? "2px solid var(--accent)"
+                    : "2px solid transparent",
+                }}
+                onMouseEnter={() => setHoveredLutPath(null)}
+                onClick={() => {
+                  setHoveredLutPath(null);
+                  void updateActiveRecipe(
+                    { ...recipe, lut: { ...recipe.lut, path: null } },
+                    true,
+                    "Clear 3D LUT"
+                  );
+                }}
+              >
+                <span style={{ color: "var(--text-2)" }}>None (Off)</span>
+              </div>
+              {lutLibrary.map((lut) => {
+                const isActive = recipe.lut.path === lut.path;
+                return (
+                  <div
+                    key={lut.id}
+                    className="list-item"
+                    style={{
+                      padding: "4px 7px",
+                      fontSize: 11,
+                      background: isActive ? "rgba(59,130,246,0.20)" : undefined,
+                      borderLeft: isActive
+                        ? "2px solid var(--accent)"
+                        : "2px solid transparent",
+                    }}
+                    onMouseEnter={() => setHoveredLutPath(lut.path)}
+                    onClick={() => {
+                      setHoveredLutPath(null);
+                      const nextInt = recipe.lut.intensity > 0.01 ? recipe.lut.intensity : 1.0;
+                      void updateActiveRecipe(
+                        { ...recipe, lut: { path: lut.path, intensity: nextInt } },
+                        true,
+                        `3D LUT: ${lut.name}`
+                      );
+                    }}
+                  >
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {lut.name}
+                    </span>
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>{lut.size}³</span>
+                      <span
+                        role="button"
+                        title="Delete LUT"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void studioApi.deleteLut(lut.filename).then(async () => {
+                            lutCacheRef.current.delete(lut.path);
+                            if (recipe.lut.path === lut.path) {
+                              void updateActiveRecipe(
+                                { ...recipe, lut: { ...recipe.lut, path: null } },
+                                true,
+                                "Remove 3D LUT"
+                              );
+                            }
+                            const updated = await studioApi.listLuts();
+                            setLutLibrary(updated.luts);
+                          });
+                        }}
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 1,
+                          color: "var(--text-2)",
+                          opacity: 0.55,
+                          cursor: "pointer",
+                        }}
+                      >
+                        ×
+                      </span>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {lutNotice && (
+              <div style={{ fontSize: 10, color: "var(--accent)", marginTop: 4 }}>{lutNotice}</div>
+            )}
+
+            <div style={{ marginTop: 8 }}>
+              <SliderControl
+                label="LUT Intensity"
+                value={recipe.lut.intensity}
+                min={0}
+                max={1}
+                step={0.02}
+                defaultValue={1}
+                onChange={(v) =>
+                  void updateActiveRecipe({ ...recipe, lut: { ...recipe.lut, intensity: v } }, false)
+                }
+                onCommit={commitRecipe}
+              />
+            </div>
+          </div>
+        </aside>
+        )}
+
+        <ResizeHandle
+          direction="vertical"
+          side="left"
+          isOpen={leftOpen}
+          onResize={(dx) => setLeftWidth(leftWidth + dx)}
+          onToggleOpen={toggleLeft}
+          onResetSize={() => setLeftWidth(240)}
+        />
+
+        {/* Center: WebGL2 60fps 16-bit HDR Viewport */}
+        <main className="center-stage">
+          <div className="grid-toolbar" style={{ gap: 4, padding: "0 8px" }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 1, background: "rgba(255,255,255,0.04)", padding: 2, borderRadius: 5, border: "1px solid var(--border)" }}>
+              <button
+                className={`btn ${effectiveCompare === "split" ? "btn-primary" : ""}`}
+                style={{ padding: "3px 5px", fontSize: 10.5, border: "none" }}
+                onClick={() => setCompareMode((m) => (m === "split" ? "off" : "split"))}
+                title="Split Wipe Before / After (drag divider on photo)"
+              >
+                <SplitSquareHorizontal size={12} /> Split
+              </button>
+              <button
+                className={`btn ${effectiveCompare === "side-by-side" ? "btn-primary" : ""}`}
+                style={{ padding: "3px 5px", fontSize: 10.5, border: "none" }}
+                onClick={() => setCompareMode((m) => (m === "side-by-side" ? "off" : "side-by-side"))}
+                title="Side-by-Side Before / After with Synced Zoom & Pan (Y)"
+              >
+                <Columns2 size={12} /> Y/Y
+              </button>
+              <button
+                className={`btn ${effectiveCompare === "before" ? "btn-primary" : ""}`}
+                style={{ padding: "3px 5px", fontSize: 10.5, border: "none" }}
+                onClick={() => {
+                  setRefCompareMode(false);
+                  setCompareMode((m) => (m === "before" ? "off" : "before"));
+                }}
+                onMouseDown={() => setHoldBefore(true)}
+                onMouseUp={() => setHoldBefore(false)}
+                onMouseLeave={() => setHoldBefore(false)}
+                title="Full-Screen Before (\ toggle, or hold Space)"
+              >
+                <Eye size={12} /> Before
+              </button>
+              <button
+                className={`btn ${refCompareMode ? "btn-primary" : ""}`}
+                style={{ padding: "3px 5px", fontSize: 10.5, border: "none" }}
+                onClick={() => {
+                  setRefCompareMode((v) => {
+                    const next = !v;
+                    if (next) setCompareMode("off");
+                    return next;
+                  });
+                }}
+                title="2-Photo Reference Compare View (C)"
+              >
+                Ref
+              </button>
+            </div>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+              <button
+                className="btn"
+                style={{ padding: "4px 6px", fontSize: 11 }}
+                onClick={handleUndo}
+                disabled={!canUndo}
+                title="Undo (Ctrl+Z)"
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                className="btn"
+                style={{ padding: "4px 6px", fontSize: 11 }}
+                onClick={handleRedo}
+                disabled={!canRedo}
+                title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
+              >
+                <Redo2 size={13} />
+              </button>
+            </div>
+            <button
+              className="btn"
+              style={{ padding: "3px 6px", fontSize: 10.5 }}
+              onClick={() => activeItem && setCopyModalOpen(true)}
+              disabled={!activeItem}
+              title="Copy Develop Settings (Ctrl+Shift+C)"
+            >
+              <ClipboardCopy size={12} /> Copy
+            </button>
+            <button
+              className={`btn ${copiedSettings ? "btn-primary" : ""}`}
+              style={{ padding: "3px 6px", fontSize: 10.5 }}
+              onClick={() => {
+                void pasteSettingsToSelection().then((count) => {
+                  if (count > 0) {
+                    setSyncNotice(`Pasted settings to ${count} photo${count > 1 ? "s" : ""}`);
+                    setTimeout(() => setSyncNotice(null), 2500);
+                  }
+                });
+              }}
+              disabled={!copiedSettings || !activeItem}
+              title={
+                copiedSettings
+                  ? `Paste settings from ${copiedSettings.sourceName} (Ctrl+Shift+V)`
+                  : "Copy settings from a photo first (Ctrl+Shift+C)"
+              }
+            >
+              <ClipboardPaste size={12} /> Paste
+            </button>
+            <button
+              className="btn"
+              style={{ padding: "3px 6px", fontSize: 10.5 }}
+              onClick={() => activeItem && void createVirtualCopy(activeItem.id)}
+              disabled={!activeItem}
+              title="Create Virtual Copy"
+            >
+              <Copy size={12} /> V-Copy
+            </button>
+            <button
+              className="btn"
+              style={{ padding: "3px 6px", fontSize: 10.5 }}
+              onClick={() => void handleSync()}
+              disabled={!activeItem}
+              title="Sync settings to selected filmstrip photos"
+            >
+              <RefreshCw size={12} /> Sync ({selectedIds.length})
+            </button>
+            <button
+              className="btn"
+              style={{ padding: "3px 6px", fontSize: 10.5 }}
+              onClick={() => setAiMatchModalOpen(true)}
+              disabled={!activeItem || items.length < 2}
+              title="AI Batch Match Exposure, White Balance & Skin Tone to selected/other photos"
+            >
+              <Sparkles size={12} /> AI Match
+            </button>
+            {syncNotice && <span style={{ color: "var(--accent)", fontSize: 10.5, whiteSpace: "nowrap" }}>{syncNotice}</span>}
+
+            <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <span
+                className="brand-badge"
+                style={{ fontSize: 9.5, padding: "2px 5px" }}
+                title={
+                  is16BitActive
+                    ? "16-bit Precision RAW Pipeline (WebGL2 RGBA16F)"
+                    : hdrFallbackReason
+                      ? `8-bit fallback: ${hdrFallbackReason}`
+                      : "8-bit Standard Image Pipeline"
+                }
+              >
+                {rawLoading
+                  ? "16b..."
+                  : is16BitActive
+                    ? "16-BIT"
+                    : `${(activeItem?.fileName.split(".").pop() ?? "IMG").toUpperCase()} 8b`}
+              </span>
+              <select
+                className="zoom-select"
+                style={{ fontSize: 10.5, padding: "3px 4px" }}
+                value={
+                  zoomPan.zoom === "fit"
+                    ? "fit"
+                    : [0.5, 1, 2, 4, 8].find((z) => Math.abs((zoomPan.zoom as number) - z) < 0.02)
+                      ? String([0.5, 1, 2, 4, 8].find((z) => Math.abs((zoomPan.zoom as number) - z) < 0.02))
+                      : "custom"
+                }
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "fit") zoomPan.resetToFit();
+                  else if (v !== "custom") zoomPan.zoomToAtPoint(Number(v));
+                }}
+                title="Zoom Level (Wheel at cursor, +/-, 0=Fit, 1=100%)"
+              >
+                <option value="fit">Fit ({zoomPan.zoomPercent}%)</option>
+                {zoomPan.zoom !== "fit" &&
+                  ![0.5, 1, 2, 4, 8].some((z) => Math.abs((zoomPan.zoom as number) - z) < 0.02) && (
+                    <option value="custom">{zoomPan.zoomPercent}%</option>
+                  )}
+                <option value="0.5">50%</option>
+                <option value="1">100%</option>
+                <option value="2">200%</option>
+                <option value="4">400%</option>
+                <option value="8">800%</option>
+              </select>
+              <button
+                className="btn"
+                style={{ padding: "3px 7px", fontSize: 10.5 }}
+                onClick={handleResetAll}
+                title="Reset all Color, AI, Masks, Heal & Effects"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <div
+            ref={wrapRef}
+            className="develop-canvas-wrap"
+            style={{
+              position: "relative",
+              cursor: splitDragRef.current
+                ? "ew-resize"
+                : eyedropperActive
+                  ? "crosshair"
+                  : zoomPan.isDragging
+                    ? "grabbing"
+                    : zoomPan.canPan
+                      ? "grab"
+                      : "zoom-in",
+              userSelect: "none",
+            }}
+            onMouseDown={(e) => {
+              if (splitDragRef.current || eyedropperActive || e.button !== 0) return;
+              zoomPan.startPan(e.clientX, e.clientY);
+            }}
+            onMouseMove={(e) => {
+              if (splitDragRef.current && canvasRef.current) {
+                const rect = canvasRef.current.getBoundingClientRect();
+                if (rect.width > 0) {
+                  const nx = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / rect.width));
+                  setSplit(nx);
+                }
+                return;
+              }
+              zoomPan.movePan(e.clientX, e.clientY, zoomPan.containerRef.current?.getBoundingClientRect());
+            }}
+            onMouseUp={() => {
+              splitDragRef.current = false;
+              zoomPan.endPan();
+            }}
+            onMouseLeave={() => {
+              splitDragRef.current = false;
+              zoomPan.endPan();
+            }}
+            onDoubleClick={(e) => {
+              if (eyedropperActive || splitDragRef.current) return;
+              const target = e.target as Node | null;
+              const inBeforePane =
+                effectiveCompare === "side-by-side" &&
+                beforePaneRef.current &&
+                target &&
+                beforePaneRef.current.contains(target);
+              const anchorRect = inBeforePane
+                ? beforePaneRef.current!.getBoundingClientRect()
+                : zoomPan.containerRef.current?.getBoundingClientRect();
+              zoomPan.handleDoubleClick(e.clientX, e.clientY, anchorRect);
+            }}
+          >
+            {activeItem ? (
+              <div
+                style={
+                  effectiveCompare === "side-by-side" || refCompareMode
+                    ? {
+                        display: "grid",
+                        gridTemplateColumns:
+                          refCompareMode && refLayout === "tb" ? "1fr" : "1fr 1fr",
+                        gridTemplateRows:
+                          refCompareMode && refLayout === "tb" ? "1fr 1fr" : "1fr",
+                        gap: 2,
+                        width: "100%",
+                        height: "100%",
+                        background: "var(--border)",
+                      }
+                    : {
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        width: "100%",
+                        height: "100%",
+                      }
+                }
+              >
+                {/* Left/Top Pane (Phase 42: Pro Reference View — WYSIWYG Edited + Synced Zoom/Pan + Upload + Match) */}
+                {refCompareMode && (
+                  <div
+                    style={{
+                      position: "relative",
+                      overflow: "hidden",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      background: "#121316",
+                      width: "100%",
+                      height: "100%",
+                    }}
+                  >
+                    <input
+                      ref={refFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const url = URL.createObjectURL(file);
+                        setRefExternal((prev) => {
+                          if (prev?.url) URL.revokeObjectURL(prev.url);
+                          return { file, url, name: file.name };
+                        });
+                        e.target.value = "";
+                      }}
+                    />
+                    {(() => {
+                      const imgSrc = refExternal
+                        ? refExternal.url
+                        : refLoadedUrl === refEditedUrl && refEditedUrl
+                          ? refEditedUrl
+                          : refPhotoId
+                            ? studioApi.proxyUrl(refPhotoId)
+                            : null;
+                      const relScale =
+                        refSyncZoom && zoomPan.fitScale > 0
+                          ? zoomPan.effectiveScale / zoomPan.fitScale
+                          : 1;
+                      return imgSrc ? (
+                        <img
+                          src={imgSrc}
+                          alt="Reference photo"
+                          style={{
+                            maxWidth: "100%",
+                            maxHeight: "100%",
+                            objectFit: "contain",
+                            display: "block",
+                            userSelect: "none",
+                            pointerEvents: "none",
+                            transform: refSyncZoom
+                              ? `translate(${zoomPan.pan.x}px, ${zoomPan.pan.y}px) scale(${relScale})`
+                              : "none",
+                            transformOrigin: "center center",
+                            willChange: "transform",
+                          }}
+                        />
+                      ) : (
+                        <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                          Select or upload a reference photo
+                        </span>
+                      );
+                    })()}
+                    <div
+                      style={{
+                        position: "absolute",
+                        top: 8,
+                        left: 8,
+                        right: 8,
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 5,
+                        pointerEvents: "auto",
+                      }}
+                    >
+                      <span
+                        style={{
+                          padding: "3px 7px",
+                          borderRadius: 4,
+                          fontSize: 10,
+                          fontWeight: 700,
+                          background: "rgba(59,130,246,0.88)",
+                          color: "#fff",
+                        }}
+                      >
+                        REF{refLoading ? " ···" : ""}
+                      </span>
+                      {refExternal ? (
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                            fontSize: 11,
+                            padding: "2px 7px",
+                            borderRadius: 4,
+                            background: "rgba(15,17,22,0.88)",
+                            border: "1px solid var(--border)",
+                            color: "#e2e8f0",
+                            maxWidth: 165,
+                          }}
+                        >
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {refExternal.name}
+                          </span>
+                          <button
+                            type="button"
+                            style={{
+                              background: "none",
+                              border: "none",
+                              color: "var(--text-2)",
+                              cursor: "pointer",
+                              padding: 0,
+                              fontSize: 12,
+                              lineHeight: 1,
+                            }}
+                            title="Clear external reference"
+                            onClick={() => setRefExternal(null)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ) : (
+                        <select
+                          className="select"
+                          style={{ maxWidth: 165, fontSize: 11, padding: "2px 6px", background: "rgba(15,17,22,0.88)" }}
+                          value={refPhotoId ?? ""}
+                          onChange={(e) => setRefPhotoId(e.target.value || null)}
+                        >
+                          {items.map((it) => (
+                            <option key={it.id} value={it.id}>
+                              {it.fileName}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "2px 6px", fontSize: 10.5, background: "rgba(15,17,22,0.88)" }}
+                        onClick={() => refFileInputRef.current?.click()}
+                        title="Upload external moodboard / client reference photo"
+                      >
+                        <Upload size={11} /> Upload
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "2px 6px", fontSize: 10.5, background: "rgba(15,17,22,0.88)" }}
+                        onClick={() => setRefLayout((l) => (l === "lr" ? "tb" : "lr"))}
+                        title="Toggle Side-by-Side (L|R) / Top-Bottom (T/B) layout"
+                      >
+                        {refLayout === "lr" ? "L | R" : "T / B"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${refSyncZoom ? "btn-primary" : ""}`}
+                        style={{
+                          padding: "2px 6px",
+                          fontSize: 10.5,
+                          background: refSyncZoom ? undefined : "rgba(15,17,22,0.88)",
+                        }}
+                        onClick={() => setRefSyncZoom((z) => !z)}
+                        title="Sync Zoom & Pan with active photo"
+                      >
+                        Sync Zoom
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ padding: "2px 7px", fontSize: 10.5 }}
+                        disabled={refMatching || (!refExternal && (!refPhotoId || refPhotoId === activeItem.id))}
+                        onClick={() => void handleMatchFromRef()}
+                        title="1-Click Match Exposure, WB & Color Look from Reference"
+                      >
+                        <Sparkles size={11} /> {refMatching ? "Matching..." : "Match Color"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Left Pane (only mounted in Side-by-Side mode): BEFORE (Untouched Original + Camera Match) */}
+                {!refCompareMode && effectiveCompare === "side-by-side" && (
+                  <div
+                    ref={beforePaneRef}
+                    style={{
+                      position: "relative",
+                      overflow: "hidden",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      background: "#141414",
+                      width: "100%",
+                      height: "100%",
+                    }}
+                  >
+                    <canvas
+                      ref={beforeCanvasRef}
+                      style={{
+                        maxWidth: "none",
+                        maxHeight: "none",
+                        transform: `translate(${zoomPan.pan.x}px, ${zoomPan.pan.y}px) scale(${zoomPan.effectiveScale})`,
+                        transformOrigin: "center center",
+                        display: "block",
+                        willChange: "transform",
+                      }}
+                    />
+                    <span
+                      style={{
+                        position: "absolute",
+                        top: 10,
+                        left: 10,
+                        padding: "3px 8px",
+                        borderRadius: 4,
+                        fontSize: 10,
+                        fontWeight: 600,
+                        letterSpacing: 0.6,
+                        background: "rgba(0,0,0,0.68)",
+                        color: "#e5e5e5",
+                        border: "1px solid rgba(255,255,255,0.16)",
+                        pointerEvents: "none",
+                      }}
+                    >
+                      BEFORE
+                    </span>
+                  </div>
+                )}
+
+                {/* Main WebGL2 Canvas Pane (NEVER unmounts when switching compare modes!) */}
+                <div
+                  key="main-gl-pane"
+                  ref={zoomPan.containerRef}
+                  onContextMenu={(e) => {
+                    if (!activeItem || cropMode || maskMode || healMode || eyedropperActive || pcPickerActive) {
+                      return;
+                    }
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCtxMenu({ x: e.clientX, y: e.clientY, item: activeItem, surface: "develop" });
+                  }}
+                  style={{
+                    position: "relative",
+                    overflow: "hidden",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    background: effectiveCompare === "side-by-side" ? "#141414" : "transparent",
+                    width: "100%",
+                    height: "100%",
+                  }}
+                >
+                  <div
+                    style={{
+                      position: "relative",
+                      display: "inline-flex",
+                      transform: `translate(${zoomPan.pan.x}px, ${zoomPan.pan.y}px) scale(${zoomPan.effectiveScale})`,
+                      transformOrigin: "center center",
+                      willChange: "transform",
+                    }}
+                  >
+                    <canvas
+                      ref={canvasRef}
+                      onClick={handleCanvasClick}
+                      style={{
+                        maxWidth: "none",
+                        maxHeight: "none",
+                        display: "block",
+                        cursor:
+                          eyedropperActive || pcPickerActive || focusPickActive || lightPickActive
+                            ? "crosshair"
+                            : undefined,
+                      }}
+                    />
+                    {(focusPickActive || lightPickActive || pcPickerActive || eyedropperActive) && (
+                      <div
+                        style={{
+                          position: "fixed",
+                          top: 56,
+                          left: "50%",
+                          transform: "translateX(-50%)",
+                          zIndex: 40,
+                          padding: "5px 12px",
+                          borderRadius: 999,
+                          background: "rgba(15,23,42,0.92)",
+                          border: "1px solid var(--accent)",
+                          color: "#f8fafc",
+                          fontSize: 11.5,
+                          fontWeight: 500,
+                          pointerEvents: "none",
+                          boxShadow: "0 4px 16px rgba(0,0,0,0.45)",
+                        }}
+                      >
+                        {focusPickActive
+                          ? "Click on photo to set AI Lens Blur Focus Point (Esc to cancel)"
+                          : lightPickActive
+                          ? "Click on photo to place 3D Studio Key Light (Esc to cancel)"
+                          : pcPickerActive
+                          ? "Click on photo to sample Point Color swatch (Esc to cancel)"
+                          : "Click a neutral area for White Balance Eyedropper (Esc to cancel)"}
+                      </div>
+                    )}
+
+                    {/* Interactive 8-Handle Crop & Straighten Frame Overlay (R key) */}
+                    {cropMode && cropDraft && (
+                      <CropFrameOverlay
+                        crop={cropDraft}
+                        imageAspect={
+                          (cropDraft.rotate90 ?? 0) % 2 === 1
+                            ? (sourceSizeRef.current.height || 1) / Math.max(1, sourceSizeRef.current.width)
+                            : (sourceSizeRef.current.width || 1) / Math.max(1, sourceSizeRef.current.height)
+                        }
+                        uiScale={zoomPan.effectiveScale}
+                        guide={cropGuide}
+                        onChange={setCropDraft}
+                      />
+                    )}
+
+                    {/* Interactive Local Masking Canvas Overlay (M key — Radial, Linear, Universal Add/Sub Brush) */}
+                    {maskMode && !cropMode && !healMode && activeMaskObj && (
+                      <MaskCanvasOverlay
+                        activeMask={activeMaskObj}
+                        uiScale={zoomPan.effectiveScale}
+                        brushRadius={brushRadius}
+                        brushMode={maskBrushMode}
+                        onBrushStrokeStart={() => setShowMaskRedOverlay(true)}
+                        onBrushRadiusChange={setBrushRadius}
+                        onUpdateMask={handleUpdateMask}
+                      />
+                    )}
+
+                    {/* Interactive Optical Lens Flare Light Source Pin */}
+                    {!cropMode && !maskMode && !healMode && showFlarePin && effects.flareAmount > 0.5 && (
+                      <FlarePinOverlay
+                        x={effects.flareX}
+                        y={effects.flareY}
+                        uiScale={zoomPan.effectiveScale}
+                        onChange={(nx, ny, commit) => {
+                          const latest = getLatestRecipe();
+                          const nextFx: EffectsSettings = {
+                            ...defaultEffects(),
+                            ...(latest.effects ?? {}),
+                            flareX: nx,
+                            flareY: ny,
+                          };
+                          void updateActiveRecipe(
+                            { ...latest, effects: nextFx },
+                            commit,
+                            commit ? "Move Lens Flare" : undefined
+                          );
+                        }}
+                      />
+                    )}
+
+                    {/* Interactive Spot Healing & Clone Brush Overlay (Q key) */}
+                    {healMode && !cropMode && (
+                      <SpotHealOverlay
+                        spots={recipeHealSpots}
+                        selectedSpotId={selectedSpotId}
+                        showPins={showHealPins}
+                        uiScale={zoomPan.effectiveScale}
+                        toolMode={healToolMode}
+                        brushRadius={healRadius}
+                        brushFeather={healFeather}
+                        brushOpacity={healOpacity}
+                        onSelectSpot={setSelectedSpotId}
+                        onAddSpot={handleAddHealSpot}
+                        onUpdateSpot={handleUpdateHealSpot}
+                        onBrushRadiusChange={setHealRadius}
+                        onBrushFeatherChange={setHealFeather}
+                      />
+                    )}
+
+                    {/* Interactive Split Wipe Divider & Grab Handle directly over the photo */}
+                    {effectiveCompare === "split" && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          bottom: 0,
+                          left: `${split * 100}%`,
+                          width: Math.max(1, 2 / zoomPan.effectiveScale),
+                          marginLeft: -Math.max(0.5, 1 / zoomPan.effectiveScale),
+                          background: "rgba(255,255,255,0.92)",
+                          boxShadow: "0 0 6px rgba(0,0,0,0.75)",
+                          cursor: "ew-resize",
+                          zIndex: 5,
+                        }}
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          splitDragRef.current = true;
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          setSplit(0.5);
+                        }}
+                        title="Drag to compare Before / After (double-click to center)"
+                      >
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: "50%",
+                            left: "50%",
+                            transform: `translate(-50%, -50%) scale(${1 / zoomPan.effectiveScale})`,
+                            width: 28,
+                            height: 28,
+                            borderRadius: "50%",
+                            background: "rgba(20,20,20,0.88)",
+                            border: "2px solid rgba(255,255,255,0.95)",
+                            boxShadow: "0 2px 10px rgba(0,0,0,0.6)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: "#fff",
+                          }}
+                        >
+                          <MoveHorizontal size={14} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Viewport-pinned Hover Preset Live Preview Badge */}
+                  {hoveredPreset && (
+                    <span
+                      style={{
+                        position: "absolute",
+                        top: 10,
+                        left: "50%",
+                        transform: "translateX(-50%)",
+                        padding: "4px 10px",
+                        borderRadius: 999,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        letterSpacing: 0.3,
+                        background: "rgba(15, 23, 42, 0.84)",
+                        color: "#f8fafc",
+                        border: "1px solid rgba(56, 189, 248, 0.45)",
+                        boxShadow: "0 4px 14px rgba(0,0,0,0.45)",
+                        pointerEvents: "none",
+                        zIndex: 10,
+                      }}
+                    >
+                      Preview: {hoveredPreset.name}
+                    </span>
+                  )}
+
+                  {/* Viewport-pinned BEFORE / AFTER badges (always readable even at 800% zoom) */}
+                  {effectiveCompare === "side-by-side" && (
+                    <span
+                      style={{
+                        position: "absolute",
+                        top: 10,
+                        right: 10,
+                        padding: "3px 8px",
+                        borderRadius: 4,
+                        fontSize: 10,
+                        fontWeight: 600,
+                        letterSpacing: 0.6,
+                        background: "rgba(59,130,246,0.78)",
+                        color: "#fff",
+                        border: "1px solid rgba(255,255,255,0.22)",
+                        pointerEvents: "none",
+                      }}
+                    >
+                      AFTER
+                    </span>
+                  )}
+
+                  {effectiveCompare === "split" && (
+                    <>
+                      <span
+                        style={{
+                          position: "absolute",
+                          top: 10,
+                          left: 10,
+                          padding: "3px 8px",
+                          borderRadius: 4,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          letterSpacing: 0.6,
+                          background: "rgba(0,0,0,0.68)",
+                          color: "#e5e5e5",
+                          border: "1px solid rgba(255,255,255,0.16)",
+                          pointerEvents: "none",
+                          zIndex: 4,
+                        }}
+                      >
+                        BEFORE
+                      </span>
+                      <span
+                        style={{
+                          position: "absolute",
+                          top: 10,
+                          right: 10,
+                          padding: "3px 8px",
+                          borderRadius: 4,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          letterSpacing: 0.6,
+                          background: "rgba(59,130,246,0.78)",
+                          color: "#fff",
+                          border: "1px solid rgba(255,255,255,0.22)",
+                          pointerEvents: "none",
+                          zIndex: 4,
+                        }}
+                      >
+                        AFTER
+                      </span>
+                    </>
+                  )}
+
+                  {/* Lightroom EXIF Info Overlay (I Key) */}
+                  {showInfoOverlay && activeItem && (
+                    <div
+                      className="canvas-info-overlay"
+                      style={{
+                        top: effectiveCompare === "split" || effectiveCompare === "before" ? 42 : 12,
+                      }}
+                    >
+                      <div style={{ fontWeight: 600, color: "#fff" }}>
+                        {activeItem.fileName}
+                        {activeItem.width > 0 && (
+                          <span style={{ color: "var(--text-2)", fontWeight: 400, marginLeft: 8 }}>
+                            {activeItem.width} × {activeItem.height}
+                          </span>
+                        )}
+                      </div>
+                      {(activeItem.cameraModel || activeItem.lensModel) && (
+                        <div style={{ color: "var(--text-1)", fontSize: 10 }}>
+                          {[activeItem.cameraModel, activeItem.lensModel].filter(Boolean).join(" • ")}
+                        </div>
+                      )}
+                      {(activeItem.iso || activeItem.shutter || activeItem.aperture || activeItem.focalLength) && (
+                        <div style={{ color: "var(--accent)", fontSize: 10 }}>
+                          {[
+                            activeItem.iso ? `ISO ${activeItem.iso}` : null,
+                            activeItem.focalLength ? `${activeItem.focalLength}` : null,
+                            activeItem.aperture ? `${activeItem.aperture}` : null,
+                            activeItem.shutter ? `${activeItem.shutter}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join("  •  ")}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Full-Screen Before Indicator */}
+                  {effectiveCompare === "before" && (
+                    <span
+                      style={{
+                        position: "absolute",
+                        top: 10,
+                        left: 10,
+                        padding: "4px 10px",
+                        borderRadius: 4,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        letterSpacing: 0.5,
+                        background: "rgba(0,0,0,0.76)",
+                        color: "#fff",
+                        border: "1px solid rgba(255,255,255,0.22)",
+                        pointerEvents: "none",
+                        zIndex: 4,
+                      }}
+                    >
+                      BEFORE (ORIGINAL){holdBefore ? " — Release Space for After" : " — Press \\ for After"}
+                    </span>
+                  )}
+
+                  {/* Floating Crop & Transform Toolbar (pinned to viewport bottom-center) */}
+                  {cropMode && cropDraft && (
+                    <CropFloatingToolbar
+                      crop={cropDraft}
+                      imageAspect={
+                        (cropDraft.rotate90 ?? 0) % 2 === 1
+                          ? (sourceSizeRef.current.height || 1) / Math.max(1, sourceSizeRef.current.width)
+                          : (sourceSizeRef.current.width || 1) / Math.max(1, sourceSizeRef.current.height)
+                      }
+                      guide={cropGuide}
+                      onChange={setCropDraft}
+                      onCycleGuide={() =>
+                        setCropGuide((g) => CROP_GUIDES[(CROP_GUIDES.indexOf(g) + 1) % CROP_GUIDES.length])
+                      }
+                      onConfirm={confirmCropMode}
+                      onCancel={cancelCropMode}
+                      onReset={resetCropDraft}
+                    />
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div style={{ color: "var(--text-2)" }}>
+                Select a photograph in Library mode to start developing.
+              </div>
+            )}
+          </div>
+        </main>
+
+        <ResizeHandle
+          direction="vertical"
+          side="right"
+          isOpen={rightOpen}
+          onResize={(dx) => setRightWidth(rightWidth - dx)}
+          onToggleOpen={toggleRight}
+          onResetSize={() => setRightWidth(300)}
+        />
+
+        {/* Right Sidebar: Live Histogram + Pro RAW + Basic + Tone Curve + HSL + Color Grading + AI Retouch */}
+        {rightOpen && (
+          <aside className="sidebar-right" style={{ width: rightWidth }}>
+          <div className="panel-section">
+            <div className="panel-title">Histogram</div>
+            <Histogram
+              sourceCanvas={canvasRef.current}
+              revision={histRev}
+              clipShadow={clipShadow}
+              clipHighlight={clipHighlight}
+              onToggleClipShadow={() => setClipShadow((s) => !s)}
+              onToggleClipHighlight={() => setClipHighlight((h) => !h)}
+            />
+          </div>
+
+          {/* Lightroom Classic Tool Strip directly under Histogram */}
+          <div className="tool-strip">
+            <button
+              className={`tool-strip-btn ${cropMode ? "active" : ""}`}
+              disabled={!activeItem}
+              onClick={() => {
+                if (cropMode) confirmCropMode();
+                else {
+                  setMaskMode(false);
+                  setHealMode(false);
+                  enterCropMode();
+                }
+              }}
+              title="Interactive Crop & Straighten (R)"
+            >
+              <Crop size={14} />
+              <span>Crop</span>
+            </button>
+            <button
+              className={`tool-strip-btn ${healMode ? "active" : ""}`}
+              disabled={!activeItem}
+              onClick={() => {
+                setHealMode((v) => {
+                  const next = !v;
+                  if (next) {
+                    setCropMode(false);
+                    setMaskMode(false);
+                    setEyedropperActive(false);
+                  }
+                  return next;
+                });
+              }}
+              title="Spot Healing & Clone Brush (Q)"
+            >
+              <Bandage size={14} />
+              <span>Heal</span>
+              {recipeHealSpots.length > 0 && (
+                <span className="tool-strip-badge">{recipeHealSpots.length}</span>
+              )}
+            </button>
+            <button
+              className={`tool-strip-btn ${maskMode ? "active" : ""}`}
+              disabled={!activeItem}
+              onClick={() => {
+                setMaskMode((v) => {
+                  const next = !v;
+                  if (next) {
+                    setCropMode(false);
+                    setHealMode(false);
+                    setEyedropperActive(false);
+                    if (!activeMaskId && recipeMasks.length > 0) {
+                      setActiveMaskId(recipeMasks[0].id);
+                    }
+                  }
+                  return next;
+                });
+              }}
+              title="Local Masking & AI Selective Edit (M)"
+            >
+              <Layers size={14} />
+              <span>Mask</span>
+              {recipeMasks.length > 0 && (
+                <span className="tool-strip-badge">{recipeMasks.length}</span>
+              )}
+            </button>
+            <button
+              className={`tool-strip-btn ${eyedropperActive ? "active" : ""}`}
+              disabled={!activeItem}
+              onClick={() => {
+                setEyedropperActive((a) => {
+                  const next = !a;
+                  if (next) {
+                    setCropMode(false);
+                    setMaskMode(false);
+                    setHealMode(false);
+                  }
+                  return next;
+                });
+              }}
+              title="White Balance Eyedropper (W)"
+            >
+              <Pipette size={14} />
+              <span>WB</span>
+            </button>
+          </div>
+
+          {/* Develop Right Sidebar Category Tabs (All | Color | AI | FX) */}
+          <div className="dev-cat-tabs">
+            {(
+              [
+                ["all", "All", false],
+                ["color", "Color", colorModified],
+                ["ai", "AI", aiModified],
+                ["fx", "FX", fxModified],
+              ] as const
+            ).map(([id, label, mod]) => (
+              <button
+                key={id}
+                className={`dev-cat-tab ${devTab === id ? "active" : ""}`}
+                onClick={() => setDevTab(id)}
+              >
+                <span>{label}</span>
+                {mod && <span className="panel-modified-dot" />}
+              </button>
+            ))}
+          </div>
+
+          {healMode && (
+            <SpotHealPanel
+              spots={recipeHealSpots}
+              selectedSpotId={selectedSpotId}
+              showPins={showHealPins}
+              toolMode={healToolMode}
+              brushRadius={healRadius}
+              brushFeather={healFeather}
+              brushOpacity={healOpacity}
+              lamaInstalled={lamaInstalled}
+              lamaDownloading={lamaDownloading}
+              onDownloadLama={async () => {
+                setLamaDownloading(true);
+                setModelDownloadErr(null);
+                try {
+                  await studioApi.downloadModel("lama_inpaint");
+                  setLamaInstalled(true);
+                  const latest = getLatestRecipe();
+                  if ((latest.healSpots ?? []).some((s) => s.mode === "erase")) {
+                    void runAiRetouchPreview(latest);
+                  }
+                } catch (err) {
+                  setModelDownloadErr(`LaMa download failed: ${String(err)}`);
+                } finally {
+                  setLamaDownloading(false);
+                }
+              }}
+              onToolModeChange={setHealToolMode}
+              onBrushRadiusChange={setHealRadius}
+              onBrushFeatherChange={setHealFeather}
+              onBrushOpacityChange={setHealOpacity}
+              onTogglePins={setShowHealPins}
+              onUpdateSelectedSpot={(patch, commit) => {
+                const sel = recipeHealSpots.find((s) => s.id === selectedSpotId);
+                if (sel) handleUpdateHealSpot({ ...sel, ...patch }, commit);
+              }}
+              onDeleteSelected={handleDeleteSelectedSpot}
+              onClearAll={() => {
+                setSelectedSpotId(null);
+                applyHealSpotsUpdate([], true, "Clear All Heal Spots");
+              }}
+            />
+          )}
+
+          {maskMode && (
+            <MaskingPanel
+              masks={recipeMasks}
+              activeMaskId={activeMaskId}
+              showOverlay={showMaskRedOverlay}
+              overlayMode={maskOverlayMode}
+              brushRadius={brushRadius}
+              brushMode={maskBrushMode}
+              aiMaskLoading={aiMaskLoading}
+              onSelectMask={(id) => {
+                setActiveMaskId(id);
+                const sel = recipeMasks.find((m) => m.id === id);
+                setMaskBrushMode(sel?.type === "brush" ? "add" : "off");
+                setShowMaskRedOverlay(true);
+              }}
+              onAddMask={handleAddMask}
+              onUpdateMask={handleUpdateMask}
+              onDeleteMask={handleDeleteMask}
+              onToggleOverlay={setShowMaskRedOverlay}
+              onOverlayModeChange={setMaskOverlayMode}
+              onBrushRadiusChange={setBrushRadius}
+              onBrushModeChange={setMaskBrushMode}
+              onSliderInteract={() => {
+                if (showMaskRedOverlay) setShowMaskRedOverlay(false);
+              }}
+            />
+          )}
+
+          {/* Pro RAW & Camera Profile Panel */}
+          {showColor && (
+          <>
+          <CollapsiblePanel
+            title={`RAW & Profile${detectedBrand ? ` (${detectedBrand})` : ""}`}
+            defaultOpen={true}
+            onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), raw: defaultRawSettings() }, true)}
+          >
+            <input
+              ref={dcpInputRef}
+              type="file"
+              accept=".dcp,.icc,.icm"
+              style={{ display: "none" }}
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file || !activeItem) return;
+                const imported = await studioApi.importDcpProfile(file);
+                const listRes = await studioApi.listCameraProfiles(activeItem.id);
+                setCameraProfiles(listRes.profiles);
+                patchRaw({ profile: imported.id }, true);
+                e.target.value = "";
+              }}
+            />
+            <div style={{ marginBottom: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label className="label-sm" style={{ marginBottom: 0 }}>
+                  Camera Profile
+                </label>
+                <button
+                  className="btn"
+                  style={{ padding: "1px 6px", fontSize: 10 }}
+                  onClick={() => dcpInputRef.current?.click()}
+                  title="Import Adobe .dcp Camera Profile"
+                >
+                  + Import .dcp
+                </button>
+              </div>
+              <select
+                className="select"
+                value={rawSettings.profile}
+                onChange={(e) => patchRaw({ profile: e.target.value }, true)}
+              >
+                {cameraProfiles.length > 0 ? (
+                  Array.from(new Set(cameraProfiles.map((p) => p.group))).map((group) => (
+                    <optgroup key={group} label={group}>
+                      {cameraProfiles
+                        .filter((p) => p.group === group)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </optgroup>
+                  ))
+                ) : (
+                  <>
+                    <option value="camera_match">Camera Match (As Shot)</option>
+                    <option value="standard">Lumina Standard</option>
+                    <option value="portrait">Lumina Studio Portrait</option>
+                    <option value="neutral">Lumina Neutral</option>
+                    <option value="flat">Lumina Flat / Log</option>
+                  </>
+                )}
+              </select>
+            </div>
+
+            <SliderControl
+              label="Profile Amount"
+              value={rawSettings.profileAmount ?? 1.0}
+              min={0}
+              max={1.5}
+              step={0.05}
+              defaultValue={1.0}
+              onChange={(v) => patchRaw({ profileAmount: v }, false)}
+              onCommit={commitRecipe}
+            />
+
+            <div style={{ marginBottom: 8 }}>
+              <label className="label-sm">White Balance</label>
+              <select
+                className="select"
+                value={rawSettings.wbPreset}
+                onChange={(e) => {
+                  const preset = e.target.value as RawSettings["wbPreset"];
+                  const vals = WB_PRESETS[preset];
+                  if (vals) {
+                    void updateActiveRecipe(
+                      {
+                        ...recipe,
+                        raw: { ...rawSettings, wbPreset: preset },
+                        basic: { ...recipe.basic, temperature: vals.temp, tint: vals.tint },
+                      },
+                      true
+                    );
+                  } else {
+                    patchRaw({ wbPreset: preset }, true);
+                  }
+                }}
+              >
+                <option value="as_shot">As Shot</option>
+                <option value="daylight">Daylight</option>
+                <option value="cloudy">Cloudy</option>
+                <option value="tungsten">Tungsten</option>
+                <option value="fluorescent">Fluorescent</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+
+            <div style={{ marginBottom: 8 }}>
+              <label className="label-sm">Highlight Reconstruction (rawpy 16-bit)</label>
+              <select
+                className="select"
+                value={rawSettings.highlightMode}
+                onChange={(e) =>
+                  patchRaw({ highlightMode: e.target.value as RawSettings["highlightMode"] }, true)
+                }
+              >
+                <option value="blend">Blend (Natural Recovery)</option>
+                <option value="rebuild">Rebuild (Max Highlight Detail)</option>
+                <option value="clip">Clip (Fastest)</option>
+              </select>
+            </div>
+
+            <div style={{ display: "flex", gap: 12, marginBottom: 8, fontSize: 11 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={rawSettings.chromaticAberration}
+                  onChange={(e) => patchRaw({ chromaticAberration: e.target.checked }, true)}
+                />
+                Auto CA
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={rawSettings.hotPixelClean}
+                  onChange={(e) => patchRaw({ hotPixelClean: e.target.checked }, true)}
+                />
+                Hot-Pixel Clean
+              </label>
+            </div>
+
+            <button
+              className="btn"
+              style={{ width: "100%", justifyContent: "center" }}
+              disabled={!activeItem || rawLoading}
+              onClick={() => void handleRedecodeRaw()}
+            >
+              <RefreshCw size={13} /> {rawLoading ? "Decoding 16-bit RAW..." : "Re-decode 16-bit RAW"}
+            </button>
+          </CollapsiblePanel>
+
+          {/* Lightroom Basic Develop */}
+          <CollapsiblePanel
+            title="Basic Tone & WB"
+            defaultOpen={true}
+            modified={Object.values(recipe.basic).some((v) => Math.abs(Number(v)) > 1e-4)}
+            rightSlot={
+              <button
+                className="btn"
+                style={{ padding: "1px 7px", fontSize: 10, color: "var(--accent)" }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleAutoTone();
+                }}
+                disabled={!activeItem}
+                title="Portrait-Safe 1-Click Auto Tone"
+              >
+                Auto
+              </button>
+            }
+            onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), basic: defaultRecipe().basic }, true)}
+          >
+            <SliderControl
+              label="Temp"
+              value={recipe.basic.temperature}
+              min={-100}
+              max={100}
+              gradientClass="lr-grad-temp"
+              formatValue={(v) => `${Math.round(5500 + v * 35)}K`}
+              onChange={(v) => patchBasic("temperature", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Tint"
+              value={recipe.basic.tint}
+              min={-100}
+              max={100}
+              gradientClass="lr-grad-tint"
+              formatValue={(v) => (v > 0 ? `+${Math.round(v)}` : `${Math.round(v)}`)}
+              onChange={(v) => patchBasic("tint", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Exposure"
+              value={recipe.basic.exposure}
+              min={-5}
+              max={5}
+              step={0.05}
+              formatValue={(v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2))}
+              onChange={(v) => patchBasic("exposure", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Contrast"
+              value={recipe.basic.contrast}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("contrast", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Brightness"
+              value={recipe.basic.brightness ?? 0}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("brightness", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Highlights"
+              value={recipe.basic.highlights}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("highlights", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Shadows"
+              value={recipe.basic.shadows}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("shadows", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Whites"
+              value={recipe.basic.whites}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("whites", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Blacks"
+              value={recipe.basic.blacks}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("blacks", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Texture"
+              value={recipe.basic.texture ?? 0}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("texture", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Structure"
+              value={recipe.basic.structure ?? 0}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("structure", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Clarity"
+              value={recipe.basic.clarity ?? 0}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("clarity", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Dehaze"
+              value={recipe.basic.dehaze}
+              min={-100}
+              max={100}
+              onChange={(v) => patchBasic("dehaze", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Vibrance"
+              value={recipe.basic.vibrance}
+              min={-100}
+              max={100}
+              gradientClass="lr-grad-sat"
+              onChange={(v) => patchBasic("vibrance", v)}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Saturation"
+              value={recipe.basic.saturation}
+              min={-100}
+              max={100}
+              gradientClass="lr-grad-sat"
+              onChange={(v) => patchBasic("saturation", v)}
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+
+          {/* Interactive Tone Curve */}
+          <CollapsiblePanel
+            title="Tone Curve"
+            defaultOpen={false}
+            modified={toneCurveModified}
+            onReset={() =>
+              void updateActiveRecipe(
+                { ...getLatestRecipe(), toneCurve: defaultRecipe().toneCurve },
+                true,
+                "Reset Tone Curve"
+              )
+            }
+          >
+            <ToneCurveEditor
+              value={recipe.toneCurve}
+              onChange={(toneCurve) => void updateActiveRecipe({ ...recipe, toneCurve }, false)}
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+
+          {/* 8-Band HSL / Color Mixer */}
+          <CollapsiblePanel
+            title="HSL / Color Mixer"
+            defaultOpen={false}
+            onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), hsl: defaultRecipe().hsl }, true)}
+            rightSlot={
+              <div className="mode-tabs">
+                {(["hue", "saturation", "luminance"] as const).map((t) => (
+                  <button
+                    key={t}
+                    className={`mode-tab ${hslTab === t ? "active" : ""}`}
+                    style={{ padding: "2px 6px", fontSize: 10 }}
+                    onClick={() => setHslTab(t)}
+                  >
+                    {t === "hue" ? "H" : t === "saturation" ? "S" : "L"}
+                  </button>
+                ))}
+              </div>
+            }
+          >
+            {HSL_BANDS.map(({ key, label, color }) => (
+              <div key={key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: "50%",
+                    background: color,
+                    flexShrink: 0,
+                    marginBottom: 8,
+                  }}
+                />
+                <div style={{ flex: 1 }}>
+                  <SliderControl
+                    label={label}
+                    value={recipe.hsl[hslTab][key]}
+                    min={-100}
+                    max={100}
+                    onChange={(v) =>
+                      void updateActiveRecipe(
+                        {
+                          ...recipe,
+                          hsl: {
+                            ...recipe.hsl,
+                            [hslTab]: { ...recipe.hsl[hslTab], [key]: v },
+                          },
+                        },
+                        false
+                      )
+                    }
+                    onCommit={commitRecipe}
+                  />
+                </div>
+              </div>
+            ))}
+          </CollapsiblePanel>
+
+          {/* Point Color (Lightroom 2024+ Targeted 3D Swatch Grading) */}
+          <CollapsiblePanel
+            title="Point Color"
+            defaultOpen={false}
+            modified={pointColors.length > 0}
+            onReset={() => {
+              setPcVisualize(false);
+              void updateActiveRecipe({ ...getLatestRecipe(), pointColor: [] }, true, "Reset Point Color");
+            }}
+            rightSlot={
+              <button
+                className={`btn ${pcPickerActive ? "btn-primary" : ""}`}
+                style={{ padding: "2px 6px", fontSize: 10 }}
+                disabled={!activeItem || pointColors.length >= 4}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEyedropperActive(false);
+                  setPcPickerActive((v) => !v);
+                }}
+                title="Pick a target color directly on the photo (up to 4 swatches)"
+              >
+                <Pipette size={11} /> {pcPickerActive ? "Click Photo..." : "Pick"}
+              </button>
+            }
+          >
+            {pointColors.length === 0 ? (
+              <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                Click <strong>Pick</strong> then click any skin, dress, or sky color on the photo to grade it surgically.
+              </div>
+            ) : (
+              <div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+                  {pointColors.map((sw, idx) => {
+                    const active = idx === activePcIdx;
+                    const bg = `hsl(${sw.srcHue}, ${Math.round(sw.srcSat * 100)}%, ${Math.round(sw.srcLum * 55 + 15)}%)`;
+                    return (
+                      <div
+                        key={sw.id}
+                        onClick={() => setActivePcIdx(idx)}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                          padding: "3px 7px",
+                          borderRadius: 999,
+                          cursor: "pointer",
+                          border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                          background: active ? "rgba(59,130,246,0.20)" : "rgba(255,255,255,0.03)",
+                          fontSize: 10.5,
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 10,
+                            height: 10,
+                            borderRadius: "50%",
+                            background: bg,
+                            border: "1px solid rgba(255,255,255,0.4)",
+                          }}
+                        />
+                        <span>#{idx + 1}</span>
+                        <span
+                          role="button"
+                          title="Remove swatch"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const next = pointColors.filter((_, i) => i !== idx);
+                            setActivePcIdx(Math.max(0, Math.min(activePcIdx, next.length - 1)));
+                            if (next.length === 0) setPcVisualize(false);
+                            void updateActiveRecipe({ ...recipe, pointColor: next }, true, "Remove Point Color");
+                          }}
+                          style={{ color: "var(--text-2)", fontSize: 11 }}
+                        >
+                          ×
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {pointColors[activePcIdx] && (
+                  <>
+                    <SliderControl
+                      label="Hue Shift"
+                      value={pointColors[activePcIdx].hueShift}
+                      min={-100}
+                      max={100}
+                      onChange={(v) => patchPointColorAt(activePcIdx, { hueShift: v })}
+                      onCommit={commitRecipe}
+                    />
+                    <SliderControl
+                      label="Saturation Shift"
+                      value={pointColors[activePcIdx].satShift}
+                      min={-100}
+                      max={100}
+                      onChange={(v) => patchPointColorAt(activePcIdx, { satShift: v })}
+                      onCommit={commitRecipe}
+                    />
+                    <SliderControl
+                      label="Luminance Shift"
+                      value={pointColors[activePcIdx].lumShift}
+                      min={-100}
+                      max={100}
+                      onChange={(v) => patchPointColorAt(activePcIdx, { lumShift: v })}
+                      onCommit={commitRecipe}
+                    />
+                    <SliderControl
+                      label="Range"
+                      value={pointColors[activePcIdx].range}
+                      min={10}
+                      max={100}
+                      defaultValue={50}
+                      onChange={(v) => patchPointColorAt(activePcIdx, { range: v })}
+                      onCommit={commitRecipe}
+                    />
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 11,
+                        marginTop: 4,
+                        cursor: "pointer",
+                        color: pcVisualize ? "var(--accent)" : "var(--text-1)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={pcVisualize}
+                        onChange={(e) => setPcVisualize(e.target.checked)}
+                      />
+                      Visualize Range
+                    </label>
+                  </>
+                )}
+              </div>
+            )}
+          </CollapsiblePanel>
+
+          {/* 3-Way + Global Interactive Color Grading */}
+          <CollapsiblePanel
+            title="Color Grading"
+            defaultOpen={false}
+            modified={JSON.stringify(recipe.colorGrading) !== JSON.stringify(defaultRecipe().colorGrading)}
+            onReset={() =>
+              void updateActiveRecipe({ ...getLatestRecipe(), colorGrading: defaultRecipe().colorGrading }, true)
+            }
+          >
+            <ColorGradingPanel
+              value={recipe.colorGrading}
+              onChange={(colorGrading) => void updateActiveRecipe({ ...recipe, colorGrading }, false)}
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+
+          {/* Lightroom Classic Camera Calibration (Linear 3x3 Primaries + Shadows Tint) */}
+          <CollapsiblePanel
+            title="Calibration"
+            defaultOpen={false}
+            modified={calibrationModified}
+            onReset={() =>
+              void updateActiveRecipe(
+                { ...getLatestRecipe(), calibration: defaultCalibration() },
+                true,
+                "Reset Calibration"
+              )
+            }
+          >
+            <div style={{ fontSize: 10, fontWeight: 600, color: "var(--text-2)", letterSpacing: 0.4, marginBottom: 4 }}>
+              SHADOWS
+            </div>
+            <SliderControl
+              label="Tint"
+              value={calibration.shadowsTint}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ shadowsTint: v })}
+              onCommit={commitRecipe}
+            />
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 10,
+                fontWeight: 600,
+                color: "var(--text-2)",
+                letterSpacing: 0.4,
+                marginTop: 8,
+                marginBottom: 4,
+              }}
+            >
+              <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#ef4444" }} />
+              RED PRIMARY
+            </div>
+            <SliderControl
+              label="Hue"
+              value={calibration.redHue}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ redHue: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Saturation"
+              value={calibration.redSat}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ redSat: v })}
+              onCommit={commitRecipe}
+            />
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 10,
+                fontWeight: 600,
+                color: "var(--text-2)",
+                letterSpacing: 0.4,
+                marginTop: 8,
+                marginBottom: 4,
+              }}
+            >
+              <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#22c55e" }} />
+              GREEN PRIMARY
+            </div>
+            <SliderControl
+              label="Hue"
+              value={calibration.greenHue}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ greenHue: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Saturation"
+              value={calibration.greenSat}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ greenSat: v })}
+              onCommit={commitRecipe}
+            />
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 10,
+                fontWeight: 600,
+                color: "var(--text-2)",
+                letterSpacing: 0.4,
+                marginTop: 8,
+                marginBottom: 4,
+              }}
+            >
+              <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#3b82f6" }} />
+              BLUE PRIMARY
+            </div>
+            <SliderControl
+              label="Hue"
+              value={calibration.blueHue}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ blueHue: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Saturation"
+              value={calibration.blueSat}
+              min={-100}
+              max={100}
+              onChange={(v) => patchCalibration({ blueSat: v })}
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+          </>
+          )}
+
+          {/* Kumoo-Style AI Portrait Retouch */}
+          {showAi && (
+          <>
+          <CollapsiblePanel
+            title="AI Portrait & Backdrop (Kumoo)"
+            defaultOpen={true}
+            modified={recipe.retouch.enabled}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, retouch: { ...defaultRecipe().retouch, enabled: latest.retouch.enabled } };
+              void updateActiveRecipe(next, true);
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={recipe.retouch.enabled}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  const nextRecipe = { ...recipe, retouch: { ...recipe.retouch, enabled } };
+                  void updateActiveRecipe(nextRecipe, true);
+                  if (enabled && autoAi) {
+                    scheduleAutoAi(nextRecipe);
+                  } else if (!enabled) {
+                    setAiBuffer16(null);
+                    setAiPreviewUrl((prev) => {
+                      if (prev) URL.revokeObjectURL(prev);
+                      return null;
+                    });
+                  }
+                }}
+              />
+            }
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: 8,
+                fontSize: 11,
+                color: "var(--text-1)",
+              }}
+            >
+              <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={autoAi}
+                  onChange={(e) => setAutoAi(e.target.checked)}
+                />
+                Auto-Apply (350ms)
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={showMaskOverlay}
+                  onChange={(e) => {
+                    const nextMask = e.target.checked;
+                    setShowMaskOverlay(nextMask);
+                    if (recipe.retouch.enabled) {
+                      void runAiRetouchPreview(recipe, nextMask);
+                    }
+                  }}
+                />
+                Show AI Mask
+              </label>
+            </div>
+
+            {aiEngineLabel && (
+              <div
+                style={{
+                  fontSize: 10,
+                  color: "var(--accent)",
+                  marginBottom: 8,
+                  padding: "3px 6px",
+                  borderRadius: 4,
+                  background: "rgba(56, 189, 248, 0.08)",
+                  border: "1px solid rgba(56, 189, 248, 0.25)",
+                }}
+              >
+                Engine: {aiEngineLabel}
+              </div>
+            )}
+
+            <SliderControl
+              label="Skin Smooth (Freq. Sep)"
+              value={recipe.retouch.skinSmooth}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.45}
+              onChange={(v) => patchRetouch({ skinSmooth: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Texture Preserve (Pores)"
+              value={recipe.retouch.texturePreserve}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.7}
+              onChange={(v) => patchRetouch({ texturePreserve: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Blemish Removal"
+              value={recipe.retouch.blemishRemoval}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.5}
+              onChange={(v) => patchRetouch({ blemishRemoval: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Even Skin Tone"
+              value={recipe.retouch.evenSkinTone}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.3}
+              onChange={(v) => patchRetouch({ evenSkinTone: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Dark-Circle Reduction"
+              value={recipe.retouch.darkCircleRemoval ?? 0.25}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.25}
+              onChange={(v) => patchRetouch({ darkCircleRemoval: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Eye Brighten"
+              value={recipe.retouch.eyeBrighten}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.2}
+              onChange={(v) => patchRetouch({ eyeBrighten: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Teeth Whiten"
+              value={recipe.retouch.teethWhiten}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.25}
+              onChange={(v) => patchRetouch({ teethWhiten: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Eyeglass Glare Removal"
+              value={recipe.retouch.eyeglassGlare ?? 0}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchRetouch({ eyeglassGlare: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Stray Hair Cleanup"
+              value={recipe.retouch.strayHairCleanup ?? 0}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchRetouch({ strayHairCleanup: v })}
+              onCommit={commitRetouch}
+            />
+
+            <div
+              style={{
+                borderTop: "1px solid var(--border)",
+                marginTop: 8,
+                paddingTop: 8,
+              }}
+            >
+              <div className="panel-title" style={{ marginBottom: 6 }}>
+                Studio Backdrop Cleaner
+              </div>
+              <SliderControl
+                label="Backdrop Clean (Uniformity)"
+                value={recipe.retouch.backdropClean ?? 0}
+                min={0}
+                max={1}
+                step={0.02}
+                defaultValue={0}
+                onChange={(v) => patchRetouch({ backdropClean: v })}
+                onCommit={commitRetouch}
+              />
+              <SliderControl
+                label="Backdrop Whiten"
+                value={recipe.retouch.backdropWhiten ?? 0}
+                min={0}
+                max={1}
+                step={0.02}
+                defaultValue={0}
+                onChange={(v) => patchRetouch({ backdropWhiten: v })}
+                onCommit={commitRetouch}
+              />
+              <SliderControl
+                label="Clothing De-Wrinkle (Iron)"
+                value={recipe.retouch.clothingDeWrinkle ?? 0}
+                min={0}
+                max={1}
+                step={0.02}
+                defaultValue={0}
+                onChange={(v) => patchRetouch({ clothingDeWrinkle: v })}
+                onCommit={commitRetouch}
+              />
+            </div>
+
+            <button
+              className="btn btn-primary"
+              style={{ width: "100%", justifyContent: "center", marginTop: 4 }}
+              disabled={!activeItem || aiLoading}
+              onClick={() => void runAiRetouchPreview()}
+            >
+              <Sparkles size={14} /> {aiLoading ? "Running Local AI..." : "Apply AI Preview Now"}
+            </button>
+          </CollapsiblePanel>
+
+          {/* Kumoo-Style AI Face Reshape (468-Point 3D Mesh) */}
+          <CollapsiblePanel
+            title="AI Face Reshape (468-Pt)"
+            defaultOpen={false}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = {
+                ...latest,
+                faceReshape: { ...defaultFaceReshape(), enabled: Boolean(latest.faceReshape?.enabled) },
+              };
+              void updateActiveRecipe(next, true);
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={faceReshape.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    faceReshape: { ...faceReshape, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true);
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <SliderControl
+              label="Face Slim"
+              value={faceReshape.faceSlim}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ faceSlim: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Jawline"
+              value={faceReshape.jawline}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ jawline: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Cheekbone"
+              value={faceReshape.cheekbone}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ cheekbone: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Eye Enlarge"
+              value={faceReshape.eyeEnlarge}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ eyeEnlarge: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Nose Slim"
+              value={faceReshape.noseSlim}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ noseSlim: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Smile Lift"
+              value={faceReshape.smile}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ smile: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Chin Length"
+              value={faceReshape.chinLength}
+              min={-1}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchFaceReshape({ chinLength: v })}
+              onCommit={commitRetouch}
+            />
+          </CollapsiblePanel>
+
+          {/* Phase 22: AI Body Reshape (Evoto / Kumoo Silhouette Liquify) */}
+          <CollapsiblePanel
+            title="AI Body Reshape"
+            defaultOpen={false}
+            modified={Boolean(bodyReshape.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = {
+                ...latest,
+                bodyReshape: { ...defaultBodyReshape(), enabled: Boolean(latest.bodyReshape?.enabled) },
+              };
+              void updateActiveRecipe(next, true, "Reset AI Body Reshape");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={bodyReshape.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    bodyReshape: { ...bodyReshape, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Body Reshape");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <SliderControl
+              label="Slim Waist"
+              value={bodyReshape.slimWaist}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchBodyReshape({ slimWaist: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Slim Arms / Shoulders"
+              value={bodyReshape.slimArms}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchBodyReshape({ slimArms: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Slim Hips / Legs"
+              value={bodyReshape.slimLegs}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchBodyReshape({ slimLegs: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Head Size"
+              value={bodyReshape.headSize}
+              min={-0.5}
+              max={0.5}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchBodyReshape({ headSize: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Height Stretch"
+              value={bodyReshape.heightStretch}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchBodyReshape({ heightStretch: v })}
+              onCommit={commitRetouch}
+            />
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                color: "var(--text-1)",
+                marginTop: 4,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={bodyReshape.protectBackground}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    bodyReshape: { ...bodyReshape, protectBackground: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Body Reshape");
+                  if (bodyReshape.enabled && autoAi) scheduleAutoAi(nextRecipe);
+                }}
+              />
+              Protect Background Straight Lines
+            </label>
+            {bodyReshape.protectBackground && (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: 10.5,
+                  color: aiEngineLabel?.includes("LaMa") ? "#4ade80" : "var(--text-2)",
+                  background: "rgba(255,255,255,0.03)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 5,
+                  padding: "4px 7px",
+                  lineHeight: 1.35,
+                }}
+              >
+                {aiEngineLabel?.includes("LaMa")
+                  ? "✓ Auto-Gen Fill: LaMa Neural Inpainting active"
+                  : "Auto-Gen Fill: Telea Structural (install LaMa in AI Models for neural generative fill)"}
+              </div>
+            )}
+          </CollapsiblePanel>
+
+          {/* Phase 22: AI Studio Backdrop Replacement (MODNet Matte + Spill Suppression) */}
+          <CollapsiblePanel
+            title="AI Backdrop Replace"
+            defaultOpen={false}
+            modified={Boolean(backdropReplace.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = {
+                ...latest,
+                backdropReplace: defaultBackdropReplace(),
+              };
+              void updateActiveRecipe(next, true, "Reset AI Backdrop Replace");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={backdropReplace.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    backdropReplace: { ...backdropReplace, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+              {(
+                [
+                  { id: "solid", label: "Solid" },
+                  { id: "gradient", label: "Spotlight" },
+                  { id: "image", label: "Image" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  className={`btn ${backdropReplace.mode === m.id ? "btn-primary" : ""}`}
+                  style={{ flex: 1, justifyContent: "center", fontSize: 11, padding: "4px 6px" }}
+                  onClick={() => {
+                    const nextRecipe = {
+                      ...recipe,
+                      backdropReplace: { ...backdropReplace, mode: m.id, enabled: true },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {backdropReplace.mode !== "image" && (
+              <>
+                <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginBottom: 8 }}>
+                  {[
+                    { name: "Pure White", c1: "#ffffff", c2: "#e5e7eb" },
+                    { name: "Warm Ivory", c1: "#f5efe6", c2: "#d8cbb8" },
+                    { name: "Studio Grey", c1: "#9ca3af", c2: "#4b5563" },
+                    { name: "Charcoal", c1: "#2a303c", c2: "#11141a" },
+                    { name: "Seamless Navy", c1: "#26466d", c2: "#102036" },
+                    { name: "Blush", c1: "#f4dce0", c2: "#cda8b0" },
+                  ].map((sw) => (
+                    <button
+                      key={sw.name}
+                      title={sw.name}
+                      style={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: 6,
+                        border:
+                          backdropReplace.colorPrimary.toLowerCase() === sw.c1
+                            ? "2px solid var(--accent)"
+                            : "1px solid var(--border)",
+                        background:
+                          backdropReplace.mode === "gradient"
+                            ? `radial-gradient(circle, ${sw.c1} 0%, ${sw.c2} 100%)`
+                            : sw.c1,
+                        cursor: "pointer",
+                      }}
+                      onClick={() => {
+                        const nextRecipe = {
+                          ...recipe,
+                          backdropReplace: {
+                            ...backdropReplace,
+                            enabled: true,
+                            colorPrimary: sw.c1,
+                            colorSecondary: sw.c2,
+                          },
+                        };
+                        void updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
+                        if (autoAi) scheduleAutoAi(nextRecipe);
+                      }}
+                    />
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, flex: 1 }}>
+                    <span>{backdropReplace.mode === "gradient" ? "Center" : "Color"}</span>
+                    <input
+                      type="color"
+                      value={backdropReplace.colorPrimary}
+                      onChange={(e) => {
+                        const nextRecipe = {
+                          ...recipe,
+                          backdropReplace: {
+                            ...backdropReplace,
+                            enabled: true,
+                            colorPrimary: e.target.value,
+                          },
+                        };
+                        void updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
+                        if (autoAi) scheduleAutoAi(nextRecipe);
+                      }}
+                    />
+                  </label>
+                  {backdropReplace.mode === "gradient" && (
+                    <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, flex: 1 }}>
+                      <span>Edge</span>
+                      <input
+                        type="color"
+                        value={backdropReplace.colorSecondary}
+                        onChange={(e) => {
+                          const nextRecipe = {
+                            ...recipe,
+                            backdropReplace: {
+                              ...backdropReplace,
+                              enabled: true,
+                              colorSecondary: e.target.value,
+                            },
+                          };
+                          void updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
+                          if (autoAi) scheduleAutoAi(nextRecipe);
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+              </>
+            )}
+
+            {backdropReplace.mode === "image" && (
+              <>
+                <input
+                  ref={backdropInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const uploaded = await studioApi.uploadBackdropImage(file);
+                    const nextRecipe = {
+                      ...recipe,
+                      backdropReplace: {
+                        ...backdropReplace,
+                        enabled: true,
+                        mode: "image" as const,
+                        imagePath: uploaded.path,
+                      },
+                    };
+                    await updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  className="btn"
+                  style={{ width: "100%", justifyContent: "center", marginBottom: 6 }}
+                  onClick={() => backdropInputRef.current?.click()}
+                >
+                  <Upload size={13} />{" "}
+                  {backdropReplace.imagePath ? "Change Backdrop Image" : "Upload Studio Backdrop"}
+                </button>
+                {backdropReplace.imagePath && (
+                  <div
+                    style={{
+                      fontSize: 10,
+                      color: "var(--text-2)",
+                      marginBottom: 6,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={backdropReplace.imagePath}
+                  >
+                    {backdropReplace.imagePath.split(/[\\/]/).pop()}
+                  </div>
+                )}
+                <SliderControl
+                  label="Backdrop Blur (Bokeh)"
+                  value={backdropReplace.backdropBlur}
+                  min={0}
+                  max={100}
+                  step={1}
+                  defaultValue={20}
+                  onChange={(v) => patchBackdropReplace({ backdropBlur: v })}
+                  onCommit={commitRetouch}
+                />
+              </>
+            )}
+
+            <SliderControl
+              label="Edge Feather"
+              value={backdropReplace.edgeFeather}
+              min={0}
+              max={8}
+              step={0.2}
+              defaultValue={1.5}
+              onChange={(v) => patchBackdropReplace({ edgeFeather: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Edge Shift (Shrink/Expand)"
+              value={backdropReplace.edgeShift}
+              min={-6}
+              max={6}
+              step={0.5}
+              defaultValue={0}
+              onChange={(v) => patchBackdropReplace({ edgeShift: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Hair Spill Suppress"
+              value={backdropReplace.spillSuppress}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.4}
+              onChange={(v) => patchBackdropReplace({ spillSuppress: v })}
+              onCommit={commitRetouch}
+            />
+          </CollapsiblePanel>
+
+          {/* Phase 21: AI Denoise (Luminance + Color + Edge-Preserving Detail Recovery) */}
+          <CollapsiblePanel
+            title="AI Denoise"
+            defaultOpen={false}
+            modified={Boolean(aiDenoise.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, aiDenoise: defaultAiDenoise() };
+              void updateActiveRecipe(next, true, "Reset AI Denoise");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={aiDenoise.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    aiDenoise: { ...aiDenoise, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Denoise");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <SliderControl
+              label="Luminance Denoise"
+              value={aiDenoise.luminance}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.45}
+              onChange={(v) => patchAiDenoise({ luminance: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Color Denoise"
+              value={aiDenoise.color}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.5}
+              onChange={(v) => patchAiDenoise({ color: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Detail Recovery"
+              value={aiDenoise.detailRecovery}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.35}
+              onChange={(v) => patchAiDenoise({ detailRecovery: v })}
+              onCommit={commitRetouch}
+            />
+          </CollapsiblePanel>
+
+          {/* Phase 21: AI Lens Blur / Creamy Bokeh (Hybrid Depth Map + Click-to-Focus) */}
+          <CollapsiblePanel
+            title="AI Lens Blur (Bokeh)"
+            defaultOpen={false}
+            modified={Boolean(lensBlur.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, lensBlur: defaultLensBlur() };
+              setFocusPickActive(false);
+              void updateActiveRecipe(next, true, "Reset AI Lens Blur");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={lensBlur.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    lensBlur: { ...lensBlur, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Lens Blur");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+              <button
+                className={`btn ${focusPickActive ? "btn-primary" : ""}`}
+                style={{ flex: 1, justifyContent: "center", fontSize: 11 }}
+                onClick={() => {
+                  setEyedropperActive(false);
+                  setPcPickerActive(false);
+                  setFocusPickActive((v) => !v);
+                }}
+                title="Click anywhere on the photo to set the AI Lens Blur focal plane"
+              >
+                <Pipette size={12} />{" "}
+                {focusPickActive ? "Click Photo to Focus..." : "Pick Focus Point"}
+              </button>
+              <span style={{ fontSize: 10, color: "var(--text-2)", fontFamily: "monospace" }}>
+                {Math.round(lensBlur.focusX * 100)}%,{Math.round(lensBlur.focusY * 100)}%
+              </span>
+            </div>
+            <SliderControl
+              label={`Blur Amount (f/${(8.0 - lensBlur.blurAmount * 6.8).toFixed(1)})`}
+              value={lensBlur.blurAmount}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.45}
+              onChange={(v) => patchLensBlur({ blurAmount: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Focal Range"
+              value={lensBlur.focalRange}
+              min={0.05}
+              max={1}
+              step={0.02}
+              defaultValue={0.25}
+              onChange={(v) => patchLensBlur({ focalRange: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Bokeh Boost (Highlights)"
+              value={lensBlur.bokehBoost}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.35}
+              onChange={(v) => patchLensBlur({ bokehBoost: v })}
+              onCommit={commitRetouch}
+            />
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                color: "var(--text-1)",
+                marginTop: 4,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={lensBlur.visualizeDepth}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    lensBlur: { ...lensBlur, enabled: true, visualizeDepth: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Lens Blur");
+                  if (autoAi) scheduleAutoAi(nextRecipe);
+                }}
+              />
+              Visualize Depth Map
+            </label>
+          </CollapsiblePanel>
+
+          {/* Phase 22B: AI Virtual Makeup (6 Presets + Per-Part Controls) */}
+          <CollapsiblePanel
+            title="AI Virtual Makeup"
+            defaultOpen={false}
+            modified={Boolean(makeup.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, makeup: defaultMakeup() };
+              void updateActiveRecipe(next, true, "Reset AI Virtual Makeup");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={makeup.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    makeup: { ...makeup, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Virtual Makeup");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
+              {(
+                [
+                  {
+                    id: "natural",
+                    label: "Natural",
+                    p: { lipAmount: 0.35, lipColor: "#c96b70", lipGloss: 0.2, blushAmount: 0.28, blushColor: "#e68e8a", eyeshadowAmount: 0.2, eyeshadowColor: "#9a7460", eyebrowAmount: 0.25, contourAmount: 0.2 },
+                  },
+                  {
+                    id: "peach",
+                    label: "Soft Peach",
+                    p: { lipAmount: 0.5, lipColor: "#d96b59", lipGloss: 0.35, blushAmount: 0.45, blushColor: "#f08c75", eyeshadowAmount: 0.35, eyeshadowColor: "#c47c60", eyebrowAmount: 0.25, contourAmount: 0.25 },
+                  },
+                  {
+                    id: "korean",
+                    label: "Korean Glass",
+                    p: { lipAmount: 0.55, lipColor: "#d84c6c", lipGloss: 0.72, blushAmount: 0.4, blushColor: "#f2859a", eyeshadowAmount: 0.28, eyeshadowColor: "#c8888a", eyebrowAmount: 0.22, contourAmount: 0.3 },
+                  },
+                  {
+                    id: "bridal",
+                    label: "Bridal Rose",
+                    p: { lipAmount: 0.62, lipColor: "#bf4b61", lipGloss: 0.4, blushAmount: 0.48, blushColor: "#e47b8c", eyeshadowAmount: 0.42, eyeshadowColor: "#9c6b6e", eyebrowAmount: 0.38, contourAmount: 0.42 },
+                  },
+                  {
+                    id: "editorial",
+                    label: "Editorial",
+                    p: { lipAmount: 0.75, lipColor: "#963440", lipGloss: 0.15, blushAmount: 0.38, blushColor: "#cc6666", eyeshadowAmount: 0.62, eyeshadowColor: "#5e3d34", eyebrowAmount: 0.5, contourAmount: 0.6 },
+                  },
+                  {
+                    id: "classic_red",
+                    label: "Classic Red",
+                    p: { lipAmount: 0.85, lipColor: "#c61d32", lipGloss: 0.35, blushAmount: 0.3, blushColor: "#e07278", eyeshadowAmount: 0.35, eyeshadowColor: "#785546", eyebrowAmount: 0.42, contourAmount: 0.45 },
+                  },
+                ] as const
+              ).map((mp) => (
+                <button
+                  key={mp.id}
+                  className={`btn ${makeup.enabled && makeup.preset === mp.id ? "btn-primary" : ""}`}
+                  style={{ fontSize: 10.5, padding: "3px 6px" }}
+                  onClick={() => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      makeup: { ...makeup, ...mp.p, enabled: true, preset: mp.id },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, `Makeup: ${mp.label}`);
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                >
+                  {mp.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+              <span style={{ fontSize: 11, color: "var(--text-1)", flex: 1 }}>Lip Color</span>
+              {["#c96b70", "#d96b59", "#d84c6c", "#963440", "#c61d32"].map((c) => (
+                <button
+                  key={c}
+                  style={{
+                    width: 16,
+                    height: 16,
+                    borderRadius: "50%",
+                    background: c,
+                    border: makeup.lipColor.toLowerCase() === c ? "2px solid var(--accent)" : "1px solid var(--border)",
+                    cursor: "pointer",
+                  }}
+                  onClick={() => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      makeup: { ...makeup, enabled: true, preset: "custom", lipColor: c, lipAmount: Math.max(0.45, makeup.lipAmount) },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "AI Virtual Makeup");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+              ))}
+              <input
+                type="color"
+                value={makeup.lipColor}
+                onChange={(e) => {
+                  const nextRecipe: EditRecipe = {
+                    ...recipe,
+                    makeup: { ...makeup, enabled: true, preset: "custom", lipColor: e.target.value },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Virtual Makeup");
+                  if (autoAi) scheduleAutoAi(nextRecipe);
+                }}
+              />
+            </div>
+            <SliderControl
+              label="Lipstick"
+              value={makeup.lipAmount}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchMakeup({ lipAmount: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Lip Gloss (Sheen)"
+              value={makeup.lipGloss}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchMakeup({ lipGloss: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, flex: 1 }}>
+                <span>Blush</span>
+                <input
+                  type="color"
+                  value={makeup.blushColor}
+                  onChange={(e) => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      makeup: { ...makeup, enabled: true, preset: "custom", blushColor: e.target.value },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "AI Virtual Makeup");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, flex: 1 }}>
+                <span>Eyeshadow</span>
+                <input
+                  type="color"
+                  value={makeup.eyeshadowColor}
+                  onChange={(e) => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      makeup: { ...makeup, enabled: true, preset: "custom", eyeshadowColor: e.target.value },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "AI Virtual Makeup");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+              </label>
+            </div>
+            <SliderControl
+              label="Blush"
+              value={makeup.blushAmount}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchMakeup({ blushAmount: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Eyeshadow"
+              value={makeup.eyeshadowAmount}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchMakeup({ eyeshadowAmount: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Eyebrow Define"
+              value={makeup.eyebrowAmount}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchMakeup({ eyebrowAmount: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="3D Contour & Highlight"
+              value={makeup.contourAmount}
+              min={0}
+              max={1}
+              step={0.02}
+              onChange={(v) => patchMakeup({ contourAmount: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+          </CollapsiblePanel>
+
+          {/* Phase 22B: 3D Studio Relighting (5 Lighting Presets + Click-to-Place Key Light) */}
+          <CollapsiblePanel
+            title="3D Studio Relighting"
+            defaultOpen={false}
+            modified={Boolean(relighting.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, relighting: defaultRelighting() };
+              setLightPickActive(false);
+              void updateActiveRecipe(next, true, "Reset 3D Studio Relighting");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={relighting.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    relighting: { ...relighting, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "3D Studio Relighting");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
+              {(
+                [
+                  {
+                    id: "rembrandt",
+                    label: "Rembrandt",
+                    p: { lightX: 0.22, lightY: 0.22, keyIntensity: 0.62, keyColor: "#fff2e2", softness: 0.48, rimIntensity: 0.25, rimColor: "#ffe2bd", fillIntensity: -0.15 },
+                  },
+                  {
+                    id: "butterfly",
+                    label: "Butterfly",
+                    p: { lightX: 0.5, lightY: 0.12, keyIntensity: 0.55, keyColor: "#ffffff", softness: 0.72, rimIntensity: 0.15, rimColor: "#ffffff", fillIntensity: 0.15 },
+                  },
+                  {
+                    id: "split",
+                    label: "Split Drama",
+                    p: { lightX: 0.06, lightY: 0.45, keyIntensity: 0.78, keyColor: "#fff5ea", softness: 0.25, rimIntensity: 0.35, rimColor: "#b8d8ff", fillIntensity: -0.3 },
+                  },
+                  {
+                    id: "rim_glow",
+                    label: "Rim Glow",
+                    p: { lightX: 0.85, lightY: 0.25, keyIntensity: 0.32, keyColor: "#ffe8cc", softness: 0.65, rimIntensity: 0.82, rimColor: "#ffd28a", fillIntensity: 0.05 },
+                  },
+                  {
+                    id: "golden",
+                    label: "Golden Sun",
+                    p: { lightX: 0.82, lightY: 0.18, keyIntensity: 0.68, keyColor: "#ffd99a", softness: 0.62, rimIntensity: 0.65, rimColor: "#ffbe6b", fillIntensity: 0.1 },
+                  },
+                ] as const
+              ).map((lp) => (
+                <button
+                  key={lp.id}
+                  className={`btn ${relighting.enabled && relighting.preset === lp.id ? "btn-primary" : ""}`}
+                  style={{ fontSize: 10.5, padding: "3px 6px" }}
+                  onClick={() => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      relighting: { ...relighting, ...lp.p, enabled: true, preset: lp.id },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, `Relighting: ${lp.label}`);
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                >
+                  {lp.label}
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+              <button
+                className={`btn ${lightPickActive ? "btn-primary" : ""}`}
+                style={{ flex: 1, justifyContent: "center", fontSize: 11 }}
+                onClick={() => {
+                  setEyedropperActive(false);
+                  setPcPickerActive(false);
+                  setFocusPickActive(false);
+                  setLightPickActive((v) => !v);
+                }}
+                title="Click anywhere on the photo to place the 3D Key Light"
+              >
+                <Sparkles size={12} />{" "}
+                {lightPickActive ? "Click Photo to Place Light..." : "Pick Light Position"}
+              </button>
+              <span style={{ fontSize: 10, color: "var(--text-2)", fontFamily: "monospace" }}>
+                {Math.round(relighting.lightX * 100)}%,{Math.round(relighting.lightY * 100)}%
+              </span>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, flex: 1 }}>
+                <span>Key Color</span>
+                <input
+                  type="color"
+                  value={relighting.keyColor}
+                  onChange={(e) => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      relighting: { ...relighting, enabled: true, preset: "custom", keyColor: e.target.value },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "3D Studio Relighting");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, flex: 1 }}>
+                <span>Rim Color</span>
+                <input
+                  type="color"
+                  value={relighting.rimColor}
+                  onChange={(e) => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      relighting: { ...relighting, enabled: true, preset: "custom", rimColor: e.target.value },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "3D Studio Relighting");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+              </label>
+            </div>
+
+            <SliderControl
+              label="Key Light Intensity"
+              value={relighting.keyIntensity}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.45}
+              onChange={(v) => patchRelighting({ keyIntensity: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Key Softness (Wrap)"
+              value={relighting.softness}
+              min={0.1}
+              max={1}
+              step={0.02}
+              defaultValue={0.55}
+              onChange={(v) => patchRelighting({ softness: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Rim Edge Light"
+              value={relighting.rimIntensity}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchRelighting({ rimIntensity: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Ambient Fill (Shadows)"
+              value={relighting.fillIntensity}
+              min={-0.5}
+              max={0.5}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchRelighting({ fillIntensity: v, preset: "custom" })}
+              onCommit={commitRetouch}
+            />
+          </CollapsiblePanel>
+
+          {/* Phase 22C-V2: Pro AI Sky Replacement (U-2-Net ONNX + Guided Matting + Sky Library) */}
+          <CollapsiblePanel
+            title="AI Sky Replacement"
+            defaultOpen={false}
+            modified={Boolean(skyReplace.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, skyReplace: defaultSkyReplace() };
+              void updateActiveRecipe(next, true, "Reset AI Sky Replacement");
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={skyReplace.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    skyReplace: { ...skyReplace, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true, "AI Sky Replacement");
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            {/* Neural Sky Model 1-Click Status / Download Banner */}
+            {modelDownloadErr && (
+              <div style={{ fontSize: 10.5, color: "#f87171", marginBottom: 6 }}>
+                {modelDownloadErr}
+              </div>
+            )}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                padding: "5px 8px",
+                marginBottom: 8,
+                borderRadius: 6,
+                background: skyModelInstalled ? "rgba(16,185,129,0.12)" : "rgba(59,130,246,0.12)",
+                border: skyModelInstalled
+                  ? "1px solid rgba(16,185,129,0.35)"
+                  : "1px solid rgba(59,130,246,0.35)",
+                fontSize: 10.5,
+              }}
+            >
+              <span style={{ color: skyModelInstalled ? "#34d399" : "var(--text-1)", fontWeight: 500 }}>
+                {skyModelInstalled ? "Neural Sky AI Ready (DirectML)" : "Guided Sky V2 (Instant)"}
+              </span>
+              {!skyModelInstalled && (
+                <button
+                  className="btn btn-primary"
+                  style={{ fontSize: 10, padding: "2px 7px" }}
+                  disabled={skyModelDownloading}
+                  onClick={async () => {
+                    setSkyModelDownloading(true);
+                    setModelDownloadErr(null);
+                    try {
+                      await studioApi.downloadModel("skyseg_u2net");
+                      setSkyModelInstalled(true);
+                      if (skyReplace.enabled) scheduleAutoAi(getLatestRecipe());
+                    } catch (err) {
+                      setModelDownloadErr(`Sky AI download failed: ${String(err)}`);
+                    } finally {
+                      setSkyModelDownloading(false);
+                    }
+                  }}
+                >
+                  {skyModelDownloading ? "Downloading..." : "Download AI Sky (168MB)"}
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 5, marginBottom: 8 }}>
+              {(
+                [
+                  { id: "clear_blue", label: "Clear Blue", bg: "linear-gradient(180deg, #296bd1 0%, #c7e0f5 100%)" },
+                  { id: "golden_hour", label: "Golden Hour", bg: "linear-gradient(180deg, #3d619e 0%, #db9961 55%, #ffd185 100%)" },
+                  { id: "dramatic_sunset", label: "Sunset", bg: "linear-gradient(180deg, #2e295c 0%, #bd4d61 55%, #fa9447 100%)" },
+                  { id: "soft_clouds", label: "Soft Clouds", bg: "linear-gradient(180deg, #528fdb 0%, #e8eff7 100%)" },
+                  { id: "pink_dusk", label: "Pink Dusk", bg: "linear-gradient(180deg, #4757a3 0%, #c28ab3 55%, #fac2bd 100%)" },
+                  { id: "starry_night", label: "Starry Night", bg: "linear-gradient(180deg, #080d24 0%, #1c2e57 100%)" },
+                ] as const
+              ).map((sk) => (
+                <button
+                  key={sk.id}
+                  style={{
+                    height: 34,
+                    borderRadius: 6,
+                    background: sk.bg,
+                    border:
+                      skyReplace.enabled && skyReplace.preset === sk.id
+                        ? "2px solid var(--accent)"
+                        : "1px solid var(--border)",
+                    color: "#fff",
+                    fontSize: 10,
+                    fontWeight: 600,
+                    textShadow: "0 1px 3px rgba(0,0,0,0.8)",
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "flex-end",
+                    justifyContent: "center",
+                    paddingBottom: 3,
+                  }}
+                  onClick={() => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      skyReplace: { ...skyReplace, enabled: true, preset: sk.id },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, `Sky: ${sk.label}`);
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                >
+                  {sk.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Managed Custom Sky Photo Library */}
+            {skyLibrary.length > 0 && (
+              <div style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 10, color: "var(--text-2)", marginBottom: 4 }}>
+                  My Custom Skies ({skyLibrary.length})
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 5 }}>
+                  {skyLibrary.map((item) => {
+                    const isActive =
+                      skyReplace.enabled &&
+                      skyReplace.preset === "custom" &&
+                      skyReplace.imagePath === item.path;
+                    return (
+                      <div
+                        key={item.filename}
+                        style={{
+                          position: "relative",
+                          height: 36,
+                          borderRadius: 6,
+                          overflow: "hidden",
+                          border: isActive ? "2px solid var(--accent)" : "1px solid var(--border)",
+                          cursor: "pointer",
+                        }}
+                        title={item.name}
+                        onClick={() => {
+                          const nextRecipe: EditRecipe = {
+                            ...recipe,
+                            skyReplace: {
+                              ...skyReplace,
+                              enabled: true,
+                              preset: "custom",
+                              imagePath: item.path,
+                            },
+                          };
+                          void updateActiveRecipe(nextRecipe, true, `Sky: ${item.name}`);
+                          if (autoAi) scheduleAutoAi(nextRecipe);
+                        }}
+                      >
+                        <img
+                          src={studioApi.skyImageUrl(item.filename)}
+                          alt={item.name}
+                          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                        />
+                        <button
+                          title="Delete saved sky"
+                          style={{
+                            position: "absolute",
+                            top: 2,
+                            right: 2,
+                            width: 15,
+                            height: 15,
+                            borderRadius: "50%",
+                            border: "none",
+                            background: "rgba(0,0,0,0.7)",
+                            color: "#fff",
+                            fontSize: 10,
+                            lineHeight: "15px",
+                            cursor: "pointer",
+                            padding: 0,
+                          }}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            await studioApi.deleteSky(item.filename);
+                            setSkyLibrary((prev) => prev.filter((x) => x.filename !== item.filename));
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <input
+              ref={skyInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const uploaded = await studioApi.uploadSkyImage(file);
+                studioApi
+                  .listSkies()
+                  .then((res) => setSkyLibrary(res.skies))
+                  .catch(() => {});
+                const nextRecipe: EditRecipe = {
+                  ...recipe,
+                  skyReplace: {
+                    ...skyReplace,
+                    enabled: true,
+                    preset: "custom",
+                    imagePath: uploaded.path,
+                  },
+                };
+                await updateActiveRecipe(nextRecipe, true, "AI Sky Replacement");
+                if (autoAi) scheduleAutoAi(nextRecipe);
+                e.target.value = "";
+              }}
+            />
+            <button
+              className="btn"
+              style={{ width: "100%", justifyContent: "center", marginBottom: 6 }}
+              onClick={() => skyInputRef.current?.click()}
+            >
+              <Upload size={13} /> Upload Custom Sky Photo
+            </button>
+
+            <div style={{ display: "flex", gap: 10, marginBottom: 6, flexWrap: "wrap" }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontSize: 11,
+                  color: "var(--text-1)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={skyReplace.flipHorizontal}
+                  onChange={(e) => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      skyReplace: { ...skyReplace, flipHorizontal: e.target.checked },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "AI Sky Replacement");
+                    if (skyReplace.enabled && autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+                Flip Sky
+              </label>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontSize: 11,
+                  color: skyReplace.visualizeMask ? "#38bdf8" : "var(--text-1)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(skyReplace.visualizeMask)}
+                  onChange={(e) => {
+                    const nextRecipe: EditRecipe = {
+                      ...recipe,
+                      skyReplace: { ...skyReplace, enabled: true, visualizeMask: e.target.checked },
+                    };
+                    void updateActiveRecipe(nextRecipe, true, "AI Sky Replacement");
+                    if (autoAi) scheduleAutoAi(nextRecipe);
+                  }}
+                />
+                Visualize Sky Mask
+              </label>
+            </div>
+
+            <SliderControl
+              label="Sky Opacity"
+              value={skyReplace.opacity ?? 1.0}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={1}
+              onChange={(v) => patchSkyReplace({ opacity: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Sky Sensitivity (Threshold)"
+              value={skyReplace.skyThreshold ?? 0.5}
+              min={0.1}
+              max={0.9}
+              step={0.02}
+              defaultValue={0.5}
+              onChange={(v) => patchSkyReplace({ skyThreshold: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Sky Scale (Zoom)"
+              value={skyReplace.skyScale ?? 1.0}
+              min={1.0}
+              max={2.5}
+              step={0.05}
+              defaultValue={1.0}
+              onChange={(v) => patchSkyReplace({ skyScale: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Horizon Shift"
+              value={skyReplace.horizonShift}
+              min={-0.5}
+              max={0.5}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchSkyReplace({ horizonShift: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Horizon Blend (Haze)"
+              value={skyReplace.horizonBlend ?? 0.3}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.3}
+              onChange={(v) => patchSkyReplace({ horizonBlend: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Sky Defocus (Bokeh)"
+              value={skyReplace.skyDefocus}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.15}
+              onChange={(v) => patchSkyReplace({ skyDefocus: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Sky Brightness"
+              value={skyReplace.skyBrightness}
+              min={-1}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchSkyReplace({ skyBrightness: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Sky Temperature"
+              value={skyReplace.skyTemp}
+              min={-1}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchSkyReplace({ skyTemp: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Relight Color Match"
+              value={skyReplace.relightColor ?? 0.35}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.35}
+              onChange={(v) => patchSkyReplace({ relightColor: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Relight Exposure Match"
+              value={skyReplace.relightExposure ?? 0.25}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.25}
+              onChange={(v) => patchSkyReplace({ relightExposure: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Edge Spill Fix"
+              value={skyReplace.edgeSpillFix ?? 0.45}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.45}
+              onChange={(v) => patchSkyReplace({ edgeSpillFix: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Edge Feather"
+              value={skyReplace.edgeFeather}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.3}
+              onChange={(v) => patchSkyReplace({ edgeFeather: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Edge Shift"
+              value={skyReplace.edgeShift}
+              min={-1}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchSkyReplace({ edgeShift: v })}
+              onCommit={commitRetouch}
+            />
+          </CollapsiblePanel>
+
+          {/* AI Color Transfer (Skin-Protected CIE LAB) */}
+          <CollapsiblePanel
+            title="AI Color Transfer"
+            defaultOpen={false}
+            modified={Boolean(colorTransfer.enabled)}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              const next = { ...latest, colorTransfer: defaultColorTransfer() };
+              void updateActiveRecipe(next, true);
+              scheduleAutoAi(next);
+            }}
+            rightSlot={
+              <input
+                type="checkbox"
+                checked={colorTransfer.enabled}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    colorTransfer: { ...colorTransfer, enabled: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true);
+                  scheduleAutoAi(nextRecipe);
+                }}
+              />
+            }
+          >
+            <input
+              ref={refInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const uploaded = await studioApi.uploadColorReference(file);
+                const nextRecipe = {
+                  ...recipe,
+                  colorTransfer: {
+                    ...colorTransfer,
+                    enabled: true,
+                    referencePath: uploaded.path,
+                  },
+                };
+                await updateActiveRecipe(nextRecipe, true);
+                if (autoAi) scheduleAutoAi(nextRecipe);
+                e.target.value = "";
+              }}
+            />
+            <button
+              className="btn"
+              style={{ width: "100%", justifyContent: "center", marginBottom: 8 }}
+              onClick={() => refInputRef.current?.click()}
+            >
+              <Upload size={13} />{" "}
+              {colorTransfer.referencePath ? "Change Reference Photo" : "Upload Reference Photo"}
+            </button>
+            {colorTransfer.referencePath && (
+              <div
+                style={{
+                  fontSize: 10,
+                  color: "var(--text-2)",
+                  marginBottom: 8,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={colorTransfer.referencePath}
+              >
+                Ref: {colorTransfer.referencePath.split(/[\\/]/).pop()}
+              </div>
+            )}
+            <SliderControl
+              label="Color Strength"
+              value={colorTransfer.strength}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.65}
+              onChange={(v) => patchColorTransfer({ strength: v })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Luminance Match"
+              value={colorTransfer.lumaMatch}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0.45}
+              onChange={(v) => patchColorTransfer({ lumaMatch: v })}
+              onCommit={commitRetouch}
+            />
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={colorTransfer.protectSkin}
+                onChange={(e) => {
+                  const nextRecipe = {
+                    ...recipe,
+                    colorTransfer: { ...colorTransfer, protectSkin: e.target.checked },
+                  };
+                  void updateActiveRecipe(nextRecipe, true);
+                  if (autoAi) scheduleAutoAi(nextRecipe);
+                }}
+              />
+              Protect Skin Tones
+            </label>
+          </CollapsiblePanel>
+
+          {/* Detail & Crop */}
+          </>
+          )}
+
+          {showFx && (
+          <>
+          <CollapsiblePanel
+            title="Effects & Optical Lab"
+            defaultOpen={false}
+            modified={
+              Math.abs(effects.vignetteAmount) > 1e-4 ||
+              effects.grainAmount > 1e-4 ||
+              effects.glowAmount > 1e-4 ||
+              effects.halationAmount > 1e-4 ||
+              effects.flareAmount > 1e-4
+            }
+            onReset={() =>
+              void updateActiveRecipe({ ...getLatestRecipe(), effects: defaultEffects() }, true, "Reset Effects")
+            }
+          >
+            {/* 1. Glow (Black Pro-Mist Diffusion / Bloom) */}
+            <div style={{ fontSize: 10, color: "var(--accent)", marginBottom: 6, textTransform: "uppercase", letterSpacing: 0.6, fontWeight: 600 }}>
+              Glow (Black Pro-Mist Bloom)
+            </div>
+            <SliderControl
+              label="Amount"
+              value={effects.glowAmount}
+              min={0}
+              max={100}
+              onChange={(v) => patchEffects({ glowAmount: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Radius"
+              value={effects.glowRadius}
+              min={5}
+              max={100}
+              defaultValue={50}
+              onChange={(v) => patchEffects({ glowRadius: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Threshold"
+              value={effects.glowThreshold}
+              min={10}
+              max={98}
+              defaultValue={65}
+              onChange={(v) => patchEffects({ glowThreshold: v })}
+              onCommit={commitRecipe}
+            />
+
+            {/* Phase 30: Lightroom 2027 Creative Glow Styles, Tint & Direction */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 3, margin: "6px 0" }}>
+              {(
+                [
+                  ["bloom", "Bloom"],
+                  ["diffusion", "Mist"],
+                  ["gentle_aura", "Aura"],
+                  ["cinematic_glow", "Cine"],
+                  ["directional", "Streak"],
+                ] as const
+              ).map(([stKey, lbl]) => (
+                <button
+                  key={stKey}
+                  className={`btn ${(effects.glowStyle ?? "bloom") === stKey ? "btn-primary" : ""}`}
+                  style={{ fontSize: 10, padding: "3px 2px", justifyContent: "center" }}
+                  onClick={() => {
+                    const nextAmt = effects.glowAmount < 1 ? 35 : effects.glowAmount;
+                    patchEffects({ glowStyle: stKey, glowAmount: nextAmt });
+                    commitRecipe();
+                  }}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 6 }}>
+              {(
+                [
+                  {
+                    label: "Golden Mist",
+                    patch: { glowStyle: "diffusion" as const, glowAmount: 42, glowRadius: 60, glowThreshold: 58, glowHue: 36, glowSat: 35 },
+                  },
+                  {
+                    label: "Dreamy Orton",
+                    patch: { glowStyle: "gentle_aura" as const, glowAmount: 38, glowRadius: 55, glowThreshold: 52, glowHue: 42, glowSat: 15 },
+                  },
+                  {
+                    label: "Cyber Streak",
+                    patch: { glowStyle: "directional" as const, glowAmount: 55, glowRadius: 72, glowThreshold: 72, glowHue: 195, glowSat: 55, glowDirection: 0 },
+                  },
+                ]
+              ).map((preset) => (
+                <button
+                  key={preset.label}
+                  className="btn"
+                  style={{ fontSize: 9.5, padding: "2px 6px" }}
+                  onClick={() => {
+                    patchEffects(preset.patch);
+                    commitRecipe();
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <SliderControl
+              label="Glow Tint Hue (°)"
+              value={effects.glowHue ?? 38}
+              min={0}
+              max={360}
+              defaultValue={38}
+              onChange={(v) => patchEffects({ glowHue: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Glow Tint Saturation"
+              value={effects.glowSat ?? 0}
+              min={0}
+              max={100}
+              defaultValue={0}
+              onChange={(v) => patchEffects({ glowSat: v })}
+              onCommit={commitRecipe}
+            />
+            {(effects.glowStyle ?? "bloom") === "directional" && (
+              <SliderControl
+                label="Streak Direction (°)"
+                value={effects.glowDirection ?? 0}
+                min={0}
+                max={180}
+                defaultValue={0}
+                onChange={(v) => patchEffects({ glowDirection: v })}
+                onCommit={commitRecipe}
+              />
+            )}
+
+            {/* 2. Halation (35mm Film Red-Orange Edge Halo) */}
+            <div style={{ fontSize: 10, color: "#f87171", margin: "12px 0 6px", textTransform: "uppercase", letterSpacing: 0.6, fontWeight: 600 }}>
+              Halation (35mm Film Halo)
+            </div>
+            <SliderControl
+              label="Amount"
+              value={effects.halationAmount}
+              min={0}
+              max={100}
+              onChange={(v) => patchEffects({ halationAmount: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Spread"
+              value={effects.halationSpread}
+              min={5}
+              max={100}
+              defaultValue={45}
+              onChange={(v) => patchEffects({ halationSpread: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Threshold"
+              value={effects.halationThreshold}
+              min={25}
+              max={99}
+              defaultValue={78}
+              onChange={(v) => patchEffects({ halationThreshold: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Hue Shift"
+              value={effects.halationHue}
+              min={-30}
+              max={30}
+              onChange={(v) => patchEffects({ halationHue: v })}
+              onCommit={commitRecipe}
+            />
+
+            {/* 3. Optical Lens Flare (Movable Light Source Pin) */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "12px 0 6px" }}>
+              <span style={{ fontSize: 10, color: "#fbbf24", textTransform: "uppercase", letterSpacing: 0.6, fontWeight: 600 }}>
+                Optical Lens Flare
+              </span>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "var(--text-2)", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={showFlarePin}
+                  onChange={(e) => setShowFlarePin(e.target.checked)}
+                />
+                Show Pin
+              </label>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4, marginBottom: 8 }}>
+              {(
+                [
+                  ["sunburst", "Sunburst"],
+                  ["anamorphic", "Anamorphic"],
+                  ["backlight", "Backlight"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  className={`btn ${effects.flareStyle === id ? "btn-primary" : ""}`}
+                  style={{ padding: "3px 4px", fontSize: 10, justifyContent: "center" }}
+                  onClick={() => {
+                    const latest = getLatestRecipe();
+                    const nextFx: EffectsSettings = {
+                      ...defaultEffects(),
+                      ...(latest.effects ?? {}),
+                      flareStyle: id,
+                    };
+                    void updateActiveRecipe({ ...latest, effects: nextFx }, true, `Flare: ${label}`);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <SliderControl
+              label="Amount"
+              value={effects.flareAmount}
+              min={0}
+              max={100}
+              onChange={(v) => patchEffects({ flareAmount: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Size"
+              value={effects.flareSize}
+              min={10}
+              max={100}
+              defaultValue={55}
+              onChange={(v) => patchEffects({ flareSize: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Angle"
+              value={effects.flareAngle}
+              min={-180}
+              max={180}
+              onChange={(v) => patchEffects({ flareAngle: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Warmth"
+              value={effects.flareWarmth}
+              min={-100}
+              max={100}
+              defaultValue={25}
+              onChange={(v) => patchEffects({ flareWarmth: v })}
+              onCommit={commitRecipe}
+            />
+
+            {/* 4. Post-Crop Vignette */}
+            <div style={{ fontSize: 10, color: "var(--text-2)", margin: "12px 0 6px", textTransform: "uppercase", letterSpacing: 0.6 }}>
+              Post-Crop Vignette (Highlight Priority)
+            </div>
+            <SliderControl
+              label="Amount"
+              value={effects.vignetteAmount}
+              min={-100}
+              max={100}
+              onChange={(v) => patchEffects({ vignetteAmount: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Midpoint"
+              value={effects.vignetteMidpoint}
+              min={0}
+              max={100}
+              defaultValue={50}
+              onChange={(v) => patchEffects({ vignetteMidpoint: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Roundness"
+              value={effects.vignetteRoundness}
+              min={-100}
+              max={100}
+              onChange={(v) => patchEffects({ vignetteRoundness: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Feather"
+              value={effects.vignetteFeather}
+              min={0}
+              max={100}
+              defaultValue={50}
+              onChange={(v) => patchEffects({ vignetteFeather: v })}
+              onCommit={commitRecipe}
+            />
+
+            <div style={{ fontSize: 10, color: "var(--text-2)", margin: "10px 0 6px", textTransform: "uppercase", letterSpacing: 0.6 }}>
+              Film Grain (Capture One Pro & Color Negative)
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4, marginBottom: 8 }}>
+              {(
+                [
+                  { id: "fine", label: "Fine" },
+                  { id: "silver_rich", label: "Silver Rich" },
+                  { id: "soft", label: "Soft" },
+                  { id: "cubic", label: "Cubic 35mm" },
+                  { id: "harsh", label: "Harsh" },
+                  { id: "color_negative", label: "Color Neg" },
+                ] as const
+              ).map((gs) => {
+                const active = (effects.grainStyle ?? "cubic") === gs.id;
+                return (
+                  <button
+                    key={gs.id}
+                    type="button"
+                    className="btn"
+                    style={{
+                      fontSize: 10.5,
+                      padding: "4px 4px",
+                      justifyContent: "center",
+                      fontWeight: active ? 700 : 500,
+                      background: active ? "rgba(56,189,248,0.18)" : undefined,
+                      borderColor: active ? "rgba(56,189,248,0.5)" : undefined,
+                      color: active ? "#fff" : "var(--text-2)",
+                    }}
+                    onClick={() => {
+                      const nextPatch: Partial<EffectsSettings> = {
+                        grainStyle: gs.id,
+                        grainColor: gs.id === "color_negative" ? Math.max(effects.grainColor ?? 0, 55) : 0,
+                      };
+                      if (effects.grainAmount <= 0.001) {
+                        nextPatch.grainAmount = 32;
+                      }
+                      patchEffects(nextPatch);
+                      commitRecipe();
+                    }}
+                  >
+                    {gs.label}
+                  </button>
+                );
+              })}
+            </div>
+            <SliderControl
+              label="Amount"
+              value={effects.grainAmount}
+              min={0}
+              max={100}
+              onChange={(v) => patchEffects({ grainAmount: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Size"
+              value={effects.grainSize}
+              min={1}
+              max={100}
+              defaultValue={25}
+              onChange={(v) => patchEffects({ grainSize: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Roughness"
+              value={effects.grainRoughness}
+              min={0}
+              max={100}
+              defaultValue={50}
+              onChange={(v) => patchEffects({ grainRoughness: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Grain Color (Chroma)"
+              value={effects.grainColor ?? 0}
+              min={0}
+              max={100}
+              defaultValue={0}
+              onChange={(v) => patchEffects({ grainColor: v })}
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+
+          {/* Lens Corrections & Upright Perspective Transform */}
+          <CollapsiblePanel
+            title="Lens & Transform"
+            defaultOpen={false}
+            modified={
+              Boolean(lensTransform.profileEnabled) ||
+              Math.abs(lensTransform.distortion) > 1e-4 ||
+              Math.abs(lensTransform.vertical) > 1e-4 ||
+              Math.abs(lensTransform.horizontal) > 1e-4 ||
+              Math.abs(lensTransform.aspect) > 1e-4 ||
+              Math.abs(lensTransform.scale - 100) > 1e-4 ||
+              Math.abs(lensTransform.vignetteFix) > 1e-4
+            }
+            onReset={() =>
+              void updateActiveRecipe(
+                { ...getLatestRecipe(), lensTransform: defaultLensTransform() },
+                true,
+                "Reset Lens & Transform"
+              )
+            }
+            rightSlot={
+              <button
+                className="btn"
+                style={{ padding: "2px 6px", fontSize: 10 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  lcpInputRef.current?.click();
+                }}
+                title="Import custom Adobe .lcp Lens Correction Profile"
+              >
+                + .lcp
+              </button>
+            }
+          >
+            <input
+              ref={lcpInputRef}
+              type="file"
+              accept=".lcp"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (!f || !activeItem) return;
+                void studioApi
+                  .importLcpProfile(f)
+                  .then(async (imported) => {
+                    const res = await studioApi.listLensProfiles(activeItem.id);
+                    setLensProfiles(res.profiles);
+                    setDetectedLens(res.detectedLens);
+                    setAutoLensMatchId(res.autoMatchId);
+                    void updateActiveRecipe(
+                      {
+                        ...getLatestRecipe(),
+                        lensTransform: {
+                          ...lensTransform,
+                          profileEnabled: true,
+                          profileId: imported.id,
+                        },
+                      },
+                      true,
+                      `Lens Profile: ${imported.name}`
+                    );
+                  })
+                  .catch((err) => {
+                    setSyncNotice(`LCP error: ${err instanceof Error ? err.message : String(err)}`);
+                    setTimeout(() => setSyncNotice(null), 3500);
+                  });
+              }}
+            />
+
+            {/* 1-Click Enable Profile Corrections */}
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                fontSize: 11.5,
+                fontWeight: 600,
+                marginBottom: 8,
+                cursor: "pointer",
+                color: lensTransform.profileEnabled ? "var(--accent)" : "var(--text-1)",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(lensTransform.profileEnabled)}
+                onChange={(e) =>
+                  void updateActiveRecipe(
+                    {
+                      ...recipe,
+                      lensTransform: { ...lensTransform, profileEnabled: e.target.checked },
+                    },
+                    true,
+                    e.target.checked ? "Enable Lens Profile" : "Disable Lens Profile"
+                  )
+                }
+              />
+              Enable Profile Corrections
+            </label>
+
+            {lensTransform.profileEnabled && (
+              <div
+                style={{
+                  marginBottom: 10,
+                  padding: "7px 8px",
+                  borderRadius: 5,
+                  border: "1px solid var(--border)",
+                  background: "rgba(255,255,255,0.02)",
+                }}
+              >
+                <label className="label-sm">
+                  Lens Profile {detectedLens ? `(EXIF: ${detectedLens})` : ""}
+                </label>
+                <select
+                  className="select"
+                  style={{ marginBottom: 8 }}
+                  value={lensTransform.profileId ?? "auto"}
+                  onChange={(e) =>
+                    void updateActiveRecipe(
+                      {
+                        ...recipe,
+                        lensTransform: { ...lensTransform, profileId: e.target.value },
+                      },
+                      true,
+                      "Change Lens Profile"
+                    )
+                  }
+                >
+                  <option value="auto">
+                    Auto Match {autoLensMatchId ? "✓" : "(None detected)"}
+                  </option>
+                  {Array.from(new Set(lensProfiles.map((p) => p.make))).map((mk) => (
+                    <optgroup key={mk} label={mk}>
+                      {lensProfiles
+                        .filter((p) => p.make === mk)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} {p.source === "lcp" ? "[.lcp]" : ""}
+                          </option>
+                        ))}
+                    </optgroup>
+                  ))}
+                </select>
+                {resolvedLensName && (
+                  <div style={{ fontSize: 10, color: "var(--accent)", marginBottom: 6 }}>
+                    Active: {resolvedLensName}
+                  </div>
+                )}
+                <SliderControl
+                  label="Profile Distortion"
+                  value={lensTransform.profileDistortion ?? 100}
+                  min={0}
+                  max={200}
+                  defaultValue={100}
+                  onChange={(v) => patchLensTransform({ profileDistortion: v })}
+                  onCommit={commitRecipe}
+                />
+                <SliderControl
+                  label="Profile Vignetting"
+                  value={lensTransform.profileVignette ?? 100}
+                  min={0}
+                  max={200}
+                  defaultValue={100}
+                  onChange={(v) => patchLensTransform({ profileVignette: v })}
+                  onCommit={commitRecipe}
+                />
+              </div>
+            )}
+
+            <div style={{ fontSize: 10, fontWeight: 600, color: "var(--text-2)", letterSpacing: 0.4, marginBottom: 4 }}>
+              MANUAL TRANSFORM &amp; OPTICS
+            </div>
+            <SliderControl
+              label="Distortion"
+              value={lensTransform.distortion}
+              min={-100}
+              max={100}
+              onChange={(v) => patchLensTransform({ distortion: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Vertical Perspective"
+              value={lensTransform.vertical}
+              min={-100}
+              max={100}
+              onChange={(v) => patchLensTransform({ vertical: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Horizontal Perspective"
+              value={lensTransform.horizontal}
+              min={-100}
+              max={100}
+              onChange={(v) => patchLensTransform({ horizontal: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Aspect"
+              value={lensTransform.aspect}
+              min={-100}
+              max={100}
+              onChange={(v) => patchLensTransform({ aspect: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Scale"
+              value={lensTransform.scale}
+              min={50}
+              max={150}
+              defaultValue={100}
+              onChange={(v) => patchLensTransform({ scale: v })}
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Lens Vignette Fix"
+              value={lensTransform.vignetteFix}
+              min={-100}
+              max={100}
+              onChange={(v) => patchLensTransform({ vignetteFix: v })}
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            title="Detail & Sharpening (Capture One Pro)"
+            defaultOpen={false}
+            onReset={() => {
+              const latest = getLatestRecipe();
+              void updateActiveRecipe(
+                { ...latest, detail: defaultRecipe().detail, crop: defaultRecipe().crop },
+                true
+              );
+            }}
+          >
+            <SliderControl
+              label="Sharpening (Amount)"
+              value={recipe.detail.sharpening}
+              min={0}
+              max={100}
+              onChange={(v) =>
+                void updateActiveRecipe({ ...recipe, detail: { ...recipe.detail, sharpening: v } }, false)
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Radius (px)"
+              value={recipe.detail.sharpeningRadius ?? 1.0}
+              min={0.5}
+              max={3.0}
+              step={0.1}
+              onChange={(v) =>
+                void updateActiveRecipe(
+                  { ...recipe, detail: { ...recipe.detail, sharpeningRadius: v } },
+                  false
+                )
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Threshold (Noise Guard)"
+              value={recipe.detail.sharpeningThreshold ?? 12}
+              min={0}
+              max={100}
+              onChange={(v) =>
+                void updateActiveRecipe(
+                  { ...recipe, detail: { ...recipe.detail, sharpeningThreshold: v } },
+                  false
+                )
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Halo Suppression"
+              value={recipe.detail.haloSuppression ?? 35}
+              min={0}
+              max={100}
+              onChange={(v) =>
+                void updateActiveRecipe(
+                  { ...recipe, detail: { ...recipe.detail, haloSuppression: v } },
+                  false
+                )
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Noise Reduction"
+              value={recipe.detail.noiseReduction}
+              min={0}
+              max={100}
+              onChange={(v) =>
+                void updateActiveRecipe(
+                  { ...recipe, detail: { ...recipe.detail, noiseReduction: v } },
+                  false
+                )
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Straighten Angle (°)"
+              value={recipe.crop.angleDeg}
+              min={-45}
+              max={45}
+              step={0.5}
+              onChange={(v) =>
+                void updateActiveRecipe({ ...recipe, crop: { ...recipe.crop, angleDeg: v } }, false)
+              }
+              onCommit={commitRecipe}
+            />
+          </CollapsiblePanel>
+          </>
+          )}
+        </aside>
+        )}
+      </div>
+
+      <ResizeHandle
+        direction="horizontal"
+        side="bottom"
+        isOpen={filmstripOpen}
+        onResize={(dy) => setFilmstripHeight(filmstripHeight - dy)}
+        onToggleOpen={toggleFilmstrip}
+        onResetSize={() => setFilmstripHeight(112)}
+      />
+
+      {/* Pro Bottom Filmstrip (Wheel -> Horizontal, Drag-to-Scroll, Auto-Center) */}
+      {filmstripOpen && (
+        <Filmstrip
+          items={items}
+          activeId={activeId}
+          selectedIds={selectedIds}
+          height={filmstripHeight}
+          onSelect={toggleSelectId}
+          onContextMenu={(e, item) => {
+            if (!selectedIds.includes(item.id)) {
+              toggleSelectId(item.id, false);
+            }
+            setCtxMenu({ x: e.clientX, y: e.clientY, item, surface: "filmstrip" });
+          }}
+        />
+      )}
+
+      <PhotoContextMenu
+        menu={ctxMenu}
+        surface={ctxMenu?.surface ?? "develop"}
+        onClose={() => setCtxMenu(null)}
+        onResetActive={handleResetAll}
+      />
+
+      <AiBatchMatchModal
+        open={aiMatchModalOpen}
+        onClose={() => setAiMatchModalOpen(false)}
+        anchorItem={activeItem}
+        targetItems={(() => {
+          if (!activeItem) return [];
+          const selectedTargets = items.filter(
+            (it) => it.id !== activeItem.id && selectedIds.includes(it.id)
+          );
+          return selectedTargets.length > 0
+            ? selectedTargets
+            : items.filter((it) => it.id !== activeItem.id);
+        })()}
+      />
+    </div>
+  );
+};

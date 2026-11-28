@@ -1,0 +1,711 @@
+import React, { useEffect, useState } from "react";
+import {
+  Activity,
+  CheckCircle2,
+  Cpu,
+  Database,
+  HardDrive,
+  RotateCcw,
+  Save,
+  Settings,
+  SlidersHorizontal,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
+import { studioApi } from "../api/client";
+import { useStudioStore } from "../stores/studioStore";
+
+interface SettingsModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+type SettingsTab = "general" | "performance" | "storage" | "defaults" | "diagnostics";
+
+const ACCENT_SWATCHES = [
+  { label: "Lumina Sky", hex: "#38bdf8" },
+  { label: "Emerald Pro", hex: "#10b981" },
+  { label: "Studio Amber", hex: "#f59e0b" },
+  { label: "Cinema Violet", hex: "#a855f7" },
+  { label: "Coral Red", hex: "#f43f5e" },
+];
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
+  const [tab, setTab] = useState<SettingsTab>("general");
+  const [settings, setSettings] = useState<
+    Awaited<ReturnType<typeof studioApi.getSystemSettings>>["settings"] | null
+  >(null);
+  const [paths, setPaths] = useState<
+    Awaited<ReturnType<typeof studioApi.getSystemSettings>>["paths"] | null
+  >(null);
+  const [gpuStatus, setGpuStatus] = useState<Awaited<ReturnType<typeof studioApi.getGpuStatus>> | null>(null);
+  const [cacheStats, setCacheStats] = useState<Awaited<ReturnType<typeof studioApi.getCacheStats>> | null>(null);
+  const [diag, setDiag] = useState<Awaited<ReturnType<typeof studioApi.getDiagnostics>> | null>(null);
+
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
+
+  const loadAll = async () => {
+    const [stRes, gpuRes, cacheRes, diagRes] = await Promise.all([
+      studioApi.getSystemSettings().catch(() => null),
+      studioApi.getGpuStatus().catch(() => null),
+      studioApi.getCacheStats().catch(() => null),
+      studioApi.getDiagnostics().catch(() => null),
+    ]);
+    if (stRes) {
+      setSettings(stRes.settings);
+      setPaths(stRes.paths);
+    }
+    if (gpuRes) setGpuStatus(gpuRes);
+    if (cacheRes) setCacheStats(cacheRes);
+    if (diagRes) setDiag(diagRes);
+  };
+
+  useEffect(() => {
+    if (open) {
+      setSavedNotice(null);
+      setBackupNotice(null);
+      void loadAll();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const patchSettings = async (patch: Record<string, unknown>) => {
+    setSaving(true);
+    try {
+      const updated = await studioApi.updateSystemSettings(patch);
+      setSettings(updated.settings);
+      setPaths(updated.paths);
+      useStudioStore.getState().setStudioSettings(updated.settings);
+      setSavedNotice("Saved ✓");
+      window.setTimeout(() => setSavedNotice(null), 1800);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleGpuPatch = async (patch: Parameters<typeof studioApi.updateGpuConfig>[0]) => {
+    setBusyAction(true);
+    try {
+      const updated = await studioApi.updateGpuConfig(patch);
+      setGpuStatus(updated);
+      useStudioStore.setState({ accelerator: updated.accelerator });
+      setSavedNotice("GPU Updated ✓");
+      window.setTimeout(() => setSavedNotice(null), 1800);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleClearCache = async (clearDisk: boolean) => {
+    setBusyAction(true);
+    try {
+      const updated = await studioApi.clearCache(clearDisk);
+      setCacheStats(updated);
+      setSavedNotice(clearDisk ? "Cleared RAM & Disk Cache ✓" : "Cleared RAM Cache ✓");
+      window.setTimeout(() => setSavedNotice(null), 2000);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleBackup = async () => {
+    setBusyAction(true);
+    setBackupNotice(null);
+    try {
+      const res = await studioApi.backupCatalog();
+      setBackupNotice(`Backed up (${res.sizeMb} MB) → ${res.backupPath}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleReset = async () => {
+    if (!window.confirm("Reset all Studio Settings to factory defaults?")) return;
+    setBusyAction(true);
+    try {
+      const res = await studioApi.resetSystemSettings();
+      setSettings(res.settings);
+      setPaths(res.paths);
+      useStudioStore.getState().setStudioSettings(res.settings);
+      setSavedNotice("Reset to Defaults ✓");
+      window.setTimeout(() => setSavedNotice(null), 2000);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const navItems: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
+    { id: "general", label: "General & Studio", icon: <Settings size={14} /> },
+    { id: "performance", label: "Performance & GPU", icon: <Cpu size={14} /> },
+    { id: "storage", label: "Storage & Catalog", icon: <Database size={14} /> },
+    { id: "defaults", label: "Import & Export", icon: <SlidersHorizontal size={14} /> },
+    { id: "diagnostics", label: "About & Diagnostics", icon: <Activity size={14} /> },
+  ];
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card"
+        style={{
+          width: "min(860px, 94vw)",
+          height: "min(640px, 88vh)",
+          padding: 0,
+          display: "flex",
+          flexDirection: "column",
+          overflow: "hidden",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            padding: "11px 16px",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--bg-1)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Settings size={16} color="var(--accent)" />
+            <h3 style={{ fontSize: 14.5, margin: 0 }}>Studio System Settings</h3>
+            <span style={{ fontSize: 11, color: "var(--text-2)" }}>(Ctrl+,)</span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {savedNotice && (
+              <span style={{ fontSize: 11, color: "#34d399", fontWeight: 600 }}>{savedNotice}</span>
+            )}
+            <button className="btn" style={{ padding: "4px 6px" }} onClick={onClose}>
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+
+        {/* 2-Pane Body */}
+        <div style={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
+          {/* Left Navigation */}
+          <nav
+            style={{
+              width: 210,
+              borderRight: "1px solid var(--border)",
+              background: "var(--bg-1)",
+              padding: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            {navItems.map((n) => (
+              <button
+                key={n.id}
+                className={`btn ${tab === n.id ? "btn-primary" : ""}`}
+                style={{
+                  justifyContent: "flex-start",
+                  padding: "8px 10px",
+                  fontSize: 12,
+                  border: tab === n.id ? undefined : "1px solid transparent",
+                  background: tab === n.id ? undefined : "transparent",
+                }}
+                onClick={() => setTab(n.id)}
+              >
+                {n.icon}
+                <span>{n.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          {/* Right Content */}
+          <div
+            style={{
+              flex: 1,
+              overflowY: "auto",
+              padding: 18,
+              display: "flex",
+              flexDirection: "column",
+              gap: 14,
+            }}
+          >
+            {!settings ? (
+              <div style={{ color: "var(--text-2)", fontSize: 12.5 }}>Loading system settings...</div>
+            ) : (
+              <>
+                {/* TAB 1: GENERAL & STUDIO */}
+                {tab === "general" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>General &amp; Studio Identity</div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Interface Language
+                        <select
+                          className="select"
+                          value={settings.language}
+                          onChange={(e) => void patchSettings({ language: e.target.value })}
+                        >
+                          <option value="th">ไทย (Thai)</option>
+                          <option value="en">English (US)</option>
+                        </select>
+                      </label>
+
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        UI Density
+                        <select
+                          className="select"
+                          value={settings.uiDensity}
+                          onChange={(e) => void patchSettings({ uiDensity: e.target.value })}
+                        >
+                          <option value="comfortable">Comfortable (Studio Default)</option>
+                          <option value="compact">Compact (More Photos)</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                      Studio Brand Name
+                      <input
+                        className="input"
+                        value={settings.studioName}
+                        onChange={(e) => setSettings({ ...settings, studioName: e.target.value })}
+                        onBlur={(e) => void patchSettings({ studioName: e.target.value })}
+                      />
+                    </label>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Default Creator (EXIF / IPTC)
+                        <input
+                          className="input"
+                          placeholder="Photographer Name"
+                          value={settings.defaultCreator}
+                          onChange={(e) => setSettings({ ...settings, defaultCreator: e.target.value })}
+                          onBlur={(e) => void patchSettings({ defaultCreator: e.target.value })}
+                        />
+                      </label>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Default Copyright
+                        <input
+                          className="input"
+                          placeholder="© 2026 Your Studio"
+                          value={settings.defaultCopyright}
+                          onChange={(e) => setSettings({ ...settings, defaultCopyright: e.target.value })}
+                          onBlur={(e) => void patchSettings({ defaultCopyright: e.target.value })}
+                        />
+                      </label>
+                    </div>
+
+                    <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                      Default Watermark Text
+                      <input
+                        className="input"
+                        value={settings.defaultWatermarkText}
+                        onChange={(e) => setSettings({ ...settings, defaultWatermarkText: e.target.value })}
+                        onBlur={(e) => void patchSettings({ defaultWatermarkText: e.target.value })}
+                      />
+                    </label>
+
+                    <div>
+                      <div style={{ fontSize: 11.5, marginBottom: 6 }}>Studio Accent Color</div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        {ACCENT_SWATCHES.map((sw) => (
+                          <button
+                            key={sw.hex}
+                            title={sw.label}
+                            onClick={() => void patchSettings({ accentColor: sw.hex })}
+                            style={{
+                              width: 28,
+                              height: 28,
+                              borderRadius: 6,
+                              background: sw.hex,
+                              border:
+                                settings.accentColor.toLowerCase() === sw.hex.toLowerCase()
+                                  ? "2px solid #fff"
+                                  : "1px solid var(--border)",
+                              cursor: "pointer",
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={settings.confirmBeforeDelete}
+                        onChange={(e) => void patchSettings({ confirmBeforeDelete: e.target.checked })}
+                      />
+                      <span>Always confirm before removing or deleting photos from disk</span>
+                    </label>
+                  </div>
+                )}
+
+                {/* TAB 2: PERFORMANCE & GPU */}
+                {tab === "performance" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>Performance, GPU &amp; Cache</div>
+
+                    {gpuStatus && (
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 8,
+                          background: "var(--bg-0)",
+                          border: "1px solid var(--border)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12 }}>
+                            <Zap size={14} color="#22c55e" /> Compute Engine
+                          </span>
+                          <span style={{ fontSize: 11, color: "var(--accent)", fontWeight: 600 }}>
+                            {gpuStatus.accelerator}
+                          </span>
+                        </div>
+
+                        <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.8fr 0.8fr", gap: 8, alignItems: "end" }}>
+                          <label style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4 }}>
+                            GPU Backend Preference
+                            <select
+                              className="select"
+                              disabled={busyAction}
+                              value={gpuStatus.config.preference}
+                              onChange={(e) =>
+                                void handleGpuPatch({
+                                  preference: e.target.value as "auto" | "tensorrt" | "cuda" | "directml" | "cpu",
+                                })
+                              }
+                            >
+                              <option value="auto">Auto (TensorRT → CUDA → DirectML)</option>
+                              <option value="tensorrt">NVIDIA TensorRT FP16</option>
+                              <option value="cuda">NVIDIA CUDA</option>
+                              <option value="directml">Windows DirectML (DX12)</option>
+                              <option value="cpu">CPU Only</option>
+                            </select>
+                          </label>
+                          <label style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4 }}>
+                            VRAM Cap
+                            <select
+                              className="select"
+                              disabled={busyAction}
+                              value={String(gpuStatus.config.vramLimitGb)}
+                              onChange={(e) => void handleGpuPatch({ vramLimitGb: Number(e.target.value) })}
+                            >
+                              <option value="0">Auto</option>
+                              <option value="4">4 GB</option>
+                              <option value="6">6 GB</option>
+                              <option value="8">8 GB</option>
+                              <option value="12">12 GB</option>
+                              <option value="16">16 GB</option>
+                            </select>
+                          </label>
+                          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, paddingBottom: 6 }}>
+                            <input
+                              type="checkbox"
+                              disabled={busyAction}
+                              checked={gpuStatus.config.tensorrtFp16}
+                              onChange={(e) => void handleGpuPatch({ tensorrtFp16: e.target.checked })}
+                            />
+                            <span>TRT FP16</span>
+                          </label>
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        RAW Develop Preview Resolution
+                        <select
+                          className="select"
+                          value={String(settings.rawPreviewMaxEdge)}
+                          onChange={(e) => void patchSettings({ rawPreviewMaxEdge: Number(e.target.value) })}
+                        >
+                          <option value="1280">1280 px (Fastest)</option>
+                          <option value="1600">1600 px (Balanced)</option>
+                          <option value="2048">2048 px (Ultra Crisp Recommended)</option>
+                        </select>
+                      </label>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Filmstrip Smart Pre-Cache
+                        <select
+                          className="select"
+                          value={String(settings.precacheRadius)}
+                          onChange={(e) => void patchSettings({ precacheRadius: Number(e.target.value) })}
+                        >
+                          <option value="0">Off (Lowest RAM)</option>
+                          <option value="1">±1 Neighbor Photo</option>
+                          <option value="2">±2 Neighbor Photos (Fastest)</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoRawCaptureSharpening ?? true}
+                        onChange={(e) => void patchSettings({ autoRawCaptureSharpening: e.target.checked })}
+                      />
+                      <span>
+                        Auto RAW Capture Sharpening (Capture One style subtle base crispness for linear RAW files)
+                      </span>
+                    </label>
+
+                    {cacheStats && (
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 8,
+                          background: "var(--bg-0)",
+                          border: "1px solid var(--border)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: 8,
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <HardDrive size={14} color="var(--accent)" />
+                          <span>
+                            <strong>RAM LRU:</strong> {cacheStats.ramItems}/{cacheStats.ramMaxItems} ({cacheStats.ramMb} MB ·{" "}
+                            {cacheStats.hitRatePct}% hit) · <strong>Disk:</strong> {cacheStats.diskFiles} files (
+                            {cacheStats.diskMb} MB)
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button className="btn" disabled={busyAction} onClick={() => void handleClearCache(false)}>
+                            <Trash2 size={12} /> Clear RAM
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ color: "#f87171" }}
+                            disabled={busyAction}
+                            onClick={() => void handleClearCache(true)}
+                          >
+                            Clear Disk
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB 3: STORAGE & CATALOG */}
+                {tab === "storage" && paths && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>Storage Paths &amp; Catalog Backup</div>
+
+                    <div
+                      style={{
+                        padding: 12,
+                        borderRadius: 8,
+                        background: "var(--bg-0)",
+                        border: "1px solid var(--border)",
+                        fontSize: 11.5,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div>
+                        <strong>Active Catalog:</strong> {paths.activeCatalog} ({paths.catalogSizeMb} MB)
+                      </div>
+                      <div style={{ color: "var(--text-2)", wordBreak: "break-all" }}>
+                        <strong>Catalog DB:</strong> {paths.catalogPath}
+                      </div>
+                      <div style={{ color: "var(--text-2)", wordBreak: "break-all" }}>
+                        <strong>AI Models Folder:</strong> {paths.modelsDir}
+                      </div>
+                      <div style={{ color: "var(--text-2)", wordBreak: "break-all" }}>
+                        <strong>Proxy Cache Folder:</strong> {paths.cacheDir}
+                      </div>
+                    </div>
+
+                    <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                      Default Export Folder
+                      <input
+                        className="input"
+                        placeholder={paths.defaultExportDir}
+                        value={settings.defaultExportDir}
+                        onChange={(e) => setSettings({ ...settings, defaultExportDir: e.target.value })}
+                        onBlur={(e) => void patchSettings({ defaultExportDir: e.target.value })}
+                      />
+                    </label>
+
+                    <div
+                      style={{
+                        padding: 12,
+                        borderRadius: 8,
+                        background: "rgba(56, 189, 248, 0.06)",
+                        border: "1px solid rgba(56, 189, 248, 0.25)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 12 }}>1-Click SQLite Catalog Backup</div>
+                          <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                            Creates a WAL-safe timestamped snapshot of all edits, ratings, collections &amp; presets.
+                          </div>
+                        </div>
+                        <button className="btn btn-primary" disabled={busyAction} onClick={() => void handleBackup()}>
+                          <Save size={13} /> Backup Now
+                        </button>
+                      </div>
+                      {backupNotice && (
+                        <div style={{ fontSize: 11, color: "#34d399", display: "flex", alignItems: "center", gap: 5 }}>
+                          <CheckCircle2 size={13} /> <span style={{ wordBreak: "break-all" }}>{backupNotice}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 4: IMPORT & EXPORT DEFAULTS */}
+                {tab === "defaults" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>Import &amp; Export Defaults</div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Default Import Mode
+                        <select
+                          className="select"
+                          value={settings.defaultImportMode}
+                          onChange={(e) => void patchSettings({ defaultImportMode: e.target.value })}
+                        >
+                          <option value="add">ADD (Zero-Copy in Place)</option>
+                          <option value="copy">COPY to Destination</option>
+                          <option value="move">MOVE to Destination</option>
+                        </select>
+                      </label>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Default Copy/Move Organization
+                        <select
+                          className="select"
+                          value={settings.defaultOrganizeBy}
+                          onChange={(e) => void patchSettings({ defaultOrganizeBy: e.target.value })}
+                        >
+                          <option value="date_ymd">By Date (YYYY / YYYY-MM-DD)</option>
+                          <option value="date_flat">By Date Flat (YYYY-MM-DD)</option>
+                          <option value="flat">Into One Folder</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Default Export Format
+                        <select
+                          className="select"
+                          value={settings.defaultExportFormat}
+                          onChange={(e) => void patchSettings({ defaultExportFormat: e.target.value })}
+                        >
+                          <option value="jpeg">JPEG (.jpg)</option>
+                          <option value="webp">WebP (.webp)</option>
+                          <option value="png">PNG 8-bit (.png)</option>
+                          <option value="tiff8">TIFF 8-bit (.tif)</option>
+                          <option value="tiff16">TIFF 16-bit (.tif)</option>
+                        </select>
+                      </label>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        Parallel Export Workers ({settings.defaultExportConcurrency} cores)
+                        <input
+                          type="range"
+                          min={1}
+                          max={4}
+                          step={1}
+                          value={settings.defaultExportConcurrency}
+                          onChange={(e) => void patchSettings({ defaultExportConcurrency: Number(e.target.value) })}
+                        />
+                      </label>
+                    </div>
+
+                    <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                      Default JPEG / WebP Quality: <strong>{settings.defaultExportQuality}%</strong>
+                      <input
+                        type="range"
+                        min={60}
+                        max={100}
+                        step={1}
+                        value={settings.defaultExportQuality}
+                        onChange={(e) => void patchSettings({ defaultExportQuality: Number(e.target.value) })}
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {/* TAB 5: DIAGNOSTICS */}
+                {tab === "diagnostics" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>About &amp; System Diagnostics</div>
+                    {diag && (
+                      <div
+                        style={{
+                          padding: 12,
+                          borderRadius: 8,
+                          background: "var(--bg-0)",
+                          border: "1px solid var(--border)",
+                          fontSize: 12,
+                          display: "grid",
+                          gridTemplateColumns: "150px 1fr",
+                          rowGap: 7,
+                        }}
+                      >
+                        <span style={{ color: "var(--text-2)" }}>Application</span>
+                        <strong>AMEZI Lumina Studio {diag.appVersion}</strong>
+                        <span style={{ color: "var(--text-2)" }}>Operating System</span>
+                        <span>{diag.os}</span>
+                        <span style={{ color: "var(--text-2)" }}>Python Runtime</span>
+                        <span>Python {diag.pythonVersion} ({diag.cpuCores} CPU threads)</span>
+                        <span style={{ color: "var(--text-2)" }}>ONNX Runtime</span>
+                        <span>v{diag.onnxRuntimeVersion} · {diag.accelerator}</span>
+                        <span style={{ color: "var(--text-2)" }}>ORT Providers</span>
+                        <span>{diag.availableProviders.join(", ") || "None"}</span>
+                        <span style={{ color: "var(--text-2)" }}>Active Catalog</span>
+                        <span>{diag.activeCatalog} ({diag.catalogItems} photos)</span>
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
+                      <span style={{ fontSize: 11, color: "var(--text-2)" }}>
+                        100% Offline · Zero-Credit Local RAW &amp; AI Studio
+                      </span>
+                      <button
+                        className="btn"
+                        style={{ color: "#f87171" }}
+                        disabled={busyAction || saving}
+                        onClick={() => void handleReset()}
+                      >
+                        <RotateCcw size={12} /> Reset Settings to Defaults
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

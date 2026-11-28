@@ -1,0 +1,1073 @@
+import type {
+  BatchJobState,
+  CameraProfileEntry,
+  CatalogItem,
+  CollectionItem,
+  EditRecipe,
+  ExportSettings,
+  ImportJobState,
+  ImportOptions,
+  PresetItem,
+  RawSettings,
+} from "../types/studio";
+import type { CameraProfileParams } from "../engine/webglDevelop";
+
+// Use same-origin relative URLs when accessed via Browser / Tailscale / Vite proxy,
+// and fall back to localhost:8765 when running inside native Tauri/file:// shell.
+const IS_NATIVE_SHELL =
+  typeof window !== "undefined" &&
+  (window.location.protocol === "tauri:" || window.location.protocol === "file:");
+
+const API_BASE = IS_NATIVE_SHELL ? "http://127.0.0.1:8765" : "";
+
+function wsUrl(path: string): string {
+  if (IS_NATIVE_SHELL || typeof window === "undefined") {
+    return `ws://127.0.0.1:8765${path}`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}${path}`;
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`API ${res.status}: ${txt}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+type Proxy16Result = { width: number; height: number; data: Uint16Array; isLinear: boolean };
+
+const _PROXY16_MAX_ENTRIES = 8;
+const _DECODED_IMG_MAX_ENTRIES = 16;
+const _proxy16Cache = new Map<string, Proxy16Result>();
+const _proxy16Inflight = new Map<string, Promise<Proxy16Result>>();
+const _profileParamsCache = new Map<string, CameraProfileParams>();
+const _cameraProfilesCache = new Map<
+  string,
+  { cameraModel: string | null; detectedBrand: string | null; profiles: CameraProfileEntry[] }
+>();
+const _decodedImgCache = new Map<string, HTMLImageElement>();
+const _decodedImgInflight = new Map<string, Promise<HTMLImageElement>>();
+
+function _proxy16Key(vcId: string, maxEdge: number, profile?: string, amount?: number): string {
+  return `${vcId}:${maxEdge}:${profile ?? ""}:${amount ?? ""}`;
+}
+
+export const studioApi = {
+  thumbUrl: (vcId: string, bust?: number) =>
+    `${API_BASE}/api/media/${vcId}/thumb${bust ? `?v=${bust}` : ""}`,
+  proxyUrl: (vcId: string) => `${API_BASE}/api/media/${vcId}/proxy`,
+  cameraLcdUrl: (vcId: string) => `${API_BASE}/api/media/${vcId}/camera-lcd`,
+
+  refreshCameraThumbs: () =>
+    req<{ updated: number }>("/api/catalog/refresh-camera-thumbs", { method: "POST" }),
+
+  hasCachedProxy16: (vcId: string, maxEdge = 1600, profile?: string, amount?: number): boolean =>
+    _proxy16Cache.has(_proxy16Key(vcId, maxEdge, profile, amount)),
+
+  fetchProxy16: async (
+    vcId: string,
+    maxEdge = 1600,
+    profile?: string,
+    amount?: number
+  ): Promise<Proxy16Result> => {
+    const key = _proxy16Key(vcId, maxEdge, profile, amount);
+    const hit = _proxy16Cache.get(key);
+    if (hit) {
+      // Promote to MRU
+      _proxy16Cache.delete(key);
+      _proxy16Cache.set(key, hit);
+      return hit;
+    }
+    const inflight = _proxy16Inflight.get(key);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      const q = new URLSearchParams({ maxEdge: String(maxEdge) });
+      if (profile) q.set("profile", profile);
+      if (amount !== undefined) q.set("amount", String(amount));
+      const res = await fetch(`${API_BASE}/api/media/${vcId}/proxy16?${q.toString()}`);
+      if (!res.ok) throw new Error(`Proxy16 failed (${res.status})`);
+      const width = Number(res.headers.get("X-Image-Width") ?? 0);
+      const height = Number(res.headers.get("X-Image-Height") ?? 0);
+      const isLinear = (res.headers.get("X-Color-Encoding") ?? "srgb") === "linear";
+      const buf = await res.arrayBuffer();
+      const result: Proxy16Result = { width, height, data: new Uint16Array(buf), isLinear };
+      _proxy16Cache.set(key, result);
+      while (_proxy16Cache.size > _PROXY16_MAX_ENTRIES) {
+        const oldest = _proxy16Cache.keys().next().value;
+        if (oldest !== undefined) _proxy16Cache.delete(oldest);
+      }
+      return result;
+    })().finally(() => {
+      _proxy16Inflight.delete(key);
+    });
+
+    _proxy16Inflight.set(key, promise);
+    return promise;
+  },
+
+  prefetchProxy16: (vcId: string, maxEdge = 1600, profile?: string, amount?: number): void => {
+    void studioApi.fetchProxy16(vcId, maxEdge, profile, amount).catch(() => {});
+  },
+
+  getCachedImage: (url: string): HTMLImageElement | null => {
+    const hit = _decodedImgCache.get(url);
+    if (hit) {
+      _decodedImgCache.delete(url);
+      _decodedImgCache.set(url, hit);
+      return hit;
+    }
+    return null;
+  },
+
+  loadCachedImage: (url: string): Promise<HTMLImageElement> => {
+    const hit = _decodedImgCache.get(url);
+    if (hit) {
+      _decodedImgCache.delete(url);
+      _decodedImgCache.set(url, hit);
+      return Promise.resolve(hit);
+    }
+    const inflight = _decodedImgInflight.get(url);
+    if (inflight) return inflight;
+
+    const p = new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.decoding = "async";
+      img.onload = () => {
+        const done = () => {
+          _decodedImgCache.set(url, img);
+          while (_decodedImgCache.size > _DECODED_IMG_MAX_ENTRIES) {
+            const oldest = _decodedImgCache.keys().next().value;
+            if (oldest !== undefined) _decodedImgCache.delete(oldest);
+          }
+          resolve(img);
+        };
+        if (typeof img.decode === "function") {
+          img.decode().then(done).catch(done);
+        } else {
+          done();
+        }
+      };
+      img.onerror = (err) => reject(err);
+      img.src = url;
+    }).finally(() => {
+      _decodedImgInflight.delete(url);
+    });
+
+    _decodedImgInflight.set(url, p);
+    return p;
+  },
+
+  prefetchImage: (url: string): void => {
+    if (_decodedImgCache.has(url) || _decodedImgInflight.has(url)) return;
+    void studioApi.loadCachedImage(url).catch(() => {});
+  },
+
+  listCameraProfiles: async (vcId: string) => {
+    const hit = _cameraProfilesCache.get(vcId);
+    if (hit) return hit;
+    const res = await req<{
+      cameraModel: string | null;
+      detectedBrand: string | null;
+      profiles: CameraProfileEntry[];
+    }>(`/api/develop/${vcId}/profiles`);
+    _cameraProfilesCache.set(vcId, res);
+    if (_cameraProfilesCache.size > 64) {
+      const oldest = _cameraProfilesCache.keys().next().value;
+      if (oldest !== undefined) _cameraProfilesCache.delete(oldest);
+    }
+    return res;
+  },
+
+  importDcpProfile: async (file: File): Promise<{ id: string; name: string; path: string }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/profiles/import-dcp`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(`DCP import failed (${res.status})`);
+    return res.json() as Promise<{ id: string; name: string; path: string }>;
+  },
+
+  fetchProfileParams: async (vcId: string, profile: string): Promise<CameraProfileParams> => {
+    const key = `${vcId}:${profile}`;
+    const hit = _profileParamsCache.get(key);
+    if (hit) return hit;
+    const params = await req<CameraProfileParams>(
+      `/api/develop/${vcId}/profile-params?profile=${encodeURIComponent(profile)}`
+    );
+    _profileParamsCache.set(key, params);
+    if (_profileParamsCache.size > 48) {
+      const oldest = _profileParamsCache.keys().next().value;
+      if (oldest !== undefined) _profileParamsCache.delete(oldest);
+    }
+    return params;
+  },
+
+  aiMaskUrl: (vcId: string, kind: "subject" | "background" | "skin" | "hair" | "clothing") =>
+    `${API_BASE}/api/develop/${vcId}/ai-mask?kind=${kind}&v=2`,
+
+  redecodeRaw: (vcId: string, rawSettings: RawSettings) =>
+    req<{ ok: boolean; width: number; height: number }>(`/api/develop/${vcId}/redecode-raw`, {
+      method: "POST",
+      body: JSON.stringify(rawSettings),
+    }),
+
+  health: () =>
+    req<{ status: string; app: string; accelerator: string; providers: string[] }>("/api/health"),
+
+  importPaths: (paths: string[]) =>
+    req<{ imported: number; items: CatalogItem[] }>("/api/catalog/import", {
+      method: "POST",
+      body: JSON.stringify({ paths }),
+    }),
+
+  startAsyncPathImport: (paths: string[], options: ImportOptions) =>
+    req<ImportJobState>("/api/catalog/import/async", {
+      method: "POST",
+      body: JSON.stringify({
+        paths,
+        skipDuplicates: options.skipDuplicates,
+        presetId: options.presetId,
+        keywords: options.keywords,
+        importMode: options.importMode ?? "add",
+        destinationDir: options.destinationDir ?? null,
+        organizeBy: options.organizeBy ?? "flat",
+        customSubfolder: options.customSubfolder ?? null,
+        renameMode: options.renameMode ?? "original",
+        renameTemplate: options.renameTemplate ?? "{custom}_{seq}",
+        customName: options.customName ?? "Shoot",
+      }),
+    }),
+
+  getFsRoots: () =>
+    req<{
+      quickAccess: { name: string; path: string; kind: string }[];
+      drives: { name: string; label: string; path: string; driveType: string }[];
+    }>("/api/fs/roots"),
+
+  listFsDirs: (path: string) =>
+    req<{
+      path: string;
+      dirs: { name: string; path: string; hasChildren: boolean; photoCount: number }[];
+    }>(`/api/fs/dirs?path=${encodeURIComponent(path)}`),
+
+  scanFsFolder: (path: string, includeSubfolders = false) =>
+    req<{
+      path: string;
+      total: number;
+      newCount: number;
+      files: {
+        path: string;
+        fileName: string;
+        ext: string;
+        isRaw: boolean;
+        sizeBytes: number;
+        mtimeIso: string;
+        captureDate: string;
+        alreadyImported: boolean;
+      }[];
+    }>(`/api/fs/scan?path=${encodeURIComponent(path)}&includeSubfolders=${includeSubfolders ? "true" : "false"}`),
+
+  fsThumbUrl: (path: string) => `${API_BASE}/api/fs/thumb?path=${encodeURIComponent(path)}`,
+
+  revealInExplorer: (path: string) =>
+    req<{ ok: boolean; path: string }>("/api/fs/reveal", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+
+  syncFolder: (folderPath: string, includeSubfolders = false, removeMissing = false) =>
+    req<{ folderPath: string; added: number; skipped: number; removedMissing: number }>(
+      "/api/catalog/folders/sync",
+      {
+        method: "POST",
+        body: JSON.stringify({ folderPath, includeSubfolders, removeMissing }),
+      }
+    ),
+
+  uploadFilesImport: async (files: File[], options: ImportOptions): Promise<ImportJobState> => {
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f, f.name));
+    form.append("skipDuplicates", String(options.skipDuplicates));
+    if (options.presetId) form.append("presetId", options.presetId);
+    if (options.keywords.length > 0) form.append("keywords", options.keywords.join(","));
+
+    const res = await fetch(`${API_BASE}/api/catalog/import/upload`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      throw new Error(`Upload failed (${res.status}): ${await res.text()}`);
+    }
+    return res.json() as Promise<ImportJobState>;
+  },
+
+  connectImportSocket: (onMessage: (state: ImportJobState) => void): WebSocket => {
+    const ws = new WebSocket(wsUrl("/ws/imports"));
+    ws.onmessage = (ev) => {
+      try {
+        onMessage(JSON.parse(ev.data) as ImportJobState);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    return ws;
+  },
+
+  listItems: (filters: Record<string, string | number | undefined>) => {
+    const q = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v !== undefined && v !== "") q.set(k, String(v));
+    });
+    const qs = q.toString();
+    return req<{ items: CatalogItem[] }>(`/api/catalog/items${qs ? `?${qs}` : ""}`);
+  },
+
+  updateCulling: (
+    vcId: string,
+    payload: { rating?: number; colorLabel?: string; pickFlag?: string }
+  ) =>
+    req<CatalogItem>(`/api/catalog/items/${vcId}/culling`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  updateRecipe: (vcId: string, recipe: EditRecipe) =>
+    req<CatalogItem>(`/api/catalog/items/${vcId}/recipe`, {
+      method: "PUT",
+      body: JSON.stringify(recipe),
+    }),
+
+  createVirtualCopy: (vcId: string, copyName?: string) =>
+    req<CatalogItem>(`/api/catalog/items/${vcId}/virtual-copy`, {
+      method: "POST",
+      body: JSON.stringify({ copyName }),
+    }),
+
+  syncSettings: (sourceId: string, targetIds: string[]) =>
+    req<{ synced: number }>("/api/catalog/sync-settings", {
+      method: "POST",
+      body: JSON.stringify({ sourceId, targetIds }),
+    }),
+
+  runAiCull: (itemIds?: string[], sharpThreshold = 35) =>
+    req<{ analyzed: number; sharp: number; soft: number; blink: number; burstGroups: number }>(
+      "/api/catalog/ai-cull",
+      {
+        method: "POST",
+        body: JSON.stringify({ itemIds: itemIds && itemIds.length > 0 ? itemIds : null, sharpThreshold }),
+      }
+    ),
+
+  autoFlagAiCull: (itemIds?: string[]) =>
+    req<{ updated: number; picked: number; rejected: number }>("/api/catalog/ai-cull/auto-flag", {
+      method: "POST",
+      body: JSON.stringify({ itemIds: itemIds && itemIds.length > 0 ? itemIds : null }),
+    }),
+
+  addKeyword: (assetId: string, keyword: string) =>
+    req<{ keywords: string[] }>(`/api/catalog/assets/${assetId}/keywords`, {
+      method: "POST",
+      body: JSON.stringify({ keyword }),
+    }),
+
+  listCatalogs: () => req<{ activeCatalog: string; catalogs: string[] }>("/api/catalogs"),
+
+  createCatalog: (name: string) =>
+    req<{ activeCatalog: string; catalogs: string[] }>("/api/catalogs", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+
+  switchCatalog: (name: string) =>
+    req<{ activeCatalog: string; catalogs: string[] }>("/api/catalogs/switch", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+
+  listFolders: () =>
+    req<{ folders: { path: string; name: string; count: number }[] }>("/api/catalog/folders"),
+
+  removeItems: (itemIds: string[], deleteFromDisk = false) =>
+    req<{ removed: number; deletedFromDisk: number }>("/api/catalog/items/remove", {
+      method: "POST",
+      body: JSON.stringify({ itemIds, deleteFromDisk }),
+    }),
+
+  deleteRejected: (deleteFromDisk = false) =>
+    req<{ removed: number; deletedFromDisk: number }>("/api/catalog/items/delete-rejected", {
+      method: "POST",
+      body: JSON.stringify({ deleteFromDisk }),
+    }),
+
+  aiBatchMatch: (payload: {
+    anchorId: string;
+    targetIds: string[];
+    copyCreativeLook: boolean;
+    matchExposure: boolean;
+    matchWhiteBalance: boolean;
+    matchSkinTone: boolean;
+    strength: number;
+  }) =>
+    req<{
+      matched: number;
+      anchorId: string;
+      anchorFaceDetected: boolean;
+      anchorHasSkin: boolean;
+      summary: {
+        id: string;
+        fileName: string;
+        deltaExposure: number;
+        deltaTemp: number;
+        deltaTint: number;
+        skinMatched: boolean;
+      }[];
+    }>("/api/catalog/ai-batch-match", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  renderPrintPreview: async (payload: Record<string, unknown>, signal?: AbortSignal): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/api/print/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.blob();
+  },
+
+  exportPrintStudio: (payload: Record<string, unknown>) =>
+    req<{ ok: boolean; mode: string; outputDir: string; files: string[]; count: number }>("/api/print/export", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getCacheStats: () =>
+    req<{
+      ramItems: number;
+      ramMaxItems: number;
+      ramMb: number;
+      ramHits: number;
+      ramMisses: number;
+      hitRatePct: number;
+      diskFiles: number;
+      diskMb: number;
+    }>("/api/system/cache"),
+
+  clearCache: (clearDisk = false) =>
+    req<{
+      ramItems: number;
+      ramMaxItems: number;
+      ramMb: number;
+      ramHits: number;
+      ramMisses: number;
+      hitRatePct: number;
+      diskFiles: number;
+      diskMb: number;
+      clearedRamItems: number;
+      clearedDiskFiles: number;
+    }>("/api/system/cache/clear", {
+      method: "POST",
+      body: JSON.stringify({ clearDisk }),
+    }),
+
+  getGpuStatus: () =>
+    req<{
+      accelerator: string;
+      config: {
+        preference: "auto" | "tensorrt" | "cuda" | "directml" | "cpu";
+        deviceId: number;
+        tensorrtFp16: boolean;
+        vramLimitGb: number;
+      };
+      availableProviders: string[];
+      activeChain: string[];
+      gpus: {
+        index: number;
+        vendor: string;
+        name: string;
+        driverVersion: string;
+        vramTotalMb: number;
+        vramUsedMb: number;
+        vramFreeMb: number;
+      }[];
+      hasNvidiaHardware: boolean;
+      hasCudaRuntime: boolean;
+      hasTensorrtRuntime: boolean;
+      cudaUpgradeRecommended: boolean;
+      loadedSessions: number;
+    }>("/api/system/gpu"),
+
+  updateGpuConfig: (patch: {
+    preference?: "auto" | "tensorrt" | "cuda" | "directml" | "cpu";
+    deviceId?: number;
+    tensorrtFp16?: boolean;
+    vramLimitGb?: number;
+  }) =>
+    req<{
+      accelerator: string;
+      config: {
+        preference: "auto" | "tensorrt" | "cuda" | "directml" | "cpu";
+        deviceId: number;
+        tensorrtFp16: boolean;
+        vramLimitGb: number;
+      };
+      availableProviders: string[];
+      activeChain: string[];
+      gpus: {
+        index: number;
+        vendor: string;
+        name: string;
+        driverVersion: string;
+        vramTotalMb: number;
+        vramUsedMb: number;
+        vramFreeMb: number;
+      }[];
+      hasNvidiaHardware: boolean;
+      hasCudaRuntime: boolean;
+      hasTensorrtRuntime: boolean;
+      cudaUpgradeRecommended: boolean;
+      loadedSessions: number;
+    }>("/api/system/gpu/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+
+  getSystemSettings: () =>
+    req<{
+      settings: {
+        language: "th" | "en";
+        studioName: string;
+        defaultCreator: string;
+        defaultCopyright: string;
+        defaultWatermarkText: string;
+        confirmBeforeDelete: boolean;
+        uiDensity: "compact" | "comfortable";
+        accentColor: string;
+        rawPreviewMaxEdge: 1280 | 1600 | 2048;
+        precacheRadius: 0 | 1 | 2;
+        autoAiPreview: boolean;
+        autoRawCaptureSharpening?: boolean;
+        defaultExportDir: string;
+        defaultImportMode: "add" | "copy" | "move";
+        defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
+        defaultExportFormat: "jpeg" | "webp" | "png" | "tiff8" | "tiff16";
+        defaultExportQuality: number;
+        defaultExportConcurrency: number;
+      };
+      paths: {
+        dataDir: string;
+        catalogPath: string;
+        catalogSizeMb: number;
+        activeCatalog: string;
+        modelsDir: string;
+        cacheDir: string;
+        defaultExportDir: string;
+      };
+    }>("/api/system/settings"),
+
+  updateSystemSettings: (patch: Record<string, unknown>) =>
+    req<{
+      settings: Awaited<ReturnType<typeof studioApi.getSystemSettings>>["settings"];
+      paths: Awaited<ReturnType<typeof studioApi.getSystemSettings>>["paths"];
+    }>("/api/system/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+
+  resetSystemSettings: () =>
+    req<{
+      settings: Awaited<ReturnType<typeof studioApi.getSystemSettings>>["settings"];
+      paths: Awaited<ReturnType<typeof studioApi.getSystemSettings>>["paths"];
+    }>("/api/system/settings/reset", { method: "POST" }),
+
+  backupCatalog: () =>
+    req<{ ok: boolean; backupPath: string; sizeMb: number }>("/api/system/catalog/backup", {
+      method: "POST",
+    }),
+
+  getDiagnostics: () =>
+    req<{
+      appVersion: string;
+      os: string;
+      pythonVersion: string;
+      cpuCores: number;
+      onnxRuntimeVersion: string;
+      accelerator: string;
+      availableProviders: string[];
+      gpus: {
+        index: number;
+        vendor: string;
+        name: string;
+        driverVersion: string;
+        vramTotalMb: number;
+        vramUsedMb: number;
+        vramFreeMb: number;
+      }[];
+      catalogItems: number;
+      activeCatalog: string;
+      cache: {
+        ramItems: number;
+        ramMaxItems: number;
+        ramMb: number;
+        hitRatePct: number;
+        diskFiles: number;
+        diskMb: number;
+      };
+    }>("/api/system/diagnostics"),
+
+  addToCollection: (colId: string, itemIds: string[]) =>
+    req<{ ok: boolean }>(`/api/catalog/collections/${colId}/items`, {
+      method: "POST",
+      body: JSON.stringify({ itemIds }),
+    }),
+
+  removeFromCollection: (colId: string, itemIds: string[]) =>
+    req<{ ok: boolean }>(`/api/catalog/collections/${colId}/remove-items`, {
+      method: "POST",
+      body: JSON.stringify({ itemIds }),
+    }),
+
+  deleteCollection: (colId: string) =>
+    req<{ ok: boolean }>(`/api/catalog/collections/${colId}`, {
+      method: "DELETE",
+    }),
+
+  listCollections: () => req<{ collections: CollectionItem[] }>("/api/catalog/collections"),
+
+  createCollection: (name: string, isSmart: boolean, rules?: Record<string, unknown>) =>
+    req<CollectionItem>("/api/catalog/collections", {
+      method: "POST",
+      body: JSON.stringify({ name, isSmart, rules }),
+    }),
+
+  listPresets: () => req<{ presets: PresetItem[] }>("/api/presets"),
+
+  savePreset: (name: string, recipe: EditRecipe, category = "User") =>
+    req<PresetItem>("/api/presets", {
+      method: "POST",
+      body: JSON.stringify({ name, recipe, category }),
+    }),
+
+  importXmp: (path: string) =>
+    req<PresetItem>("/api/presets/import-xmp", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+
+  importPresetFiles: async (
+    files: File[]
+  ): Promise<{ imported: PresetItem[]; skipped: { file: string; reason: string }[] }> => {
+    const form = new FormData();
+    for (const f of files) {
+      form.append("files", f, f.name);
+    }
+    const res = await fetch(`${API_BASE}/api/presets/import-files`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<{
+      imported: PresetItem[];
+      skipped: { file: string; reason: string }[];
+    }>;
+  },
+
+  deletePreset: (presetId: string) =>
+    req<{ ok: boolean; id: string }>(`/api/presets/${encodeURIComponent(presetId)}`, {
+      method: "DELETE",
+    }),
+
+  exportPresetXmp: async (name: string, recipe: EditRecipe, category = "AMEZI Lumina Studio"): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/api/presets/export-xmp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, recipe, category }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.blob();
+  },
+
+  listLuts: () =>
+    req<{ luts: { id: string; name: string; filename: string; path: string; size: number }[] }>("/api/luts"),
+
+  importLutFiles: async (
+    files: File[]
+  ): Promise<{
+    imported: { id: string; name: string; filename: string; path: string; size: number }[];
+    skipped: { file: string; reason: string }[];
+  }> => {
+    const form = new FormData();
+    for (const f of files) {
+      form.append("files", f, f.name);
+    }
+    const res = await fetch(`${API_BASE}/api/luts/import-files`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  },
+
+  deleteLut: (filename: string) =>
+    req<{ ok: boolean; filename: string }>(`/api/luts/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+    }),
+
+  fetchLutData: async (
+    path: string
+  ): Promise<{
+    size: number;
+    data: Uint8Array;
+    domainMin: [number, number, number];
+    domainMax: [number, number, number];
+  }> => {
+    const res = await fetch(`${API_BASE}/api/luts/data?path=${encodeURIComponent(path)}`);
+    if (!res.ok) throw new Error(`LUT load failed (${res.status})`);
+    const size = Number(res.headers.get("X-Lut-Size") ?? 33);
+    const parseVec3 = (h: string | null, fb: [number, number, number]): [number, number, number] => {
+      if (!h) return fb;
+      const p = h.split(",").map(Number);
+      return p.length === 3 && p.every((n) => Number.isFinite(n)) ? [p[0], p[1], p[2]] : fb;
+    };
+    const domainMin = parseVec3(res.headers.get("X-Domain-Min"), [0, 0, 0]);
+    const domainMax = parseVec3(res.headers.get("X-Domain-Max"), [1, 1, 1]);
+    const buf = await res.arrayBuffer();
+    return { size, data: new Uint8Array(buf), domainMin, domainMax };
+  },
+
+  exportCubeLut: async (name: string, recipe: EditRecipe, size = 33): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/api/luts/export-cube?size=${size}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, recipe, category: "LUT" }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.blob();
+  },
+
+  uploadWatermarkLogo: async (file: File): Promise<{ path: string; filename: string }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/export/watermark-logo`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  },
+
+  watermarkLogoUrl: (path: string) =>
+    `${API_BASE}/api/export/watermark-logo?path=${encodeURIComponent(path)}`,
+
+  listSnapshots: (vcId: string) =>
+    req<{ snapshots: { id: string; virtualCopyId: string; name: string; recipe: EditRecipe; createdAt: string }[] }>(
+      `/api/develop/${vcId}/snapshots`
+    ),
+
+  createSnapshot: (vcId: string, name: string, recipe: EditRecipe) =>
+    req<{ id: string; virtualCopyId: string; name: string; recipe: EditRecipe; createdAt: string }>(
+      `/api/develop/${vcId}/snapshots`,
+      {
+        method: "POST",
+        body: JSON.stringify({ name, recipe, category: "Snapshot" }),
+      }
+    ),
+
+  deleteSnapshot: (snapId: string) =>
+    req<{ ok: boolean; id: string }>(`/api/develop/snapshots/${encodeURIComponent(snapId)}`, {
+      method: "DELETE",
+    }),
+
+  listLensProfiles: (vcId: string) =>
+    req<{
+      detectedLens: string | null;
+      autoMatchId: string | null;
+      profiles: { id: string; make: string; name: string; source: string }[];
+    }>(`/api/develop/${vcId}/lens-profiles`),
+
+  fetchLensProfileParams: (vcId: string, profileId: string) =>
+    req<{
+      id: string;
+      name: string;
+      make: string;
+      source: string;
+      k1: number;
+      k2: number;
+      v1: number;
+      v2: number;
+    }>(`/api/develop/${vcId}/lens-profile-params?profileId=${encodeURIComponent(profileId)}`),
+
+  importLcpProfile: async (
+    file: File
+  ): Promise<{ id: string; name: string; make: string; source: string }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/lens-profiles/import-lcp`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  },
+
+  openExportFolder: (path: string) =>
+    req<{ ok: boolean; path: string }>("/api/export/open-folder", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+
+  exportJobZipUrl: (jobId: string) => `${API_BASE}/api/export/jobs/${encodeURIComponent(jobId)}/zip`,
+
+  exportPreviewUrl: (vcId: string, maxEdge = 1200, bust?: string | number) =>
+    `${API_BASE}/api/export/preview/${encodeURIComponent(vcId)}?maxEdge=${maxEdge}${bust ? `&v=${encodeURIComponent(String(bust))}` : ""}`,
+
+  renderAiPreview: async (
+    vcId: string,
+    recipe: EditRecipe,
+    showMaskOverlay = false,
+    signal?: AbortSignal,
+    maxEdge = 2048
+  ): Promise<{ url: string; engine: string }> => {
+    const res = await fetch(`${API_BASE}/api/develop/${vcId}/render-ai`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        recipe,
+        includeColor: false,
+        showMaskOverlay,
+        maxEdge,
+        outputFormat: "jpeg",
+      }),
+      signal,
+    });
+    if (!res.ok) throw new Error(`AI render failed (${res.status})`);
+    const engine = res.headers.get("X-AI-Engine") ?? "Local AI";
+    const blob = await res.blob();
+    return { url: URL.createObjectURL(blob), engine };
+  },
+
+  renderAiPreview16: async (
+    vcId: string,
+    recipe: EditRecipe,
+    showMaskOverlay = false,
+    signal?: AbortSignal,
+    maxEdge = 2048
+  ): Promise<{ width: number; height: number; data: Uint16Array; isLinear: boolean; engine: string }> => {
+    const res = await fetch(`${API_BASE}/api/develop/${vcId}/render-ai`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        recipe,
+        includeColor: false,
+        showMaskOverlay,
+        maxEdge,
+        outputFormat: "float16",
+      }),
+      signal,
+    });
+    if (!res.ok) throw new Error(`AI 16-bit render failed (${res.status})`);
+    const width = Number(res.headers.get("X-Image-Width") ?? 0);
+    const height = Number(res.headers.get("X-Image-Height") ?? 0);
+    const isLinear = (res.headers.get("X-Color-Encoding") ?? "linear") === "linear";
+    const engine = res.headers.get("X-AI-Engine") ?? "Local AI";
+    const buf = await res.arrayBuffer();
+    return { width, height, data: new Uint16Array(buf), isLinear, engine };
+  },
+
+  uploadColorReference: async (file: File): Promise<{ path: string; filename: string }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/develop/color-transfer/reference`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(`Reference upload failed (${res.status})`);
+    return res.json() as Promise<{ path: string; filename: string }>;
+  },
+
+  uploadBackdropImage: async (file: File): Promise<{ path: string; filename: string }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/develop/backdrop/upload`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(`Backdrop upload failed (${res.status})`);
+    return res.json() as Promise<{ path: string; filename: string }>;
+  },
+
+  uploadSkyImage: async (
+    file: File
+  ): Promise<{ path: string; filename: string; name?: string }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/develop/sky/upload`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(`Sky upload failed (${res.status})`);
+    return res.json() as Promise<{ path: string; filename: string; name?: string }>;
+  },
+
+  listSkies: () =>
+    req<{ skies: { filename: string; name: string; path: string }[] }>("/api/develop/skies"),
+
+  skyImageUrl: (filename: string) =>
+    `${API_BASE}/api/develop/skies/${encodeURIComponent(filename)}`,
+
+  deleteSky: (filename: string) =>
+    req<{ ok: boolean; filename: string }>(
+      `/api/develop/skies/${encodeURIComponent(filename)}`,
+      { method: "DELETE" }
+    ),
+
+  listModels: () =>
+    req<{
+      modelsDir: string;
+      accelerator: string;
+      models: {
+        id: string;
+        name: string;
+        filename: string;
+        sizeMb: number;
+        description: string;
+        installed: boolean;
+      }[];
+    }>("/api/models"),
+
+  downloadModel: (modelId: string) =>
+    req<{ id: string; installed: boolean; path: string }>(`/api/models/${modelId}/download`, {
+      method: "POST",
+    }),
+
+  createFsDir: (parent: string, name: string) =>
+    req<{ path: string; name: string }>("/api/fs/mkdir", {
+      method: "POST",
+      body: JSON.stringify({ parent, name }),
+    }),
+
+  startBatchExport: (itemIds: string[], settings: ExportSettings, recipes?: ExportSettings[]) =>
+    req<BatchJobState>("/api/export/batch", {
+      method: "POST",
+      body: JSON.stringify(recipes && recipes.length > 0 ? { itemIds, settings, recipes } : { itemIds, settings }),
+    }),
+
+  cancelExportJob: (jobId: string) =>
+    req<{ ok: boolean; jobId: string }>(`/api/export/jobs/${jobId}/cancel`, {
+      method: "POST",
+    }),
+
+  connectJobSocket: (onMessage: (state: BatchJobState) => void): WebSocket => {
+    const ws = new WebSocket(wsUrl("/ws/jobs"));
+    ws.onmessage = (ev) => {
+      try {
+        onMessage(JSON.parse(ev.data) as BatchJobState);
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    return ws;
+  },
+
+  // --- Phase 23: Live Tethering & Client Proofing Galleries ---
+  getTetherStatus: () =>
+    req<{
+      active: boolean;
+      folder: string | null;
+      presetId: string | null;
+      autoJump: boolean;
+      importedCount: number;
+      lastFile: string | null;
+    }>("/api/tether/status"),
+
+  startTether: (folder: string, presetId: string | null, autoJump = true) =>
+    req<{
+      active: boolean;
+      folder: string | null;
+      presetId: string | null;
+      autoJump: boolean;
+      importedCount: number;
+      lastFile: string | null;
+    }>("/api/tether/start", {
+      method: "POST",
+      body: JSON.stringify({ folder, presetId, autoJump }),
+    }),
+
+  stopTether: () =>
+    req<{
+      active: boolean;
+      folder: string | null;
+      presetId: string | null;
+      autoJump: boolean;
+      importedCount: number;
+      lastFile: string | null;
+    }>("/api/tether/stop", { method: "POST" }),
+
+  connectTetherSocket: (onMessage: (msg: Record<string, unknown>) => void): WebSocket => {
+    const ws = new WebSocket(wsUrl("/ws/tether"));
+    ws.onmessage = (ev) => {
+      try {
+        onMessage(JSON.parse(ev.data) as Record<string, unknown>);
+      } catch {
+        // ignore
+      }
+    };
+    return ws;
+  },
+
+  listGalleries: () =>
+    req<{
+      galleries: {
+        id: string;
+        token: string;
+        title: string;
+        hasPin: boolean;
+        watermarkText: string;
+        itemIds: string[];
+        itemCount: number;
+        createdAt: string;
+      }[];
+    }>("/api/galleries"),
+
+  createGallery: (payload: {
+    title: string;
+    itemIds: string[];
+    pin: string;
+    watermarkText: string;
+  }) =>
+    req<{
+      id: string;
+      token: string;
+      title: string;
+      hasPin: boolean;
+      watermarkText: string;
+      itemIds: string[];
+      itemCount: number;
+      createdAt: string;
+    }>("/api/galleries", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteGallery: (galleryId: string) =>
+    req<{ ok: boolean }>(`/api/galleries/${encodeURIComponent(galleryId)}`, {
+      method: "DELETE",
+    }),
+
+  galleryPublicUrl: (token: string) => {
+    const base = API_BASE || window.location.origin;
+    return `${base}/gallery/${encodeURIComponent(token)}`;
+  },
+};

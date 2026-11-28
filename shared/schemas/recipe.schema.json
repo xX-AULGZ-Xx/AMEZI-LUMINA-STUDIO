@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://amezi.studio/schemas/recipe.schema.json",
+  "title": "AMEZI Lumina Studio EditRecipe",
+  "type": "object",
+  "required": ["version", "basic", "toneCurve", "hsl", "colorGrading", "detail", "crop", "lut", "retouch"],
+  "properties": {
+    "version": { "type": "string", "default": "1.0" },
+    "basic": {
+      "type": "object",
+      "properties": {
+        "temperature": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "tint": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "exposure": { "type": "number", "minimum": -5, "maximum": 5, "default": 0 },
+        "contrast": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "highlights": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "shadows": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "whites": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "blacks": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "texture": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "clarity": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "dehaze": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "vibrance": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 },
+        "saturation": { "type": "number", "minimum": -100, "maximum": 100, "default": 0 }
+      }
+    },
+    "toneCurve": {
+      "type": "object",
+      "properties": {
+        "rgb": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } },
+        "r": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } },
+        "g": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } },
+        "b": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } }
+      }
+    },
+    "hsl": {
+      "type": "object",
+      "properties": {
+        "hue": { "type": "object" },
+        "saturation": { "type": "object" },
+        "luminance": { "type": "object" }
+      }
+    },
+    "colorGrading": {
+      "type": "object",
+      "properties": {
+        "shadows": { "type": "object", "properties": { "hue": { "type": "number" }, "sat": { "type": "number" }, "lum": { "type": "number" } } },
+        "midtones": { "type": "object", "properties": { "hue": { "type": "number" }, "sat": { "type": "number" }, "lum": { "type": "number" } } },
+        "highlights": { "type": "object", "properties": { "hue": { "type": "number" }, "sat": { "type": "number" }, "lum": { "type": "number" } } }
+      }
+    },
+    "detail": {
+      "type": "object",
+      "properties": {
+        "sharpening": { "type": "number", "minimum": 0, "maximum": 100, "default": 0 },
+        "noiseReduction": { "type": "number", "minimum": 0, "maximum": 100, "default": 0 },
+        "colorNoiseReduction": { "type": "number", "minimum": 0, "maximum": 100, "default": 0 }
+      }
+    },
+    "crop": {
+      "type": "object",
+      "properties": {
+        "x": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 },
+        "y": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 },
+        "w": { "type": "number", "minimum": 0.05, "maximum": 1, "default": 1 },
+        "h": { "type": "number", "minimum": 0.05, "maximum": 1, "default": 1 },
+        "angleDeg": { "type": "number", "minimum": -45, "maximum": 45, "default": 0 }
+      }
+    },
+    "lut": {
+      "type": "object",
+      "properties": {
+        "path": { "type": ["string", "null"], "default": null },
+        "intensity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 }
+      }
+    },
+    "retouch": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "skinSmooth": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.45 },
+        "texturePreserve": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.7 },
+        "blemishRemoval": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+        "evenSkinTone": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.3 },
+        "eyeBrighten": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.2 },
+        "teethWhiten": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.25 }
+      }
+    }
+  }
+}

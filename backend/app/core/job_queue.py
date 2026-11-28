@@ -1,0 +1,536 @@
+"""Pro Batch Export Worker: JPEG/WebP/PNG/TIFF8/TIFF16, Limit KB, Multi-Resize, DPI, Sharpen, ColorSpace, Metadata, Watermark."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import math
+import re
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from app.core.raw_loader import is_raw_file, load_image_float32, load_raw_linear_scene
+from app.core.recipe import EditRecipe, ExportSettings
+from app.db.catalog import CatalogDB
+from app.pipeline.base import PipelineContext, StageRegistry
+from app.pipeline.local_masks import apply_local_masks
+
+# Linear sRGB -> AdobeRGB (1998) matrix
+SRGB_TO_ADOBERGB = np.array(
+    [
+        [0.715146, 0.284856, 0.000000],
+        [0.000000, 1.000000, 0.000000],
+        [0.000000, 0.041166, 0.958839],
+    ],
+    dtype=np.float32,
+)
+
+# Linear sRGB -> Display P3 matrix
+SRGB_TO_DISPLAYP3 = np.array(
+    [
+        [0.822462, 0.177538, 0.000000],
+        [0.033194, 0.966806, 0.000000],
+        [0.017083, 0.072397, 0.910520],
+    ],
+    dtype=np.float32,
+)
+
+
+def _apply_watermark(img_rgb: np.ndarray, settings: ExportSettings) -> np.ndarray:
+    wm = settings.watermark
+    if not wm.enabled:
+        return img_rgb
+
+    h, w = img_rgb.shape[:2]
+    base_rgba = Image.fromarray(np.clip(img_rgb * 255.0, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    margin = max(0, int(min(w, h) * (wm.marginPct / 100.0)))
+
+    if wm.mode == "image" and wm.imagePath and Path(wm.imagePath).exists():
+        with Image.open(wm.imagePath) as logo:
+            logo_rgba = logo.convert("RGBA")
+            target_w = max(8, int(w * wm.scale))
+            ratio = target_w / max(1, logo_rgba.width)
+            target_h = max(4, int(logo_rgba.height * ratio))
+            logo_rgba = logo_rgba.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            alpha = logo_rgba.getchannel("A").point(lambda p: int(p * wm.opacity))
+            logo_rgba.putalpha(alpha)
+
+            pos = _compute_position(w, h, target_w, target_h, margin, wm.position)
+            overlay.alpha_composite(logo_rgba, dest=pos)
+    else:
+        draw = ImageDraw.Draw(overlay)
+        font_size = max(8, int(min(w, h) * wm.scale * 0.35))
+        try:
+            font = ImageFont.truetype("arial.ttf", font_size)
+        except Exception:
+            font = ImageFont.load_default()
+        text = wm.text or "AMEZI Lumina Studio"
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        pos = _compute_position(w, h, tw, th, margin, wm.position)
+        alpha_val = int(max(0, min(255, wm.opacity * 255)))
+        # Subtle drop shadow for legibility
+        draw.text((pos[0] + 2, pos[1] + 2), text, font=font, fill=(0, 0, 0, int(alpha_val * 0.65)))
+        draw.text(pos, text, font=font, fill=(255, 255, 255, alpha_val))
+
+    composited = Image.alpha_composite(base_rgba, overlay).convert("RGB")
+    return np.asarray(composited, dtype=np.float32) / 255.0
+
+
+def _compute_position(w: int, h: int, ow: int, oh: int, margin: int, position: str) -> tuple[int, int]:
+    # Horizontal alignment
+    if position.endswith("-left"):
+        x = margin
+    elif position.endswith("-right"):
+        x = max(0, w - ow - margin)
+    else:
+        x = max(0, (w - ow) // 2)
+
+    # Vertical alignment
+    if position.startswith("top-"):
+        y = margin
+    elif position.startswith("bottom-"):
+        y = max(0, h - oh - margin)
+    else:
+        y = max(0, (h - oh) // 2)
+
+    return (x, y)
+
+
+def _format_filename(
+    template: str,
+    orig_stem: str,
+    seq: int,
+    ext: str,
+    camera: str | None = None,
+    rating: int = 0,
+) -> str:
+    date_str = datetime.now().strftime("%Y%m%d")
+    cam_clean = re.sub(r"[^A-Za-z0-9_-]+", "_", (camera or "Camera").strip()).strip("_") or "Camera"
+    name = (
+        (template or "{orig}_{seq}")
+        .replace("{orig}", orig_stem)
+        .replace("{seq}", f"{seq:04d}")
+        .replace("{date}", date_str)
+        .replace("{camera}", cam_clean)
+        .replace("{rating}", f"{rating}star")
+    )
+    name = re.sub(r'[<>:"/\\|?*]+', "_", name).strip(" .") or f"{orig_stem}_{seq:04d}"
+    return f"{name}.{ext}"
+
+
+def _resolve_conflict_path(out_path: Path, conflict_mode: str) -> tuple[Path, bool]:
+    """Return (resolved_path, should_skip)."""
+    if not out_path.exists() or conflict_mode == "overwrite":
+        return out_path, False
+    if conflict_mode == "skip":
+        return out_path, True
+    # unique mode: append _1, _2, ...
+    stem = out_path.stem
+    suffix = out_path.suffix
+    parent = out_path.parent
+    counter = 1
+    while True:
+        cand = parent / f"{stem}_{counter}{suffix}"
+        if not cand.exists():
+            return cand, False
+        counter += 1
+
+
+def _resize_image(out: np.ndarray, settings: ExportSettings) -> np.ndarray:
+    h, w = out.shape[:2]
+    mode = settings.resizeMode
+    # Backward compatibility: if resizeMode == "none" but resizeLongEdge is provided
+    if mode == "none" and settings.resizeLongEdge is not None:
+        mode = "long_edge"
+
+    scale = 1.0
+    if mode == "long_edge" and settings.resizeLongEdge:
+        long_edge = max(h, w)
+        scale = settings.resizeLongEdge / float(max(1, long_edge))
+    elif mode == "short_edge" and settings.resizeLongEdge:
+        short_edge = min(h, w)
+        scale = settings.resizeLongEdge / float(max(1, short_edge))
+    elif mode == "fit" and (settings.resizeWidth or settings.resizeHeight):
+        tw = settings.resizeWidth or w
+        th = settings.resizeHeight or h
+        scale = min(tw / float(max(1, w)), th / float(max(1, h)))
+    elif mode == "megapixels" and settings.resizeMegapixels:
+        cur_mp = (w * h) / 1_000_000.0
+        if cur_mp > 0:
+            scale = math.sqrt(settings.resizeMegapixels / cur_mp)
+    else:
+        return out
+
+    if settings.dontEnlarge and scale >= 1.0:
+        return out
+    if abs(scale - 1.0) < 1e-4:
+        return out
+
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    # Phase 34: Lanczos4 for crisp moderate downscale & upscale; INTER_AREA for heavy (>2.2x) downscale
+    interp = cv2.INTER_AREA if scale < 0.45 else cv2.INTER_LANCZOS4
+    return cv2.resize(out, (new_w, new_h), interpolation=interp)
+
+
+def _build_exif_bytes(src_path: Path, settings: ExportSettings) -> bytes | None:
+    if settings.metadataMode == "strip":
+        return None
+    exif = Image.Exif()
+    if settings.metadataMode == "all":
+        try:
+            with Image.open(src_path) as src_img:
+                src_exif = src_img.getexif()
+                if src_exif:
+                    exif = src_exif
+        except Exception:
+            exif = Image.Exif()
+    if settings.copyright.strip():
+        # EXIF 0x8298 is ASCII-only in Pillow; normalize © -> (c) to prevent '?' corruption
+        exif[0x8298] = settings.copyright.strip().replace("©", "(c)")
+    if settings.creator.strip():
+        exif[0x013B] = settings.creator.strip().replace("©", "(c)")
+    if len(exif) == 0:
+        return None
+    try:
+        return exif.tobytes()
+    except Exception:
+        return None
+
+
+def _encode_with_size_limit(
+    pil_img: Image.Image,
+    fmt: str,
+    base_quality: int,
+    limit_kb: int | None,
+    dpi: int,
+    exif_bytes: bytes | None,
+) -> bytes:
+    """Encode JPEG or WebP, binary-searching quality if limit_kb is set."""
+    def _encode_q(q: int) -> bytes:
+        buf = io.BytesIO()
+        save_kwargs: dict[str, Any] = {"quality": q, "dpi": (dpi, dpi)}
+        if fmt == "JPEG":
+            save_kwargs["subsampling"] = 0 if q >= 90 else 2
+        if exif_bytes:
+            save_kwargs["exif"] = exif_bytes
+        pil_img.save(buf, format=fmt, **save_kwargs)
+        return buf.getvalue()
+
+    data = _encode_q(base_quality)
+    if not limit_kb:
+        return data
+    limit_bytes = limit_kb * 1024
+    if len(data) <= limit_bytes:
+        return data
+
+    lo, hi = 20, max(20, base_quality - 1)
+    best = _encode_q(lo)
+    if len(best) > limit_bytes:
+        return best
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = _encode_q(mid)
+        if len(cand) <= limit_bytes:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def export_single_item(
+    item: dict[str, Any],
+    settings: ExportSettings,
+    registry: StageRegistry,
+    seq: int,
+    cache_dir: Path | None = None,
+) -> Path:
+    src_path = Path(item["filePath"])
+    recipe = EditRecipe.model_validate(item["recipe"])
+
+    out_dir = src_path.parent if getattr(settings, "sameFolderAsOriginal", False) else Path(settings.outputDir)
+    if settings.subfolder and settings.subfolder.strip():
+        sub = settings.subfolder.strip().replace("{date}", datetime.now().strftime("%Y%m%d"))
+        sub = re.sub(r'[<>:"|?*]+', "_", sub)
+        out_dir = out_dir / sub
+    if getattr(settings, "recipeLabel", None) and str(settings.recipeLabel).strip():
+        rsub = re.sub(r'[<>:"/\\|?*]+', "_", str(settings.recipeLabel).strip())
+        if rsub:
+            out_dir = out_dir / rsub
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ext_map = {"jpeg": "jpg", "webp": "webp", "png": "png", "tiff8": "tiff", "tiff16": "tiff"}
+    ext = ext_map.get(settings.format, "jpg")
+    effective_seq = settings.seqStart + max(0, seq - 1)
+    raw_out_path = out_dir / _format_filename(
+        settings.filenameTemplate,
+        src_path.stem,
+        effective_seq,
+        ext,
+        camera=item.get("cameraModel"),
+        rating=int(item.get("rating") or 0),
+    )
+    out_path, should_skip = _resolve_conflict_path(raw_out_path, settings.conflictMode)
+    if should_skip:
+        return out_path
+
+    if is_raw_file(src_path):
+        from app.core.studio_settings import load_studio_settings
+
+        auto_raw_sharp = (
+            load_studio_settings(cache_dir.parent / "settings.json").autoRawCaptureSharpening
+            if cache_dir is not None
+            else True
+        )
+        img = load_raw_linear_scene(src_path, max_edge=None, raw_settings=recipe.raw)
+        ctx = PipelineContext(
+            image_hash=item["fileHash"],
+            metadata={
+                "src_path": str(src_path),
+                "cache_dir": str(cache_dir) if cache_dir else "",
+                "is_linear_raw": True,
+                "auto_raw_capture_sharpening": auto_raw_sharp,
+                "lens_model": item.get("lensModel"),
+                "camera_model": item.get("cameraModel"),
+                "focal_length": item.get("focalLength"),
+                "aperture": item.get("aperture"),
+            },
+        )
+        out = registry._stages["spot_heal"].run(img, recipe, ctx)
+        out = registry._stages["geometry"].run(out, recipe, ctx)
+        out = registry._stages["color_tone"].run(out, recipe, ctx)
+        # ColorToneStage outputs perceptual sRGB [0, 1]; clear is_linear_raw so downstream AI stages match Develop 100% WYSIWYG!
+        ctx.metadata["is_linear_raw"] = False
+        out = registry._stages["ai_denoise"].run(out, recipe, ctx)
+        out = registry._stages["face_parse"].run(out, recipe, ctx)
+        out = registry._stages["face_reshape"].run(out, recipe, ctx)
+        out = registry._stages["body_reshape"].run(out, recipe, ctx)
+        out = registry._stages["skin_retouch"].run(out, recipe, ctx)
+        out = registry._stages["makeup"].run(out, recipe, ctx)
+        out = registry._stages["backdrop_replace"].run(out, recipe, ctx)
+        out = registry._stages["sky_replace"].run(out, recipe, ctx)
+        out = registry._stages["relighting"].run(out, recipe, ctx)
+        out = registry._stages["lens_blur"].run(out, recipe, ctx)
+        out = registry._stages["color_transfer"].run(out, recipe, ctx)
+        if recipe.masks:
+            out = apply_local_masks(out, recipe.masks, ctx.masks)
+    else:
+        img = load_image_float32(src_path, max_edge=None, raw_settings=recipe.raw)
+        ctx = PipelineContext(
+            image_hash=item["fileHash"],
+            metadata={
+                "src_path": str(src_path),
+                "cache_dir": str(cache_dir) if cache_dir else "",
+                "is_linear_raw": False,
+                "lens_model": item.get("lensModel"),
+                "camera_model": item.get("cameraModel"),
+                "focal_length": item.get("focalLength"),
+                "aperture": item.get("aperture"),
+            },
+        )
+        out = registry.run_all(img, recipe, ctx)
+        if recipe.masks:
+            out = apply_local_masks(out, recipe.masks, ctx.masks)
+
+    # 0. Phase 21: AI 2x Super-Resolution Upscale (before resize/sharpening/watermark)
+    if settings.aiUpscale == "2x":
+        from app.pipeline.ai_upscale import upscale_2x
+
+        lens_blur_stage = registry._stages.get("lens_blur")
+        model_reg = getattr(lens_blur_stage, "registry", None)
+        out = upscale_2x(out, model_reg)
+
+    # 1. Image Sizing (Long Edge / Short Edge / Fit WxH / Megapixels)
+    out = _resize_image(out, settings)
+
+    # 2. Phase 34: Luminance-Only Halo-Suppressed Output Sharpening (Media x Amount)
+    if settings.outputSharpening != "none":
+        from app.pipeline.color_tone import apply_capture_one_sharpen
+
+        base_amt = {
+            "screen": 24.0,
+            "print": 40.0,
+            "glossy": 36.0,
+            "matte": 48.0,
+        }.get(settings.outputSharpening, 24.0)
+        mult = {"low": 0.65, "standard": 1.0, "high": 1.45}.get(settings.sharpeningAmount, 1.0)
+        radius = 0.85 if settings.outputSharpening == "screen" else 1.20
+        out = apply_capture_one_sharpen(
+            out,
+            amount=min(100.0, base_amt * mult),
+            radius=radius,
+            threshold=10.0,
+            halo_suppression=50.0,
+        )
+
+    # 3. Color Space transform (sRGB -> AdobeRGB or Display P3)
+    if settings.colorSpace == "AdobeRGB":
+        lin = np.power(np.clip(out, 0.0, 1.0), 2.2)
+        adobe_lin = np.clip(np.tensordot(lin, SRGB_TO_ADOBERGB.T, axes=1), 0.0, 1.0)
+        out = np.power(adobe_lin, 1.0 / 2.2)
+    elif settings.colorSpace == "DisplayP3":
+        lin = np.power(np.clip(out, 0.0, 1.0), 2.2)
+        p3_lin = np.clip(np.tensordot(lin, SRGB_TO_DISPLAYP3.T, axes=1), 0.0, 1.0)
+        out = np.power(p3_lin, 1.0 / 2.2)
+
+    # 4. Watermark
+    out = _apply_watermark(out, settings)
+
+    exif_bytes = _build_exif_bytes(src_path, settings)
+
+    # 5. Encode & Save
+    if settings.format == "tiff16":
+        u16_bgr = cv2.cvtColor(np.clip(out * 65535.0, 0, 65535).astype(np.uint16), cv2.COLOR_RGB2BGR)
+        cv2.imwrite(str(out_path), u16_bgr)
+    elif settings.format == "tiff8":
+        u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        save_kw: dict[str, Any] = {"dpi": (settings.dpi, settings.dpi)}
+        if exif_bytes:
+            save_kw["exif"] = exif_bytes
+        Image.fromarray(u8, mode="RGB").save(out_path, format="TIFF", **save_kw)
+    elif settings.format == "png":
+        u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        Image.fromarray(u8, mode="RGB").save(out_path, format="PNG", dpi=(settings.dpi, settings.dpi))
+    elif settings.format == "webp":
+        u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        raw_bytes = _encode_with_size_limit(
+            Image.fromarray(u8, mode="RGB"),
+            "WEBP",
+            settings.quality,
+            settings.limitFileSizeKb,
+            settings.dpi,
+            exif_bytes,
+        )
+        out_path.write_bytes(raw_bytes)
+    else:
+        u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        raw_bytes = _encode_with_size_limit(
+            Image.fromarray(u8, mode="RGB"),
+            "JPEG",
+            settings.quality,
+            settings.limitFileSizeKb,
+            settings.dpi,
+            exif_bytes,
+        )
+        out_path.write_bytes(raw_bytes)
+
+    return out_path
+
+
+class BatchJobManager:
+    def __init__(self, catalog: CatalogDB, registry: StageRegistry) -> None:
+        self.catalog = catalog
+        self.registry = registry
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self._cancel_flags: set[str] = set()
+        self._listeners: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    def cancel_job(self, job_id: str) -> bool:
+        if job_id not in self.jobs:
+            return False
+        self._cancel_flags.add(job_id)
+        return True
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._listeners.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._listeners.discard(q)
+
+    async def _broadcast(self, payload: dict[str, Any]) -> None:
+        for q in list(self._listeners):
+            await q.put(payload)
+
+    def create_job(self, vc_ids: list[str], total_override: int | None = None) -> dict[str, Any]:
+        job_id = str(uuid.uuid4())
+        state: dict[str, Any] = {
+            "jobId": job_id,
+            "status": "queued",
+            "current": 0,
+            "total": total_override if total_override is not None else len(vc_ids),
+            "filename": "",
+            "etaMs": 0,
+            "outputs": [],
+            "errors": [],
+        }
+        self.jobs[job_id] = state
+        return state
+
+    async def start_batch_export(self, vc_ids: list[str], settings: ExportSettings) -> dict[str, Any]:
+        state = self.create_job(vc_ids)
+        asyncio.create_task(self.run_job(state["jobId"], vc_ids, settings))
+        return state
+
+    async def run_job(self, job_id: str, vc_ids: list[str], settings: ExportSettings) -> None:
+        await self.run_multi_recipe_job(job_id, vc_ids, [settings])
+
+    async def run_multi_recipe_job(
+        self,
+        job_id: str,
+        vc_ids: list[str],
+        recipes: list[ExportSettings],
+    ) -> None:
+        state = self.jobs[job_id]
+        state["status"] = "running"
+        t0 = time.perf_counter()
+        await self._broadcast(dict(state))
+
+        max_workers = max(1, min(4, max(int(getattr(r, "concurrency", 3)) for r in recipes)))
+        sem = asyncio.Semaphore(max_workers)
+        tasks_list: list[tuple[int, str, ExportSettings]] = []
+        for rec in recipes:
+            for idx, vid in enumerate(vc_ids, start=1):
+                tasks_list.append((idx, vid, rec))
+        total_tasks = len(tasks_list)
+        state["total"] = total_tasks
+        completed_cnt = 0
+
+        async def _worker(seq: int, vc_id: str, rec: ExportSettings) -> None:
+            nonlocal completed_cnt
+            async with sem:
+                if job_id in self._cancel_flags:
+                    return
+                try:
+                    item = self.catalog.get_virtual_copy(vc_id)
+                    label_prefix = f"[{rec.recipeLabel}] " if getattr(rec, "recipeLabel", None) else ""
+                    state["filename"] = f"{label_prefix}{item['fileName']}"
+                    out_path = await asyncio.to_thread(
+                        export_single_item,
+                        item,
+                        rec,
+                        self.registry,
+                        seq,
+                        self.catalog.cache_dir,
+                    )
+                    state["outputs"].append(str(out_path))
+                except Exception as exc:
+                    state["errors"].append({"id": vc_id, "error": str(exc)})
+                finally:
+                    completed_cnt += 1
+                    state["current"] = completed_cnt
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    per_item = elapsed_ms / max(1, completed_cnt)
+                    state["etaMs"] = int(per_item * max(0, total_tasks - completed_cnt))
+                    await self._broadcast(dict(state))
+
+        await asyncio.gather(*(_worker(seq, vid, rec) for seq, vid, rec in tasks_list))
+
+        if job_id in self._cancel_flags:
+            self._cancel_flags.discard(job_id)
+            state["status"] = "cancelled"
+        else:
+            state["status"] = "completed_with_errors" if state["errors"] else "completed"
+        state["etaMs"] = 0
+        await self._broadcast(dict(state))

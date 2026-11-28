@@ -1,0 +1,863 @@
+"""16-bit Float32 Lightroom Develop Engine: Profiles, Filmic Basic Tone, Monotone Spline Curve, Gated HSL, 3-Way Grading, 3D LUT, Detail."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from app.core.camera_profiles import apply_camera_profile
+from app.core.lens_profiles import resolve_lens_correction_params
+from app.core.recipe import CalibrationSettings, EditRecipe
+from app.core.xmp_lut import apply_3d_lut, parse_cube_lut_full
+from app.pipeline.base import PipelineContext, PipelineStage
+
+# 8 Lightroom HSL hue centers in degrees [0, 360)
+HSL_CENTERS = [
+    ("red", 0.0),
+    ("orange", 30.0),
+    ("yellow", 60.0),
+    ("green", 120.0),
+    ("aqua", 180.0),
+    ("blue", 240.0),
+    ("purple", 285.0),
+    ("magenta", 330.0),
+]
+
+
+@lru_cache(maxsize=16)
+def _load_cached_lut(
+    path_str: str,
+) -> tuple[np.ndarray, tuple[float, float, float], tuple[float, float, float]]:
+    _, table, dmin, dmax = parse_cube_lut_full(Path(path_str))
+    return table, dmin, dmax
+
+
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(1e-6, edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _pivoted_power_scurve(x: np.ndarray, pivot: float, k: float) -> np.ndarray:
+    xc = np.clip(x, 0.0, 1.0)
+    lo = pivot * np.power(np.maximum(xc / pivot, 0.0), k)
+    hi = 1.0 - (1.0 - pivot) * np.power(np.maximum((1.0 - xc) / (1.0 - pivot), 0.0), k)
+    return np.where(xc <= pivot, lo, hi).astype(np.float32)
+
+
+def _rotate_primary_vec(base: np.ndarray, hue: float, sat: float) -> np.ndarray:
+    """Rotate an RGB primary vector around the neutral (1,1,1) axis and scale its chromaticity."""
+    angle = np.deg2rad((hue / 100.0) * 32.0)
+    c = float(np.cos(angle))
+    s = float(np.sin(angle))
+    k = np.array([1.0, 1.0, 1.0], dtype=np.float64) / np.sqrt(3.0)
+    k_dot_v = float(np.dot(k, base))
+    v = base * c + np.cross(k, base) * s + k * k_dot_v * (1.0 - c)
+    y = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+    sat_scale = 1.0 + (sat / 100.0) * 0.65
+    return y + (v - y) * sat_scale
+
+
+def build_calibration_matrix(cal: CalibrationSettings) -> np.ndarray:
+    """
+    Build a white-balance-preserving 3x3 linear RGB primary calibration matrix.
+    Each row is normalized to sum to 1.0 so neutral greys and studio white never shift.
+    """
+    r_vec = _rotate_primary_vec(np.array([1.0, 0.0, 0.0], dtype=np.float64), cal.redHue, cal.redSat)
+    g_vec = _rotate_primary_vec(np.array([0.0, 1.0, 0.0], dtype=np.float64), cal.greenHue, cal.greenSat)
+    b_vec = _rotate_primary_vec(np.array([0.0, 0.0, 1.0], dtype=np.float64), cal.blueHue, cal.blueSat)
+    mat = np.column_stack([r_vec, g_vec, b_vec])
+    row_sums = mat.sum(axis=1, keepdims=True)
+    row_sums = np.where(np.abs(row_sums) > 1e-4, row_sums, 1.0)
+    mat = mat / row_sums
+    return mat.astype(np.float32)
+
+
+def _eval_monotone_cubic_spline(x: np.ndarray, points: list[list[float]]) -> np.ndarray:
+    """Fritsch-Carlson Monotone Cubic Hermite Spline (smooth, zero overshoot, Lightroom-style)."""
+    pts = sorted(points, key=lambda p: p[0])
+    n = len(pts)
+    if n < 2:
+        return x
+    if n == 2 and pts[0] == [0.0, 0.0] and pts[1] == [1.0, 1.0]:
+        return x
+
+    xs = np.array([p[0] for p in pts], dtype=np.float32)
+    ys = np.array([p[1] for p in pts], dtype=np.float32)
+    if n == 2:
+        return np.clip(np.interp(np.clip(x, 0.0, 1.0), xs, ys), 0.0, 1.0).astype(np.float32)
+
+    dx = np.diff(xs)
+    dx = np.where(dx < 1e-6, 1e-6, dx)
+    sec = np.diff(ys) / dx
+
+    m = np.zeros(n, dtype=np.float32)
+    m[0] = sec[0]
+    m[-1] = sec[-1]
+    for i in range(1, n - 1):
+        if sec[i - 1] * sec[i] <= 0.0:
+            m[i] = 0.0
+        else:
+            m[i] = 0.5 * (sec[i - 1] + sec[i])
+
+    # Fritsch-Carlson monotonicity constraint
+    for i in range(n - 1):
+        if abs(sec[i]) < 1e-6:
+            m[i] = 0.0
+            m[i + 1] = 0.0
+        else:
+            a = m[i] / sec[i]
+            b = m[i + 1] / sec[i]
+            s = a * a + b * b
+            if s > 9.0:
+                tau = 3.0 / np.sqrt(s)
+                m[i] = tau * a * sec[i]
+                m[i + 1] = tau * b * sec[i]
+
+    # Evaluate via fast 256-sample LUT so 20MP images stay instant
+    grid_x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+    lut_y = np.empty_like(grid_x)
+    for idx, gx in enumerate(grid_x):
+        if gx <= xs[0]:
+            lut_y[idx] = ys[0]
+        elif gx >= xs[-1]:
+            lut_y[idx] = ys[-1]
+        else:
+            seg = int(np.searchsorted(xs, gx, side="right")) - 1
+            seg = max(0, min(n - 2, seg))
+            h = dx[seg]
+            t = (gx - xs[seg]) / h
+            t2 = t * t
+            t3 = t2 * t
+            h00 = 2 * t3 - 3 * t2 + 1
+            h10 = t3 - 2 * t2 + t
+            h01 = -2 * t3 + 3 * t2
+            h11 = t3 - t2
+            lut_y[idx] = h00 * ys[seg] + h10 * h * m[seg] + h01 * ys[seg + 1] + h11 * h * m[seg + 1]
+
+    lut_y = np.clip(lut_y, 0.0, 1.0)
+    return np.interp(np.clip(x, 0.0, 1.0), grid_x, lut_y).astype(np.float32)
+
+
+def _hsv_to_rgb_unit(h_deg: float, s: float) -> np.ndarray:
+    h = (h_deg % 360.0) / 60.0
+    c = s
+    x = c * (1.0 - abs((h % 2.0) - 1.0))
+    if 0 <= h < 1:
+        rgb = (c, x, 0.0)
+    elif 1 <= h < 2:
+        rgb = (x, c, 0.0)
+    elif 2 <= h < 3:
+        rgb = (0.0, c, x)
+    elif 3 <= h < 4:
+        rgb = (0.0, x, c)
+    elif 4 <= h < 5:
+        rgb = (x, 0.0, c)
+    else:
+        rgb = (c, 0.0, x)
+    return np.array(rgb, dtype=np.float32)
+
+
+def apply_capture_one_sharpen(
+    img: np.ndarray,
+    amount: float,
+    radius: float = 1.0,
+    threshold: float = 12.0,
+    halo_suppression: float = 35.0,
+) -> np.ndarray:
+    """
+    Phase 34: Capture One Pro 100% Luminance-Only, Edge-Thresholded, Halo-Suppressed Sharpening.
+    - Operates exclusively on Rec.709 Luminance (Y) -> zero chromatic ringing / color halos.
+    - Scales blur radius proportionally to image resolution (2048px reference) -> WYSIWYG export.
+    - Smooth-knee Edge Threshold protects smooth skin, blue skies & shadow ISO noise.
+    - Capture One Halo Suppression compresses extreme bright/dark overshoot around high-contrast edges.
+    """
+    amt = float(np.clip(amount, 0.0, 100.0)) / 100.0
+    if amt <= 1e-4:
+        return img
+
+    h, w = img.shape[:2]
+    res_scale = float(np.clip(max(h, w) / 2048.0, 0.65, 2.5))
+    sigma = float(np.clip(radius, 0.5, 3.0)) * res_scale
+
+    luma = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]).astype(np.float32)
+    blur_y = cv2.GaussianBlur(luma, (0, 0), sigmaX=sigma)
+    diff = luma - blur_y
+
+    # Edge Threshold soft-knee gating (suppresses flat-area noise & fine skin pores below threshold)
+    thr_norm = float(np.clip(threshold, 0.0, 100.0)) / 100.0
+    if thr_norm > 1e-4:
+        thr = thr_norm * 0.055
+        edge_w = _smoothstep(thr * 0.35, thr * 1.45, np.abs(diff))
+    else:
+        edge_w = 1.0
+
+    # Capture One Halo Suppression: soft-clip extreme bright/dark edge overshoot via tanh knee
+    halo_norm = float(np.clip(halo_suppression, 0.0, 100.0)) / 100.0
+    raw_delta = diff * (amt * 1.55) * edge_w
+    max_delta = 0.28 * (1.0 - halo_norm) + 0.068 * halo_norm
+    delta_y = (np.tanh(raw_delta / max_delta) * max_delta).astype(np.float32)
+
+    # Protect pure black & clipped highlights from unnatural banding
+    tone_env = _smoothstep(0.008, 0.04, luma) * (1.0 - 0.55 * _smoothstep(0.92, 0.995, luma))
+    delta_y *= tone_env
+
+    return np.clip(img + delta_y[..., None], 0.0, 1.0)
+
+
+class ColorToneStage(PipelineStage):
+    id = "color_tone"
+    version = "1.1"
+
+    def run(self, img_rgb: np.ndarray, recipe: EditRecipe, ctx: PipelineContext) -> np.ndarray:
+        img = img_rgb.astype(np.float32, copy=True)
+        is_linear = bool(ctx.metadata.get("is_linear_raw", False))
+        b = recipe.basic
+
+        # 1-4. TRUE SCENE-REFERRED LINEAR BASIC CONTROLS (BEFORE display clipping or camera profile!)
+        # When is_linear=True, img contains unclipped linear RAW [0.0 .. 4.0+] so pulling
+        # Exposure/Highlights recovers real highlight detail instead of turning white into grey!
+        if is_linear or any(
+            abs(v) > 1e-4
+            for v in (b.temperature, b.tint, b.exposure, b.highlights, b.shadows, b.whites, b.blacks)
+        ):
+            lin = np.maximum(img, 0.0) if is_linear else np.power(np.clip(img, 0.0, 1.0), 2.2)
+
+            if abs(b.temperature) > 1e-4 or abs(b.tint) > 1e-4:
+                temp = b.temperature / 100.0
+                tint = b.tint / 100.0
+                r_gain = float(2.0 ** (temp * 0.45 + tint * 0.16))
+                g_gain = float(2.0 ** (-tint * 0.28))
+                b_gain = float(2.0 ** (-temp * 0.45 + tint * 0.16))
+                lin *= np.array([r_gain, g_gain, b_gain], dtype=np.float32)
+
+            if abs(b.exposure) > 1e-4:
+                lin *= float(2.0 ** b.exposure)
+
+            if any(abs(v) > 1e-4 for v in (b.highlights, b.shadows, b.whites, b.blacks)):
+                # Phase 33: Capture One Pro 4-Zone High Dynamic Range (clean zone separation + black-toe anchoring)
+                lin_luma = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                p_luma = lin_luma / (lin_luma + 0.5)
+                ev = np.zeros_like(p_luma)
+                if abs(b.highlights) > 1e-4:
+                    hi_w = _smoothstep(0.32, 0.68, p_luma)
+                    ev += (b.highlights / 100.0) * 1.55 * hi_w
+                if abs(b.shadows) > 1e-4:
+                    # Anchor true deep black (sRGB <= 0.04 -> p_luma <= 0.002) while giving full recovery to real shadows!
+                    black_anchor = 0.15 + 0.85 * _smoothstep(0.0005, 0.008, p_luma)
+                    sh_w = (1.0 - _smoothstep(0.04, 0.36, p_luma)) * black_anchor
+                    ev += (b.shadows / 100.0) * 1.65 * sh_w
+                if abs(b.whites) > 1e-4:
+                    wh_w = _smoothstep(0.46, 0.72, p_luma)
+                    ev += (b.whites / 100.0) * 1.10 * wh_w
+                if abs(b.blacks) > 1e-4:
+                    bl_w = 1.0 - _smoothstep(0.0, 0.14, p_luma)
+                    ev += (b.blacks / 100.0) * 1.15 * bl_w
+                lin *= np.power(2.0, ev)[..., None]
+
+                # Chroma-safe highlight roll-off when recovering strong negative Highlights
+                if b.highlights < -10.0:
+                    rec_str = min(1.0, (-b.highlights - 10.0) / 90.0)
+                    hi_ch_w = _smoothstep(0.42, 0.72, p_luma)[..., None]
+                    lin_y2 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
+                    lin = lin * (1.0 - 0.14 * rec_str * hi_ch_w) + lin_y2 * (0.14 * rec_str * hi_ch_w)
+
+            # Filmic highlight shoulder mapping unclipped [0.0 .. 4.0+] gracefully into [0.0 .. 1.0]
+            knee = 0.78
+            over = np.maximum(lin - knee, 0.0)
+            lin = np.where(lin > knee, knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee))), lin)
+            img = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
+
+        # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery (just like Lightroom!)
+        # Match DevelopView's RAW default: "standard" on a RAW file resolves to "camera_match" (As Shot)
+        # so Develop WebGL2, Export Preview, and Full-Res Batch Export are 100% WYSIWYG identical!
+        src_path = Path(ctx.metadata["src_path"]) if ctx.metadata.get("src_path") else None
+        cache_dir = Path(ctx.metadata["cache_dir"]) if ctx.metadata.get("cache_dir") else None
+        eff_profile = recipe.raw.profile
+        if is_linear and eff_profile == "standard" and src_path is not None and src_path.exists():
+            eff_profile = "camera_match"
+        img = apply_camera_profile(
+            img,
+            eff_profile,
+            src_path=src_path,
+            amount=recipe.raw.profileAmount,
+            cache_dir=cache_dir,
+            file_hash=ctx.image_hash or None,
+        )
+
+        # 4c. Camera Calibration (3x3 white-balance-preserving linear RGB primary matrix + Shadows Tint)
+        cal = recipe.calibration
+        has_cal_primaries = any(
+            abs(v) > 1e-4
+            for v in (cal.redHue, cal.redSat, cal.greenHue, cal.greenSat, cal.blueHue, cal.blueSat)
+        )
+        if has_cal_primaries or abs(cal.shadowsTint) > 1e-4:
+            if has_cal_primaries:
+                cal_mat = build_calibration_matrix(cal)
+                lin = np.power(np.clip(img, 0.0, 1.0), 2.2)
+                lin = np.clip(lin @ cal_mat.T, 0.0, 1.0)
+                img = np.power(lin, 1.0 / 2.2)
+            if abs(cal.shadowsTint) > 1e-4:
+                t = float(np.clip(cal.shadowsTint / 100.0, -1.0, 1.0))
+                luma = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+                sh_w = ((1.0 - _smoothstep(0.05, 0.45, luma)) * _smoothstep(0.005, 0.06, luma))[..., None]
+                tint_shift = np.array([0.14 * t, -0.18 * t, 0.14 * t], dtype=np.float32)
+                img = np.clip(img + tint_shift * sh_w, 0.0, 1.0)
+
+        # 2b. Phase 33: Capture One Pro Brightness (smooth midtone power curve pinned strictly at 0.0 & 1.0!)
+        bri_val = float(getattr(b, "brightness", 0.0) or 0.0)
+        if abs(bri_val) > 1e-4:
+            bn = float(np.clip(bri_val / 100.0, -1.0, 1.0))
+            gamma = float(2.0 ** (-bn * 0.72))
+            y = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+            y_new = np.power(np.clip(y, 0.0, 1.0), gamma)
+            rgb_new = np.power(np.clip(img, 0.0, 1.0), gamma)
+            lum_scale = (y_new / np.maximum(y, 1e-4))[..., None]
+            lum_col = np.clip(img * lum_scale, 0.0, 1.0)
+            # 85% luminance-preserving + 15% natural RGB curve keeps skin warmth healthy with zero highlight clip
+            l_w = (0.85 * _smoothstep(0.004, 0.03, y))[..., None]
+            img = np.clip(rgb_new * (1.0 - l_w) + lum_col * l_w, 0.0, 1.0)
+
+        # 3. Capture One Film-Standard 18% Middle-Grey (0.46) Power S-Curve Contrast
+        # 90% Luminance-Preserving (keeps skin hues natural) + Studio White / Deep Black protection
+        if abs(b.contrast) > 1e-4:
+            c = float(np.clip(b.contrast / 100.0, -1.0, 1.0))
+            pivot = 0.46
+            k = float(2.0 ** (c * 0.90))
+            y = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+            y_new = _pivoted_power_scurve(y, pivot, k)
+            rgb_col = _pivoted_power_scurve(img, pivot, k)
+            lum_scale = (y_new / np.maximum(y, 1e-4))[..., None]
+            lum_col = np.clip(img * lum_scale, 0.0, 1.0)
+            lum_weight = (0.90 * _smoothstep(0.004, 0.025, y))[..., None]
+            contrast_col = rgb_col * (1.0 - lum_weight) + lum_col * lum_weight
+            protect = (_smoothstep(0.012, 0.07, y) * (1.0 - _smoothstep(0.92, 0.99, y)))[..., None]
+            blend = 0.28 + 0.72 * protect
+            img = np.clip(img * (1.0 - blend) + contrast_col * blend, 0.0, 1.0)
+
+        # 5. Phase 34: Capture One Pro Clarity, Structure & Texture (100% Luminance-only, zero color halos)
+        struct_val = float(getattr(b, "structure", 0.0) or 0.0)
+        if abs(b.clarity) > 1e-4 or abs(b.texture) > 1e-4 or abs(struct_val) > 1e-4:
+            h_img, w_img = img.shape[:2]
+            res_scale = float(np.clip(max(h_img, w_img) / 2048.0, 0.5, 2.5))
+            luma = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]).astype(np.float32)
+            delta_y = np.zeros_like(luma)
+            mid_env = 0.20 + 0.80 * np.clip(4.0 * luma * (1.0 - luma), 0.0, 1.0)
+            if abs(b.clarity) > 1e-4:
+                blur_c = cv2.GaussianBlur(luma, (0, 0), sigmaX=max(3.0, 11.0 * res_scale))
+                delta_y += (luma - blur_c) * (b.clarity / 100.0) * 0.52 * mid_env
+            if abs(struct_val) > 1e-4:
+                # Capture One Structure: crisp micro-contrast with soft halo compression
+                blur_s = cv2.GaussianBlur(luma, (0, 0), sigmaX=max(1.2, 3.6 * res_scale))
+                diff_s = luma - blur_s
+                diff_s = np.tanh(diff_s / 0.14) * 0.14
+                delta_y += diff_s * (struct_val / 100.0) * 0.62 * (0.35 + 0.65 * mid_env)
+            if abs(b.texture) > 1e-4:
+                blur_t = cv2.GaussianBlur(luma, (0, 0), sigmaX=max(0.8, 1.8 * res_scale))
+                delta_y += (luma - blur_t) * (b.texture / 100.0) * 0.45 * (0.30 + 0.70 * mid_env)
+            img = np.clip(img + delta_y[..., None], 0.0, 1.0)
+
+        # 6. Dehaze
+        if abs(b.dehaze) > 1e-4:
+            dh = b.dehaze / 100.0
+            img = np.clip((img - dh * 0.08) * (1.0 + dh * 0.22), 0.0, 1.0)
+
+        # 7. Vibrance & Saturation
+        if abs(b.vibrance) > 1e-4 or abs(b.saturation) > 1e-4:
+            luma = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2])[..., None]
+            if abs(b.vibrance) > 1e-4:
+                max_c = np.max(img, axis=-1, keepdims=True)
+                min_c = np.min(img, axis=-1, keepdims=True)
+                cur_sat = max_c - min_c
+                vib_amount = (b.vibrance / 100.0) * (1.0 - cur_sat)
+                img = np.clip(luma + (img - luma) * (1.0 + vib_amount), 0.0, 1.0)
+            if abs(b.saturation) > 1e-4:
+                sat_scale = 1.0 + (b.saturation / 100.0)
+                img = np.clip(luma + (img - luma) * sat_scale, 0.0, 1.0)
+
+        # 8. Monotone Cubic Spline Tone Curve (Chroma-Preserving Luma + RGB master + R/G/B)
+        tc = recipe.toneCurve
+        if tc.luma and (len(tc.luma) != 2 or tc.luma[0] != [0.0, 0.0] or tc.luma[1] != [1.0, 1.0]):
+            y = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+            y_new = _eval_monotone_cubic_spline(y, tc.luma)
+            ratio = y_new / np.maximum(y, 1e-4)
+            scaled = img * ratio[..., None]
+            max_s = np.max(scaled, axis=-1, keepdims=True)
+            over = np.maximum(max_s - 1.0, 0.0)
+            hi_blend = over / (over + 0.35)
+            y_new_3 = y_new[..., None]
+            col_ratio = np.clip(scaled * (1.0 - hi_blend) + y_new_3 * hi_blend, 0.0, 1.0)
+            col_add = np.clip(img + (y_new - y)[..., None], 0.0, 1.0)
+            w_black = _smoothstep(0.005, 0.04, y)[..., None]
+            img = np.clip(col_add * (1.0 - w_black) + col_ratio * w_black, 0.0, 1.0)
+        for c_idx in range(3):
+            img[..., c_idx] = _eval_monotone_cubic_spline(img[..., c_idx], tc.rgb)
+        img[..., 0] = _eval_monotone_cubic_spline(img[..., 0], tc.r)
+        img[..., 1] = _eval_monotone_cubic_spline(img[..., 1], tc.g)
+        img[..., 2] = _eval_monotone_cubic_spline(img[..., 2], tc.b)
+
+        # 9. Saturation-Gated & Highlight-Gated 8-Band HSL / Color Mixer
+        # Prevents neutral grey / white studio backdrops from blotching when boosting Orange/Yellow luminance!
+        hsl = recipe.hsl
+        has_hsl = any(
+            abs(getattr(getattr(hsl, prop), cname)) > 1e-4
+            for prop in ("hue", "saturation", "luminance")
+            for cname, _ in HSL_CENTERS
+        )
+        if has_hsl:
+            hsv = cv2.cvtColor(np.clip(img, 0.0, 1.0), cv2.COLOR_RGB2HSV)
+            h_deg = hsv[..., 0]
+            s_ch = hsv[..., 1]
+            v_ch = hsv[..., 2]
+
+            sat_gate = _smoothstep(0.04, 0.18, s_ch)
+            hi_gate = 1.0 - _smoothstep(0.88, 0.99, v_ch)
+            hsl_gate = sat_gate * hi_gate
+
+            dh = np.zeros_like(h_deg)
+            ds = np.zeros_like(s_ch)
+            dv = np.zeros_like(v_ch)
+            for cname, center in HSL_CENTERS:
+                h_val = getattr(hsl.hue, cname)
+                s_val = getattr(hsl.saturation, cname)
+                l_val = getattr(hsl.luminance, cname)
+                if abs(h_val) < 1e-4 and abs(s_val) < 1e-4 and abs(l_val) < 1e-4:
+                    continue
+                dist = np.abs(((h_deg - center + 180.0) % 360.0) - 180.0)
+                t = np.clip(1.0 - dist / 45.0, 0.0, 1.0)
+                weight = t * t * (3.0 - 2.0 * t) * hsl_gate
+                dh += weight * (h_val / 100.0) * 30.0
+                ds += weight * (s_val / 100.0) * 0.65
+                dv += weight * (l_val / 100.0) * 0.35
+
+            hsv[..., 0] = (h_deg + dh) % 360.0
+            hsv[..., 1] = np.clip(s_ch * (1.0 + ds), 0.0, 1.0)
+            hsv[..., 2] = np.clip(v_ch * (1.0 + dv), 0.0, 1.0)
+            img = np.clip(cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), 0.0, 1.0)
+
+        # 9b. Point Color (Lightroom 2024+ Targeted 3D Hue/Sat/Lum Swatches, up to 4)
+        pc_list = [
+            s
+            for s in (getattr(recipe, "pointColor", None) or [])[:4]
+            if s.enabled and (abs(s.hueShift) > 1e-4 or abs(s.satShift) > 1e-4 or abs(s.lumShift) > 1e-4)
+        ]
+        if pc_list:
+            hsv_pc = cv2.cvtColor(np.clip(img, 0.0, 1.0), cv2.COLOR_RGB2HSV)
+            h_pc = hsv_pc[..., 0]
+            s_pc = hsv_pc[..., 1]
+            v_pc = hsv_pc[..., 2]
+            dh_pc = np.zeros_like(h_pc)
+            ds_pc = np.zeros_like(s_pc)
+            dl_pc = np.zeros_like(v_pc)
+            for sw in pc_list:
+                r_scale = 0.4 + (float(sw.range) / 100.0) * 1.2
+                dist_h = np.abs(((h_pc - float(sw.srcHue) + 180.0) % 360.0) - 180.0) / (28.0 * r_scale)
+                dist_s = np.abs(s_pc - float(sw.srcSat)) / (0.35 * r_scale)
+                dist_l = np.abs(v_pc - float(sw.srcLum)) / (0.38 * r_scale)
+                d3 = np.sqrt(dist_h * dist_h + dist_s * dist_s + dist_l * dist_l)
+                w = 1.0 - _smoothstep(0.35, 1.25, d3)
+                if sw.srcSat > 0.08:
+                    w = w * _smoothstep(0.03, 0.14, s_pc)
+                dh_pc += w * (float(sw.hueShift) / 100.0) * 45.0
+                ds_pc += w * (float(sw.satShift) / 100.0) * 0.75
+                dl_pc += w * (float(sw.lumShift) / 100.0) * 0.45
+            hsv_pc[..., 0] = (h_pc + dh_pc) % 360.0
+            hsv_pc[..., 1] = np.clip(s_pc * (1.0 + ds_pc), 0.0, 1.0)
+            hsv_pc[..., 2] = np.clip(v_pc * (1.0 + dl_pc), 0.0, 1.0)
+            img = np.clip(cv2.cvtColor(hsv_pc, cv2.COLOR_HSV2RGB), 0.0, 1.0)
+
+        # 9c. Lens Profile Vignette Compensation + Manual Lens Vignette Fix
+        lt = getattr(recipe, "lensTransform", None)
+        prof_v1 = 0.0
+        prof_v2 = 0.0
+        if lt is not None and getattr(lt, "profileEnabled", False):
+            vig_mult = float(getattr(lt, "profileVignette", 100.0)) / 100.0
+            if vig_mult > 1e-4:
+                lp = resolve_lens_correction_params(
+                    getattr(lt, "profileId", "auto"),
+                    lens_model=ctx.metadata.get("lens_model"),
+                    camera_model=ctx.metadata.get("camera_model"),
+                    focal_length=ctx.metadata.get("focal_length"),
+                    aperture=ctx.metadata.get("aperture"),
+                )
+                prof_v1 = float(lp["v1"]) * vig_mult
+                prof_v2 = float(lp["v2"]) * vig_mult
+
+        if lt is not None and (abs(prof_v1) > 1e-5 or abs(prof_v2) > 1e-5 or abs(lt.vignetteFix) > 1e-4):
+            lh, lw = img.shape[:2]
+            yy, xx = np.mgrid[0:lh, 0:lw].astype(np.float32)
+            lpx = (xx / max(1.0, float(lw - 1)) - 0.5) * 2.0
+            lpy = (yy / max(1.0, float(lh - 1)) - 0.5) * 2.0
+            r2 = np.clip((lpx * lpx + lpy * lpy) * 0.5, 0.0, 1.0)[..., None]
+            lin_v = np.power(np.clip(img, 0.0, 1.0), 2.2)
+            if abs(prof_v1) > 1e-5 or abs(prof_v2) > 1e-5:
+                falloff = np.maximum(0.25, 1.0 + prof_v1 * r2 + prof_v2 * (r2 * r2))
+                lin_v = lin_v / falloff
+            if abs(lt.vignetteFix) > 1e-4:
+                ev = (float(lt.vignetteFix) / 100.0) * 1.15 * r2
+                lin_v = lin_v * np.power(2.0, ev)
+            img = np.power(np.clip(lin_v, 0.0, 1.0), 1.0 / 2.2)
+
+        # 10. Luminance-Preserving Filmic 3-Way + Global Color Grading (Blending & Balance)
+        cg = recipe.colorGrading
+        wheels = (cg.shadows, cg.midtones, cg.highlights, cg.globalWheel)
+        if any(w.sat > 1e-4 or abs(w.lum) > 1e-4 for w in wheels):
+            luma = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+            pivot = 0.5 - (cg.balance / 100.0) * 0.25
+            width = 0.15 + (cg.blending / 100.0) * 0.45
+
+            sh_w = (1.0 - _smoothstep(max(0.0, pivot - width), min(1.0, pivot + width * 0.4), luma))[..., None]
+            hi_w = _smoothstep(max(0.0, pivot - width * 0.4), min(1.0, pivot + width), luma)[..., None]
+            mid_w = np.clip(1.0 - sh_w - hi_w + (cg.blending / 100.0) * 0.35 * (4.0 * luma * (1.0 - luma))[..., None], 0.0, 1.0)
+            glb_w = np.ones_like(sh_w)
+
+            # Protect pure black and pure studio white from chroma contamination
+            chroma_env = (_smoothstep(0.015, 0.12, luma) * (1.0 - _smoothstep(0.90, 0.995, luma)))[..., None]
+
+            for wheel, weight in (
+                (cg.shadows, sh_w),
+                (cg.midtones, mid_w),
+                (cg.highlights, hi_w),
+                (cg.globalWheel, glb_w),
+            ):
+                if wheel.sat > 1e-4:
+                    pure = _hsv_to_rgb_unit(wheel.hue, 1.0)
+                    pure_luma = float(0.2126 * pure[0] + 0.7152 * pure[1] + 0.0722 * pure[2])
+                    chroma_vec = (pure - pure_luma) * (wheel.sat / 100.0) * 0.28
+                    img = np.clip(img + weight * chroma_env * chroma_vec, 0.0, 1.0)
+                if abs(wheel.lum) > 1e-4:
+                    img = np.clip(img + weight * chroma_env * (wheel.lum / 100.0) * 0.18, 0.0, 1.0)
+
+        # 11. 3D .cube LUT (Tetrahedral Interpolation + DOMAIN_MIN/MAX)
+        if recipe.lut.path and recipe.lut.intensity > 1e-4:
+            lut_path = Path(recipe.lut.path)
+            if lut_path.exists():
+                lut_table, dmin, dmax = _load_cached_lut(str(lut_path.resolve()))
+                img = apply_3d_lut(img, lut_table, recipe.lut.intensity, domain_min=dmin, domain_max=dmax)
+
+        # 12. Phase 34: Detail (Noise Reduction + Capture One Pro Luminance Halo-Free Sharpening)
+        det = recipe.detail
+        if det.noiseReduction > 1e-4:
+            strength = det.noiseReduction / 100.0
+            u8 = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+            den = cv2.bilateralFilter(u8, d=5, sigmaColor=20 + 60 * strength, sigmaSpace=5 + 10 * strength)
+            img = img * (1.0 - strength * 0.6) + (den.astype(np.float32) / 255.0) * (strength * 0.6)
+
+        sharp_amt = float(det.sharpening)
+        sharp_rad = float(getattr(det, "sharpeningRadius", 1.0) or 1.0)
+        sharp_thr = float(getattr(det, "sharpeningThreshold", 12.0) or 0.0)
+        halo_sup = float(getattr(det, "haloSuppression", 35.0) or 0.0)
+
+        # Auto RAW Capture Sharpening (subtle Capture One / Lightroom base floor for linear RAW files)
+        if sharp_amt <= 1e-4 and bool(ctx.metadata.get("is_linear_raw")) and bool(
+            ctx.metadata.get("auto_raw_capture_sharpening", True)
+        ):
+            img = apply_capture_one_sharpen(
+                img,
+                amount=18.0,
+                radius=0.85,
+                threshold=18.0,
+                halo_suppression=55.0,
+            )
+        elif sharp_amt > 1e-4:
+            img = apply_capture_one_sharpen(
+                img,
+                amount=sharp_amt,
+                radius=sharp_rad,
+                threshold=sharp_thr,
+                halo_suppression=halo_sup,
+            )
+
+        # 13. Effects: Highlight-Priority Post-Crop Vignette + Midtone-Weighted Organic Film Grain
+        fx = getattr(recipe, "effects", None)
+        if fx is not None:
+            h, w = img.shape[:2]
+            if abs(fx.vignetteAmount) > 1e-4:
+                yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+                px = (xx / max(1.0, float(w - 1)) - 0.5) * 2.0
+                py = (yy / max(1.0, float(h - 1)) - 0.5) * 2.0
+                # Superellipse exponent driven by roundness (-100 = square/rect, 0 = ellipse, +100 = circular)
+                r_norm = float(np.clip(fx.vignetteRoundness / 100.0, -1.0, 1.0))
+                aspect = float(w) / max(1.0, float(h))
+                if r_norm > 0.0:
+                    # Blend toward true circle
+                    px_c = px * (1.0 + r_norm * (aspect - 1.0)) if aspect > 1.0 else px
+                    py_c = py * (1.0 + r_norm * (1.0 / aspect - 1.0)) if aspect < 1.0 else py
+                    dist = np.sqrt(px_c * px_c + py_c * py_c)
+                else:
+                    p_exp = 2.0 + (-r_norm) * 3.0
+                    dist = np.power(np.power(np.abs(px), p_exp) + np.power(np.abs(py), p_exp), 1.0 / p_exp)
+
+                mid = 0.25 + (float(fx.vignetteMidpoint) / 100.0) * 0.95
+                feath = max(0.06, (float(fx.vignetteFeather) / 100.0) * 0.85)
+                vig = _smoothstep(mid - feath * 0.5, mid + feath * 0.65, dist)[..., None]
+
+                amt = float(fx.vignetteAmount) / 100.0
+                if amt < 0.0:
+                    # Highlight-Priority darkening: protects bright studio highlights from turning muddy grey
+                    luma = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2])[..., None]
+                    hi_protect = _smoothstep(0.76, 0.98, luma)
+                    lin = np.power(np.clip(img, 0.0, 1.0), 2.2)
+                    ev = amt * 3.6 * vig * (1.0 - 0.50 * hi_protect)
+                    img = np.power(np.clip(lin * np.power(2.0, ev), 0.0, 1.0), 1.0 / 2.2)
+                else:
+                    img = np.clip(img + (1.0 - img) * (amt * 0.95 * vig), 0.0, 1.0)
+
+            if fx.glowAmount > 1e-4:
+                luma = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+                style = getattr(fx, "glowStyle", "bloom") or "bloom"
+                thr = float(fx.glowThreshold) / 100.0
+                if style == "gentle_aura":
+                    eff_thr = max(0.08, thr - 0.22)
+                    soft = 0.22
+                elif style == "diffusion":
+                    eff_thr = max(0.10, thr - 0.14)
+                    soft = 0.18
+                else:
+                    eff_thr = thr
+                    soft = 0.14
+
+                hi_mask = _smoothstep(max(0.0, eff_thr - soft), min(1.0, eff_thr + soft), luma)[..., None]
+                hi_src = img * hi_mask
+
+                # Tint color from glowHue (0..360) & glowSat (0..100)
+                g_sat = float(np.clip(getattr(fx, "glowSat", 0.0) / 100.0, 0.0, 1.0))
+                if g_sat > 1e-4:
+                    g_hue = float(getattr(fx, "glowHue", 38.0)) % 360.0
+                    tint_pure = _hsv_to_rgb_unit(g_hue, 1.0)
+                    tint = (1.0 - g_sat) * np.ones(3, dtype=np.float32) + g_sat * tint_pure
+                else:
+                    tint = np.ones(3, dtype=np.float32)
+
+                # Downsample to 1/4 res for silky wide Lightroom 2027 optical glow
+                bw, bh = max(8, w // 4), max(8, h // 4)
+                small = cv2.resize(hi_src, (bw, bh), interpolation=cv2.INTER_AREA)
+                rad_norm = float(fx.glowRadius) / 100.0
+
+                if style == "directional":
+                    # Oriented 1D directional streak kernel along glowDirection (0..180 deg)
+                    k_len = max(9, int(round(rad_norm * max(bw, bh) * 0.38)) | 1)
+                    k_len = min(k_len, max(9, min(bw, bh) | 1))
+                    half = k_len // 2
+                    ang = np.deg2rad(float(getattr(fx, "glowDirection", 0.0)))
+                    ca, sa = float(np.cos(ang)), float(np.sin(ang))
+                    kern = np.zeros((k_len, k_len), dtype=np.float32)
+                    xs = np.linspace(-half, half, k_len, dtype=np.float32)
+                    weights = np.exp(-0.5 * (xs / max(1.0, half * 0.48)) ** 2)
+                    for t, wt in zip(xs, weights):
+                        kx = int(round(half + t * ca))
+                        ky = int(round(half + t * sa))
+                        if 0 <= kx < k_len and 0 <= ky < k_len:
+                            kern[ky, kx] += float(wt)
+                    ksum = float(kern.sum())
+                    if ksum > 1e-6:
+                        kern /= ksum
+                    bloom_s = cv2.filter2D(small, -1, kern, borderType=cv2.BORDER_REPLICATE)
+                    # Add tiny isotropic softening so streaks feel optical
+                    bloom_s = cv2.GaussianBlur(bloom_s, (0, 0), sigmaX=max(0.8, rad_norm * 1.6))
+                else:
+                    sigma = max(1.5, rad_norm * max(bw, bh) * (0.12 if style == "diffusion" else 0.095))
+                    bloom_s = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma)
+                    if style == "cinematic_glow":
+                        # Tight luminous core + wide halo
+                        core_s = cv2.GaussianBlur(small, (0, 0), sigmaX=max(0.8, sigma * 0.35))
+                        bloom_s = bloom_s * 0.72 + core_s * 0.65
+
+                bloom = cv2.resize(bloom_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                g_amt = (float(fx.glowAmount) / 100.0) * (2.85 if style == "directional" else 2.25)
+                # Soft HDR-safe roll-off so boosted Cinema/Editorial glow is bold without hard clipping
+                glow_raw = np.maximum(bloom * g_amt * tint[None, None, :], 0.0)
+                glow_layer = np.clip(1.0 - np.exp(-glow_raw), 0.0, 1.0)
+
+                if style == "diffusion":
+                    # Black Pro-Mist: lush screen bloom + rich shadow veil protecting pure black
+                    img = np.clip(1.0 - (1.0 - img) * (1.0 - glow_layer), 0.0, 1.0)
+                    veil = (float(fx.glowAmount) / 100.0) * 0.11 * _smoothstep(0.01, 0.16, luma)[..., None]
+                    img = np.clip(img + veil * tint[None, None, :], 0.0, 1.0)
+                elif style == "gentle_aura":
+                    # Orton dreamy aura: luminous halo preserving crisp micro-contrast
+                    screened = 1.0 - (1.0 - img) * (1.0 - glow_layer * 0.94)
+                    img = np.clip(img * 0.12 + screened * 0.88, 0.0, 1.0)
+                elif style == "cinematic_glow":
+                    screened = 1.0 - (1.0 - img) * (1.0 - glow_layer)
+                    # Cinema contrast reinforcement so glow stays rich and punchy
+                    c_mix = (float(fx.glowAmount) / 100.0) * 0.22
+                    punch = _pivoted_power_scurve(screened, 0.45, 1.0 + c_mix * 0.68)
+                    img = np.clip(screened * (1.0 - c_mix) + punch * c_mix, 0.0, 1.0)
+                else:
+                    # Bloom & Directional Streak: clean Screen composite
+                    img = np.clip(1.0 - (1.0 - img) * (1.0 - glow_layer), 0.0, 1.0)
+
+            if fx.halationAmount > 1e-4:
+                luma = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+                thr = float(fx.halationThreshold) / 100.0
+                hi_mask = _smoothstep(max(0.0, thr - 0.10), min(1.0, thr + 0.10), luma)
+                bw, bh = max(8, w // 4), max(8, h // 4)
+                small = cv2.resize(hi_mask, (bw, bh), interpolation=cv2.INTER_AREA)
+                sigma = max(1.2, (float(fx.halationSpread) / 100.0) * max(bw, bh) * 0.065)
+                hal_s = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma)
+                hal = cv2.resize(hal_s, (w, h), interpolation=cv2.INTER_LINEAR)
+                # Edge-weighted halo: softly attenuate inside pure-white cores so red-orange hugs bright edges
+                core_att = 1.0 - 0.65 * _smoothstep(0.92, 0.995, luma)
+                hue_shift = float(fx.halationHue) / 30.0
+                tint = np.array(
+                    [
+                        1.0,
+                        float(np.clip(0.24 + hue_shift * 0.18, 0.04, 0.58)),
+                        float(np.clip(0.05 - hue_shift * 0.03, 0.01, 0.18)),
+                    ],
+                    dtype=np.float32,
+                )
+                h_amt = (float(fx.halationAmount) / 100.0) * 2.25
+                hal_raw = np.maximum((hal * core_att * h_amt)[..., None] * tint[None, None, :], 0.0)
+                hal_layer = np.clip(1.0 - np.exp(-hal_raw), 0.0, 1.0)
+                img = np.clip(1.0 - (1.0 - img) * (1.0 - hal_layer), 0.0, 1.0)
+
+            if fx.flareAmount > 1e-4:
+                yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+                nx = xx / max(1.0, float(w - 1))
+                ny = yy / max(1.0, float(h - 1))
+                aspect = float(w) / max(1.0, float(h))
+                dx = (nx - float(fx.flareX)) * aspect
+                dy = ny - float(fx.flareY)
+                dist = np.sqrt(dx * dx + dy * dy)
+                ang = np.arctan2(dy, dx)
+                f_size = 0.25 + (float(fx.flareSize) / 100.0) * 0.95
+                f_amt = (float(fx.flareAmount) / 100.0) * 1.45
+                warm = float(fx.flareWarmth) / 100.0
+                base_tint = np.array(
+                    [
+                        float(np.clip(1.0 + warm * 0.15, 0.72, 1.15)),
+                        float(np.clip(0.86 + warm * 0.02, 0.70, 0.98)),
+                        float(np.clip(0.68 - warm * 0.35, 0.28, 1.05)),
+                    ],
+                    dtype=np.float32,
+                )
+                flare_rgb = np.zeros((h, w, 3), dtype=np.float32)
+                rot_rad = np.deg2rad(float(fx.flareAngle))
+
+                if fx.flareStyle == "anamorphic":
+                    ca, sa = float(np.cos(rot_rad)), float(np.sin(rot_rad))
+                    rx = dx * ca + dy * sa
+                    ry = -dx * sa + dy * ca
+                    core = np.exp(-dist * (5.2 / f_size))
+                    streak = np.exp(-np.abs(ry) * (34.0 / f_size)) * np.exp(-np.abs(rx) * (1.6 / f_size))
+                    anam_tint = np.array(
+                        [
+                            float(np.clip(0.75 + warm * 0.35, 0.35, 1.1)),
+                            float(np.clip(0.88 + warm * 0.05, 0.65, 1.0)),
+                            float(np.clip(1.0 - warm * 0.35, 0.45, 1.15)),
+                        ],
+                        dtype=np.float32,
+                    )
+                    flare_rgb += core[..., None] * base_tint + (streak * 0.85)[..., None] * anam_tint
+                elif fx.flareStyle == "backlight":
+                    wash = np.exp(-dist * (1.65 / f_size))
+                    core = np.exp(-dist * (4.0 / f_size)) * 0.55
+                    flare_rgb += (wash * 0.68 + core)[..., None] * base_tint
+                else:
+                    # Warm Sunburst: soft core + radial sun-rays + 3 optical-axis chromatic lens ghosts
+                    core = np.exp(-dist * (4.5 / f_size))
+                    halo = np.exp(-dist * (1.8 / f_size)) * 0.42
+                    rays = (
+                        np.power(np.maximum(0.0, np.cos((ang - rot_rad) * 6.0)), 6.0) * 0.55
+                        + np.power(np.maximum(0.0, np.cos((ang - rot_rad) * 10.0 + 0.6)), 8.0) * 0.35
+                    ) * np.exp(-dist * (2.6 / f_size))
+                    flare_rgb += (core + halo + rays)[..., None] * base_tint
+
+                    # 3 subtle lens ghosts along optical axis through (0.5, 0.5)
+                    for g_pos, g_rad, g_col in (
+                        (-0.35, 0.07 * f_size, np.array([1.0, 0.72, 0.42], dtype=np.float32)),
+                        (-0.75, 0.11 * f_size, np.array([0.65, 0.92, 0.82], dtype=np.float32)),
+                        (-1.15, 0.05 * f_size, np.array([0.85, 0.62, 1.0], dtype=np.float32)),
+                    ):
+                        gx = 0.5 + (float(fx.flareX) - 0.5) * g_pos
+                        gy = 0.5 + (float(fx.flareY) - 0.5) * g_pos
+                        gd = np.sqrt(((nx - gx) * aspect) ** 2 + (ny - gy) ** 2)
+                        ring = np.exp(-((gd - g_rad * 0.65) ** 2) / max(1e-5, (g_rad * 0.38) ** 2)) * 0.38
+                        flare_rgb += ring[..., None] * g_col
+
+                flare_layer = np.clip(1.0 - np.exp(-np.maximum(flare_rgb * f_amt, 0.0)), 0.0, 1.0)
+                img = np.clip(1.0 - (1.0 - img) * (1.0 - flare_layer), 0.0, 1.0)
+
+            if fx.grainAmount > 1e-4:
+                rng = np.random.default_rng(42)
+                g_style = getattr(fx, "grainStyle", "cubic") or "cubic"
+                g_color = float(np.clip(getattr(fx, "grainColor", 0.0) or 0.0, 0.0, 100.0)) / 100.0
+                res_scale = float(np.clip(max(h, w) / 2048.0, 0.75, 2.5))
+                base_px = max(1.0, (1.0 + (float(fx.grainSize) / 100.0) * 3.5) * res_scale)
+
+                style_scale_map = {
+                    "fine": 0.65,
+                    "silver_rich": 1.12,
+                    "soft": 1.25,
+                    "cubic": 1.0,
+                    "harsh": 1.45,
+                    "color_negative": 1.05,
+                }
+                size_px = max(1.0, base_px * style_scale_map.get(g_style, 1.0))
+                gw = max(4, int(round(w / size_px)))
+                gh = max(4, int(round(h / size_px)))
+                coarse = rng.normal(0.0, 1.0, size=(gh, gw)).astype(np.float32)
+                coarse_up = cv2.resize(coarse, (w, h), interpolation=cv2.INTER_LINEAR)
+                fine = rng.normal(0.0, 1.0, size=(h, w)).astype(np.float32)
+                rough = float(fx.grainRoughness) / 100.0
+
+                luma = 0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]
+                mid_bell = np.clip(4.0 * luma * (1.0 - luma), 0.0, 1.0)
+
+                if g_style == "fine":
+                    noise = coarse_up * (0.45 - rough * 0.25) + fine * (0.55 + rough * 0.25)
+                    env = 0.10 + 0.90 * mid_bell
+                    style_mult = 0.82
+                elif g_style == "silver_rich":
+                    raw_n = coarse_up * (1.0 - rough * 0.45) + fine * (rough * 0.45)
+                    # Silver-halide organic clumping with subtle dark-crystal bite
+                    noise = np.sign(raw_n) * np.power(np.abs(raw_n), 0.78) - 0.08 * np.maximum(-raw_n, 0.0)
+                    sh_boost = (1.0 - _smoothstep(0.45, 0.92, luma)) * _smoothstep(0.02, 0.14, luma)
+                    env = 0.16 + 0.68 * mid_bell + 0.26 * sh_boost
+                    style_mult = 1.18
+                elif g_style == "soft":
+                    raw_n = coarse_up * (0.86 - rough * 0.20) + fine * (0.14 + rough * 0.20)
+                    noise = np.tanh(raw_n * 0.75) / 0.75
+                    env = 0.08 + 0.92 * np.power(mid_bell, 1.15)
+                    style_mult = 0.78
+                elif g_style == "harsh":
+                    mw = max(4, int(round(w / max(1.0, size_px * 0.55))))
+                    mh = max(4, int(round(h / max(1.0, size_px * 0.55))))
+                    mid_n = cv2.resize(rng.normal(0.0, 1.0, size=(mh, mw)).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+                    raw_n = coarse_up * 0.52 + mid_n * 0.30 + fine * (0.18 + rough * 0.42)
+                    noise = np.sign(raw_n) * np.power(np.abs(raw_n), 0.82)
+                    hi_fade = 1.0 - _smoothstep(0.84, 0.99, luma)
+                    env = (0.34 + 0.66 * np.power(np.clip(1.0 - luma, 0.0, 1.0), 0.80)) * hi_fade * _smoothstep(0.005, 0.04, luma)
+                    style_mult = 1.45
+                else:
+                    # cubic (35mm classic) & color_negative base luma structure
+                    mw = max(4, int(round(w / max(1.0, size_px * 0.52))))
+                    mh = max(4, int(round(h / max(1.0, size_px * 0.52))))
+                    mid_n = cv2.resize(rng.normal(0.0, 1.0, size=(mh, mw)).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+                    noise = coarse_up * (0.55 - rough * 0.25) + mid_n * 0.28 + fine * (0.17 + rough * 0.35)
+                    env = 0.14 + 0.86 * mid_bell
+                    style_mult = 1.0
+
+                strength = (float(fx.grainAmount) / 100.0) * 0.22 * style_mult
+                if g_color > 1e-4:
+                    # Independent C-41 RGB dye-cloud grain (slightly coarser than luma grain)
+                    cw = max(4, int(round(w / max(1.0, size_px * 1.15))))
+                    ch = max(4, int(round(h / max(1.0, size_px * 1.15))))
+                    rgb_cloud = np.stack(
+                        [
+                            cv2.resize(rng.normal(0.0, 1.0, size=(ch, cw)).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR),
+                            cv2.resize(rng.normal(0.0, 1.0, size=(ch, cw)).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR),
+                            cv2.resize(rng.normal(0.0, 1.0, size=(ch, cw)).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR),
+                        ],
+                        axis=-1,
+                    )
+                    grain_rgb = noise[..., None] * (1.0 - g_color * 0.55) + rgb_cloud * (g_color * 0.78)
+                    img = np.clip(img + grain_rgb * (env * strength)[..., None], 0.0, 1.0)
+                else:
+                    img = np.clip(img + (noise * env * strength)[..., None], 0.0, 1.0)
+
+        return np.clip(img, 0.0, 1.0)
