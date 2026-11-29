@@ -3118,6 +3118,64 @@ def test_phase49_import_16bit_preview_generation_and_ram_workers(tmp_path: Path,
     assert st["importedCount"] == 1
 
 
+def test_phase50_instant_add_import_and_background_preview_queue(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.core import raw_loader as rl
+    from app.core.import_queue import BackgroundPreviewQueue
+
+    app = create_app(data_dir=tmp_path / "app_data_p50")
+    client = TestClient(app)
+
+    # 1. REST endpoints for background preview queue
+    st0 = client.get("/api/system/previews/status")
+    assert st0.status_code == 200
+    assert st0.json()["status"] == "idle"
+
+    assert client.post("/api/system/previews/pause").status_code == 200
+    assert client.post("/api/system/previews/cancel").status_code == 200
+
+    # 2. BackgroundPreviewQueue builds 16-bit preview caches and respects export auto-pause
+    built: list[str] = []
+
+    def _fake_linear(path, max_edge=None, raw_settings=None):
+        built.append(path.name)
+        return np.full((1365, 2048, 3), 0.4, dtype=np.float32)
+
+    monkeypatch.setattr(rl, "load_raw_linear_scene", _fake_linear)
+
+    export_busy = {"active": True}
+    pq = BackgroundPreviewQueue(app.state.catalog, export_active_fn=lambda: export_busy["active"], max_edge=2048)
+
+    r1 = tmp_path / "DSC_0001.CR2"
+    r2 = tmp_path / "DSC_0002.ARW"
+    r1.write_bytes(b"RAW1")
+    r2.write_bytes(b"RAW2")
+
+    async def _run_bg_test() -> None:
+        added = pq.enqueue([(r1, "h_p50_1", None), (r2, "h_p50_2", None)])
+        assert added == 2
+        # While export is active, queue must auto-pause with reason == "export"
+        await asyncio.sleep(0.15)
+        st_paused = pq.get_status()
+        assert st_paused["status"] == "paused"
+        assert st_paused["reason"] == "export"
+        assert len(built) == 0
+
+        # Release export -> background preview builder resumes & finishes both RAWs
+        export_busy["active"] = False
+        if pq._task is not None:
+            await asyncio.wait_for(pq._task, timeout=10.0)
+        st_done = pq.get_status()
+        assert st_done["status"] == "idle"
+        assert st_done["completed"] == 2
+        assert sorted(built) == ["DSC_0001.CR2", "DSC_0002.ARW"]
+        assert (app.state.catalog.cache_dir / "h_p50_1_linear16.npy").exists()
+        assert (app.state.catalog.cache_dir / "h_p50_2_linear16.npy").exists()
+
+    asyncio.run(_run_bg_test())
+
+
+
 
 
 

@@ -6,14 +6,22 @@ import asyncio
 import gc
 import re
 import shutil
+import threading
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from app.core.raw_loader import extract_exif, get_available_ram_gb, is_raw_file, is_supported_image
-from app.core.recipe import EditRecipe
+from app.core.raw_loader import (
+    ensure_develop_preview_16bit,
+    extract_exif,
+    get_available_ram_gb,
+    is_raw_file,
+    is_supported_image,
+)
+from app.core.recipe import EditRecipe, RawSettings
 from app.db.catalog import CatalogDB
 
 
@@ -126,10 +134,203 @@ def _compute_import_workers(max_workers: int, avail_ram_gb: float | None = None)
     return min(cap, 3)
 
 
+class BackgroundPreviewQueue:
+    """
+    Phase 50 Capture One / Lightroom-style Background 16-bit Develop Preview Builder:
+    - Runs automatically after Instant Add / Import finishes so browsing & culling start immediately.
+    - Builds 2048px 16-bit Linear RAW caches ({file_hash}_linear16.npy) in low-priority background
+      using RAM-aware concurrency (1-2 workers) + periodic gc.collect().
+    - Auto-pauses whenever a Batch Export is active so it never competes for CPU or RAM.
+    - Supports user pause/resume/cancel and live status reporting for the Top Bar pill.
+    """
+
+    def __init__(
+        self,
+        catalog: CatalogDB,
+        export_active_fn: Callable[[], bool] | None = None,
+        max_edge: int = 2048,
+    ) -> None:
+        self.catalog = catalog
+        self._export_active_fn = export_active_fn or (lambda: False)
+        self.max_edge = int(max_edge)
+        self._lock = threading.Lock()
+        self._queue: deque[tuple[Path, str, RawSettings | None]] = deque()
+        self._seen_hashes: set[str] = set()
+        self._executor = ThreadPoolExecutor(max_workers=2)
+        self._task: asyncio.Task[None] | None = None
+        self._user_paused = False
+        self._cancelled = False
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "reason": "",
+            "completed": 0,
+            "total": 0,
+            "currentFile": "",
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def pause(self) -> dict[str, Any]:
+        with self._lock:
+            self._user_paused = True
+            if self._state["status"] == "running":
+                self._state["status"] = "paused"
+                self._state["reason"] = "user"
+            return dict(self._state)
+
+    def resume(self) -> dict[str, Any]:
+        with self._lock:
+            self._user_paused = False
+            if self._state["status"] == "paused" and self._state["reason"] == "user":
+                self._state["status"] = "running"
+                self._state["reason"] = ""
+            return dict(self._state)
+
+    def toggle_pause(self) -> dict[str, Any]:
+        with self._lock:
+            paused = self._user_paused
+        return self.resume() if paused else self.pause()
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            self._cancelled = True
+            self._user_paused = False
+            self._queue.clear()
+            self._seen_hashes.clear()
+            self._state.update(
+                {
+                    "status": "idle",
+                    "reason": "",
+                    "completed": 0,
+                    "total": 0,
+                    "currentFile": "",
+                }
+            )
+            return dict(self._state)
+
+    def enqueue(self, items: list[tuple[Path, str, RawSettings | None]]) -> int:
+        """Enqueue RAW items for background 2048px 16-bit preview generation. Returns count added."""
+        added = 0
+        with self._lock:
+            if self._state["status"] == "idle":
+                self._state["completed"] = 0
+                self._state["total"] = 0
+                self._cancelled = False
+            for path, fhash, rs in items:
+                if not is_raw_file(path):
+                    continue
+                if fhash in self._seen_hashes:
+                    continue
+                self._seen_hashes.add(fhash)
+                self._queue.append((path, fhash, rs))
+                added += 1
+            if added > 0:
+                self._state["total"] += added
+                if not self._user_paused:
+                    self._state["status"] = "running"
+                    self._state["reason"] = ""
+                else:
+                    self._state["status"] = "paused"
+                    self._state["reason"] = "user"
+
+        if added > 0:
+            self._ensure_worker_started()
+        return added
+
+    def _ensure_worker_started(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._task is None or self._task.done():
+            self._task = loop.create_task(self._worker_loop())
+
+    async def _worker_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        processed_since_gc = 0
+        try:
+            while True:
+                with self._lock:
+                    if self._cancelled or not self._queue:
+                        self._queue.clear()
+                        self._seen_hashes.clear()
+                        self._state.update(
+                            {
+                                "status": "idle",
+                                "reason": "",
+                                "currentFile": "",
+                            }
+                        )
+                        return
+                    user_paused = self._user_paused
+
+                if user_paused:
+                    with self._lock:
+                        self._state["status"] = "paused"
+                        self._state["reason"] = "user"
+                    await asyncio.sleep(0.35)
+                    continue
+
+                if self._export_active_fn():
+                    with self._lock:
+                        self._state["status"] = "paused"
+                        self._state["reason"] = "export"
+                    await asyncio.sleep(0.5)
+                    continue
+
+                # Pick 1 or 2 items based on real free RAM (never compete with active UI)
+                workers = 1 if get_available_ram_gb() < 6.0 else 2
+                batch: list[tuple[Path, str, RawSettings | None]] = []
+                with self._lock:
+                    self._state["status"] = "running"
+                    self._state["reason"] = ""
+                    while len(batch) < workers and self._queue:
+                        batch.append(self._queue.popleft())
+                    if batch:
+                        self._state["currentFile"] = batch[0][0].name
+
+                async def _build_one(p: Path, fh: str, rs: RawSettings | None) -> None:
+                    try:
+                        await loop.run_in_executor(
+                            self._executor,
+                            ensure_develop_preview_16bit,
+                            p,
+                            self.catalog.cache_dir,
+                            fh,
+                            rs,
+                            self.max_edge,
+                        )
+                    except Exception:
+                        pass
+                    finally:
+                        with self._lock:
+                            if not self._cancelled:
+                                self._state["completed"] = min(
+                                    self._state["total"], self._state["completed"] + 1
+                                )
+
+                await asyncio.gather(*(_build_one(p, fh, rs) for p, fh, rs in batch))
+                processed_since_gc += len(batch)
+                if processed_since_gc >= 6:
+                    gc.collect()
+                    processed_since_gc = 0
+        finally:
+            if processed_since_gc > 0:
+                gc.collect()
+
+
 class ImportJobManager:
-    def __init__(self, catalog: CatalogDB, max_workers: int = 4) -> None:
+    def __init__(
+        self,
+        catalog: CatalogDB,
+        max_workers: int = 6,
+        preview_queue: BackgroundPreviewQueue | None = None,
+    ) -> None:
         self.catalog = catalog
         self._max_workers = max(1, int(max_workers))
+        self.preview_queue = preview_queue
         self.jobs: dict[str, dict[str, Any]] = {}
         self._listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self._executor = ThreadPoolExecutor(max_workers=self._max_workers)
@@ -188,54 +389,57 @@ class ImportJobManager:
                 preset_recipe = EditRecipe.model_validate(preset["recipe"])
 
         loop = asyncio.get_running_loop()
+        # Phase 50 Instant Add Import:
+        # Use a sliding asyncio.Semaphore (zero chunk barrier!) for fast Stage-1 catalog + embedded JPEG import,
+        # then enqueue newly imported RAWs into BackgroundPreviewQueue for 2048px 16-bit preview generation.
+        sem = asyncio.Semaphore(self._max_workers)
+        raw_preview_targets: list[tuple[Path, str, RawSettings | None]] = []
+        raw_rs = preset_recipe.raw if preset_recipe is not None else None
 
         async def _process_one(idx: int, fpath: Path) -> None:
-            try:
-                state["currentFile"] = (
-                    f"Generating 16-bit preview: {fpath.name}" if is_raw_file(fpath) else fpath.name
-                )
-                await self._broadcast(dict(state))
+            async with sem:
+                try:
+                    def _do_import() -> tuple[dict[str, Any] | None, bool]:
+                        effective_path = prepare_destination_file(
+                            fpath,
+                            import_mode=import_mode,
+                            destination_dir=destination_dir,
+                            organize_by=organize_by,
+                            custom_subfolder=custom_subfolder,
+                            rename_mode=rename_mode,
+                            rename_template=rename_template,
+                            custom_name=custom_name,
+                            seq_num=idx,
+                        )
+                        return self.catalog.import_single_file(
+                            effective_path,
+                            skip_duplicates=skip_duplicates,
+                            preset_recipe=preset_recipe,
+                            keywords=keywords,
+                            build_develop_preview=False,
+                        )
 
-                def _do_import() -> tuple[dict[str, Any] | None, bool]:
-                    effective_path = prepare_destination_file(
-                        fpath,
-                        import_mode=import_mode,
-                        destination_dir=destination_dir,
-                        organize_by=organize_by,
-                        custom_subfolder=custom_subfolder,
-                        rename_mode=rename_mode,
-                        rename_template=rename_template,
-                        custom_name=custom_name,
-                        seq_num=idx,
-                    )
-                    return self.catalog.import_single_file(
-                        effective_path,
-                        skip_duplicates=skip_duplicates,
-                        preset_recipe=preset_recipe,
-                        keywords=keywords,
-                        build_develop_preview=True,
-                        preview_max_edge=2048,
-                    )
+                    item, skipped = await loop.run_in_executor(self._executor, _do_import)
+                    state["currentFile"] = fpath.name
+                    if skipped:
+                        state["skippedDuplicates"] += 1
+                    elif item is not None:
+                        state["importedCount"] += 1
+                        item_path = Path(item["filePath"])
+                        if is_raw_file(item_path):
+                            raw_preview_targets.append((item_path, item["fileHash"], raw_rs))
+                except Exception as exc:
+                    state["errors"].append({"file": fpath.name, "error": str(exc)})
+                finally:
+                    state["current"] += 1
+                    await self._broadcast(dict(state))
 
-                item, skipped = await loop.run_in_executor(self._executor, _do_import)
-                if skipped:
-                    state["skippedDuplicates"] += 1
-                elif item is not None:
-                    state["importedCount"] += 1
-            except Exception as exc:
-                state["errors"].append({"file": fpath.name, "error": str(exc)})
-            finally:
-                state["current"] += 1
-                await self._broadcast(dict(state))
-
-        # Process in RAM-aware bounded concurrent batches (Capture One / Lightroom-style 2048px 16-bit preview gen)
-        batch_size = _compute_import_workers(self._max_workers)
-        indexed = list(enumerate(files, start=1))
-        for i in range(0, len(indexed), batch_size):
-            batch = indexed[i : i + batch_size]
-            await asyncio.gather(*(_process_one(idx, f) for idx, f in batch))
-            gc.collect()
+        await asyncio.gather(*(_process_one(idx, f) for idx, f in enumerate(files, start=1)))
 
         state["status"] = "completed" if not state["errors"] else "completed_with_errors"
         state["currentFile"] = ""
         await self._broadcast(dict(state))
+
+        # Kick off Capture One / Lightroom-style Background 16-bit Preview Generation right after Add finishes!
+        if self.preview_queue is not None and raw_preview_targets:
+            self.preview_queue.enqueue(raw_preview_targets)

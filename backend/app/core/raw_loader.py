@@ -148,6 +148,7 @@ def load_raw_linear_scene(
         "rebuild": rawpy.HighlightMode.ReconstructDefault,
     }
     fbdd = rawpy.FBDDNoiseReductionMode.Light if rs.hotPixelClean else rawpy.FBDDNoiseReductionMode.Off
+    embedded: np.ndarray | None = None
     with rawpy.imread(str(path)) as raw:
         # Phase 31: Use LibRaw half_size=True for fast preview decodes when sensor is >= 2x max_edge
         # (3-4x faster RAW preview with zero quality loss at 1600px; full-res export keeps full AHD!)
@@ -159,6 +160,24 @@ def load_raw_linear_scene(
                     use_half = True
             except Exception:
                 use_half = False
+        # Phase 50: Extract embedded JPEG from the SAME rawpy handle (eliminates 2nd file open!)
+        try:
+            thumb = raw.extract_thumb()
+            if thumb.format == rawpy.ThumbFormat.JPEG:
+                buf = np.frombuffer(thumb.data, dtype=np.uint8)
+                bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                if bgr is not None and bgr.size > 0:
+                    th, tw = bgr.shape[:2]
+                    if max(th, tw) > 512:
+                        sc = 512.0 / float(max(th, tw))
+                        bgr = cv2.resize(bgr, (max(1, int(tw * sc)), max(1, int(th * sc))), interpolation=cv2.INTER_AREA)
+                    embedded = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+            elif thumb.format == rawpy.ThumbFormat.BITMAP:
+                arr_t = np.asarray(thumb.data)
+                if arr_t.ndim == 3 and arr_t.shape[2] >= 3:
+                    embedded = arr_t[..., :3].astype(np.float32) * (1.0 / 255.0)
+        except Exception:
+            embedded = None
         rgb16 = raw.postprocess(
             demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
             half_size=use_half,
@@ -181,7 +200,8 @@ def load_raw_linear_scene(
 
     # Match baseline linear exposure gain to camera's embedded JPEG mid-tone (scalar only — zero clipping!)
     # Compute on subsampled preview (~512px) instead of full 21-45MP array (~500 MB peak RAM saved + 20x faster!).
-    embedded = _extract_embedded_raw_preview(path)
+    if embedded is None:
+        embedded = _extract_embedded_raw_preview(path)
     if embedded is not None:
         stride = max(1, max(img.shape[0], img.shape[1]) // 512)
         small_img = img[::stride, ::stride]
@@ -416,7 +436,23 @@ def _save_proxy16_png(arr_f32: np.ndarray, out_path: Path, max_dim: int = 2048) 
     return resized.shape[1], resized.shape[0]
 
 
-def _save_fast_jpeg(arr_f32: np.ndarray, out_path: Path, max_dim: int, quality: int = 90) -> tuple[int, int]:
+def _save_fast_jpeg_bgr8(bgr8: np.ndarray, out_path: Path, max_dim: int, quality: int = 88) -> tuple[int, int]:
+    """Ultra-fast C++ libjpeg-turbo resize + write directly from uint8 BGR (zero float32 overhead)."""
+    h, w = bgr8.shape[:2]
+    if max(h, w) > max_dim:
+        scale = max_dim / float(max(h, w))
+        resized = cv2.resize(
+            bgr8,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        resized = bgr8
+    cv2.imwrite(str(out_path), resized, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    return resized.shape[1], resized.shape[0]
+
+
+def _save_fast_jpeg(arr_f32: np.ndarray, out_path: Path, max_dim: int, quality: int = 88) -> tuple[int, int]:
     h, w = arr_f32.shape[:2]
     if max(h, w) > max_dim:
         scale = max_dim / float(max(h, w))
@@ -427,8 +463,8 @@ def _save_fast_jpeg(arr_f32: np.ndarray, out_path: Path, max_dim: int, quality: 
         )
     else:
         resized = arr_f32
-    u8 = np.clip(resized * 255.0, 0, 255).astype(np.uint8)
-    Image.fromarray(u8, mode="RGB").save(out_path, format="JPEG", quality=quality, subsampling=0)
+    u8_bgr = cv2.cvtColor(np.clip(resized * 255.0, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+    cv2.imwrite(str(out_path), u8_bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     return resized.shape[1], resized.shape[0]
 
 
@@ -442,9 +478,10 @@ def ensure_proxy_and_thumbnail(
     force_redecode: bool = False,
 ) -> tuple[Path, Path, int, int]:
     """
-    Phase 31: Generate ultra-fast 8-bit JPEG display proxy (~250 KB vs 15 MB 16-bit PNG)
-    and 320px JPEG thumbnail. For RAW files, extracts the camera's embedded JPEG directly
-    (~20ms per RAW, 10-15x faster import!) with full RAW demosaic fallback only if needed.
+    Phase 50 Ultra-Fast Single-Open Proxy & Thumbnail Generator:
+    - For RAW files: opens rawpy.imread ONCE to extract both embedded JPEG preview and exact sensor
+      dimensions, then decodes/resizes/saves in C++ uint8 BGR (zero float32 allocation, ~8-15ms/RAW!).
+    - Falls back to full decode only if a RAW lacks an embedded preview or for non-RAW images.
     Returns (proxy_path, thumb_path, orig_width, orig_height).
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -458,29 +495,37 @@ def ensure_proxy_and_thumbnail(
 
     orig_w = 0
     orig_h = 0
-    proxy_source: np.ndarray | None = None
 
-    if is_raw_file(src_path):
-        # Fast path: extract camera's embedded JPEG preview (~15ms, zero LibRaw demosaic!)
-        embedded = _extract_embedded_raw_preview(src_path)
-        if embedded is not None and embedded.size > 0:
-            proxy_source = embedded
-            orig_h, orig_w = embedded.shape[:2]
-            if rawpy is not None:
-                try:
-                    with rawpy.imread(str(src_path)) as raw:
-                        orig_w = int(raw.sizes.width) or orig_w
-                        orig_h = int(raw.sizes.height) or orig_h
-                except Exception:
-                    pass
+    if is_raw_file(src_path) and rawpy is not None:
+        # Single-open fast path: extract embedded JPEG + sensor dimensions in ONE rawpy.imread!
+        try:
+            with rawpy.imread(str(src_path)) as raw:
+                orig_w = int(raw.sizes.width) or 0
+                orig_h = int(raw.sizes.height) or 0
+                thumb = raw.extract_thumb()
+                bgr8: np.ndarray | None = None
+                if thumb.format == rawpy.ThumbFormat.JPEG:
+                    buf = np.frombuffer(thumb.data, dtype=np.uint8)
+                    bgr8 = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                elif thumb.format == rawpy.ThumbFormat.BITMAP:
+                    arr_t = np.asarray(thumb.data)
+                    if arr_t.ndim == 3 and arr_t.shape[2] >= 3:
+                        bgr8 = cv2.cvtColor(arr_t[..., :3].astype(np.uint8), cv2.COLOR_RGB2BGR)
+                if bgr8 is not None and bgr8.size > 0:
+                    if orig_w <= 0 or orig_h <= 0:
+                        orig_h, orig_w = bgr8.shape[:2]
+                    _save_fast_jpeg_bgr8(bgr8, proxy8_path, max_dim=proxy_edge, quality=88)
+                    _save_fast_jpeg_bgr8(bgr8, thumb_path, max_dim=thumb_edge, quality=84)
+                    del bgr8
+                    return proxy8_path, thumb_path, orig_w, orig_h
+        except Exception:
+            pass
 
-    if proxy_source is None:
-        full_img = load_image_float32(src_path, max_edge=None, raw_settings=raw_settings)
-        orig_h, orig_w = full_img.shape[:2]
-        proxy_source = full_img
-
-    _save_fast_jpeg(proxy_source, proxy8_path, max_dim=proxy_edge, quality=90)
-    _save_fast_jpeg(proxy_source, thumb_path, max_dim=thumb_edge, quality=86)
+    full_img = load_image_float32(src_path, max_edge=None, raw_settings=raw_settings)
+    orig_h, orig_w = full_img.shape[:2]
+    _save_fast_jpeg(full_img, proxy8_path, max_dim=proxy_edge, quality=88)
+    _save_fast_jpeg(full_img, thumb_path, max_dim=thumb_edge, quality=84)
+    del full_img
 
     return proxy8_path, thumb_path, orig_w, orig_h
 

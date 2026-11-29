@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Cpu, Database, Download, FolderPlus, HelpCircle, Radio, Settings } from "lucide-react";
+import { Cpu, Database, Download, FolderPlus, HelpCircle, Pause, Play, Radio, Settings, X } from "lucide-react";
 import { studioApi } from "./api/client";
 import { CopySettingsModal } from "./components/CopySettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
@@ -85,6 +85,13 @@ export const App: React.FC = () => {
     lastShot: null,
     recentShots: [],
   });
+  const [previewQueue, setPreviewQueue] = useState<{
+    status: "idle" | "running" | "paused";
+    reason: string;
+    completed: number;
+    total: number;
+    currentFile: string;
+  }>({ status: "idle", reason: "", completed: 0, total: 0, currentFile: "" });
   const { toggleSidePanels, toggleFilmstrip } = useLayoutStore();
   const {
     mode,
@@ -110,6 +117,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Poll background 16-bit preview queue only while active/paused (zero idle overhead)
+  useEffect(() => {
+    if (backendStatus !== "ready" || previewQueue.status === "idle") return;
+    const timer = window.setInterval(() => {
+      studioApi.getPreviewQueueStatus().then(setPreviewQueue).catch(() => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [backendStatus, previewQueue.status]);
 
   // Global Lightroom layout shortcuts: Tab toggles sidebars, F6 toggles Filmstrip
   useEffect(() => {
@@ -168,7 +184,12 @@ export const App: React.FC = () => {
       ) {
         void refreshCatalog();
       }
+      if (state.status === "completed" || state.status === "completed_with_errors") {
+        studioApi.getPreviewQueueStatus().then(setPreviewQueue).catch(() => {});
+      }
     });
+
+    studioApi.getPreviewQueueStatus().then(setPreviewQueue).catch(() => {});
 
     studioApi.getTetherStatus().then(setTetherStatus).catch(() => {});
     const tetherWs = studioApi.connectTetherSocket((msg) => {
@@ -272,6 +293,83 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="topbar-actions">
+          {previewQueue.status !== "idle" && previewQueue.total > 0 && (
+            <div
+              className="status-pill"
+              title={
+                previewQueue.reason === "export"
+                  ? "Paused automatically during Batch Export"
+                  : `Generating 16-bit Develop Previews: ${previewQueue.currentFile || ""}`
+              }
+              style={{
+                position: "relative",
+                overflow: "hidden",
+                gap: 6,
+                padding: "3px 8px",
+                fontSize: 11,
+                borderColor: previewQueue.status === "paused" ? "rgba(245,158,11,0.45)" : "rgba(59,130,246,0.45)",
+              }}
+            >
+              <span
+                className="status-dot"
+                style={{
+                  background: previewQueue.status === "paused" ? "#f59e0b" : "#3b82f6",
+                  boxShadow: "none",
+                }}
+              />
+              <span>
+                {previewQueue.reason === "export"
+                  ? `Previews Paused (${previewQueue.completed}/${previewQueue.total})`
+                  : `Previews ${previewQueue.completed}/${previewQueue.total}`}
+              </span>
+              {previewQueue.reason !== "export" && (
+                <button
+                  type="button"
+                  onClick={() => studioApi.togglePreviewQueuePause().then(setPreviewQueue).catch(() => {})}
+                  title={previewQueue.status === "paused" ? "Resume Preview Generation" : "Pause Preview Generation"}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "inherit",
+                    padding: 1,
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                  }}
+                >
+                  {previewQueue.status === "paused" ? <Play size={11} /> : <Pause size={11} />}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => studioApi.cancelPreviewQueue().then(setPreviewQueue).catch(() => {})}
+                title="Cancel Background Previews"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "inherit",
+                  padding: 1,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  opacity: 0.75,
+                }}
+              >
+                <X size={11} />
+              </button>
+              <div
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  bottom: 0,
+                  height: 2,
+                  width: `${Math.min(100, Math.round((previewQueue.completed / Math.max(1, previewQueue.total)) * 100))}%`,
+                  background: previewQueue.status === "paused" ? "#f59e0b" : "#3b82f6",
+                  transition: "width 0.25s ease",
+                }}
+              />
+            </div>
+          )}
           <button
             className="btn"
             style={{ padding: "5px 7px" }}

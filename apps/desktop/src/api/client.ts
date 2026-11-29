@@ -224,6 +224,23 @@ export const studioApi = {
   health: () =>
     req<{ status: string; app: string; accelerator: string; providers: string[] }>("/api/health"),
 
+  getPreviewQueueStatus: () =>
+    req<{ status: "idle" | "running" | "paused"; reason: string; completed: number; total: number; currentFile: string }>(
+      "/api/system/previews/status"
+    ),
+
+  togglePreviewQueuePause: () =>
+    req<{ status: "idle" | "running" | "paused"; reason: string; completed: number; total: number; currentFile: string }>(
+      "/api/system/previews/pause",
+      { method: "POST" }
+    ),
+
+  cancelPreviewQueue: () =>
+    req<{ status: "idle" | "running" | "paused"; reason: string; completed: number; total: number; currentFile: string }>(
+      "/api/system/previews/cancel",
+      { method: "POST" }
+    ),
+
   importPaths: (paths: string[]) =>
     req<{ imported: number; items: CatalogItem[] }>("/api/catalog/import", {
       method: "POST",

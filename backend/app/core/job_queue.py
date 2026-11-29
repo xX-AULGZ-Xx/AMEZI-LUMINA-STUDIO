@@ -603,6 +603,10 @@ class BatchJobManager:
         self._cancel_flags.add(job_id)
         return True
 
+    def has_active_jobs(self) -> bool:
+        """Return True while any batch export job is queued or running (used to auto-pause background preview gen)."""
+        return any(j.get("status") in ("queued", "running") for j in self.jobs.values())
+
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._listeners.add(q)

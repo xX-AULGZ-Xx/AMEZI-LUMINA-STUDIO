@@ -42,7 +42,7 @@ from app.core.lens_profiles import (
     scan_lcp_profiles,
     set_user_lens_profiles_dir,
 )
-from app.core.import_queue import ImportJobManager, collect_supported_files
+from app.core.import_queue import BackgroundPreviewQueue, ImportJobManager, collect_supported_files
 from app.core.job_queue import BatchJobManager
 from app.core.raw_loader import (
     clear_proxy_cache,
@@ -322,7 +322,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         )
 
     job_manager = BatchJobManager(catalog, stage_registry)
-    import_manager = ImportJobManager(catalog, max_workers=4)
+    preview_queue = BackgroundPreviewQueue(catalog, export_active_fn=job_manager.has_active_jobs, max_edge=2048)
+    import_manager = ImportJobManager(catalog, max_workers=6, preview_queue=preview_queue)
     tether_manager = TetherManager(catalog)
     managed_imports_dir = root_dir / "imports"
     managed_imports_dir.mkdir(parents=True, exist_ok=True)
@@ -386,6 +387,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.model_registry = model_registry
     app.state.stage_registry = stage_registry
     app.state.job_manager = job_manager
+    app.state.preview_queue = preview_queue
 
     # --- Health & System ---
     @app.get("/api/health")
@@ -397,6 +399,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "providers": model_registry.available_providers(),
             "stages": stage_registry.list_stages(),
         }
+
+    @app.get("/api/system/previews/status")
+    def preview_queue_status() -> dict[str, Any]:
+        return preview_queue.get_status()
+
+    @app.post("/api/system/previews/pause")
+    def preview_queue_toggle_pause() -> dict[str, Any]:
+        return preview_queue.toggle_pause()
+
+    @app.post("/api/system/previews/cancel")
+    def preview_queue_cancel() -> dict[str, Any]:
+        return preview_queue.cancel()
 
     # --- Catalog & Library ---
     @app.post("/api/catalog/import")
@@ -493,6 +507,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         added = 0
         skipped = 0
+        sync_raw_targets: list[tuple[Path, str, Any]] = []
         for entry in scanned:
             if entry["alreadyImported"]:
                 skipped += 1
@@ -500,13 +515,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             item, was_skipped = catalog.import_single_file(
                 Path(entry["path"]),
                 skip_duplicates=True,
-                build_develop_preview=True,
-                preview_max_edge=2048,
+                build_develop_preview=False,
             )
             if was_skipped:
                 skipped += 1
             elif item is not None:
                 added += 1
+                sync_raw_targets.append((Path(item["filePath"]), item["fileHash"], None))
+        if sync_raw_targets:
+            preview_queue.enqueue(sync_raw_targets)
 
         removed_missing = 0
         if body.removeMissing:
