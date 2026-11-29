@@ -2857,7 +2857,11 @@ def test_phase47_sony_sdio_persistent_ptpip_handshake_and_ram_download(tmp_path:
                 if opcode == 0x1003:  # CloseSession
                     _send_ptp_data_and_ok(cmd_c, tx, b"")
                     break
-                elif opcode == 0x1015 and params == [0xD215]:  # ObjectInMemory
+                elif opcode == 0x9209:  # Sony SDIO_GetAllExtDevicePropInfo -> includes 0xD215 uint16
+                    val = 0x8001 if ram_ready["flag"] else 0x0000
+                    prop_blob = struct.pack("<HHBBHH", 0xD215, 0x0004, 0, 1, 0, val)
+                    _send_ptp_data_and_ok(cmd_c, tx, prop_blob)
+                elif opcode == 0x1015 and params == [0xD215]:  # Fallback ObjectInMemory
                     val = 0x8001 if ram_ready["flag"] else 0x0000
                     _send_ptp_data_and_ok(cmd_c, tx, struct.pack("<H", val))
                 elif opcode == 0x1008 and params == [0xFFFFC001]:  # GetObjectInfo

@@ -442,9 +442,14 @@ class TetherManager:
                                 pass
                     else:
                         try:
-                            if self._ptpip_client.poll_ram_object_ready():
-                                self._ptpip_client.download_ram_shot(self._folder)
-                            elif not self._ptpip_client.sdio_ready:
+                            # Drain up to 2 pending RAM shots per tick (handles RAW+JPEG pairs smoothly!)
+                            for _ in range(2):
+                                if not self._ptpip_client.poll_ram_object_ready():
+                                    break
+                                saved = self._ptpip_client.download_ram_shot(self._folder)
+                                if saved is None:
+                                    break
+                            if not self._ptpip_client.sdio_ready:
                                 # Fallback to standard PTP object handle polling for non-SDIO cameras
                                 wpd_poll_counter += 1
                                 if wpd_poll_counter >= 4:
@@ -456,9 +461,14 @@ class TetherManager:
                                         self._seen_ptpip_handles.add(h)
                                         if fn:
                                             self._ptpip_client.download_object(h, self._folder, fn)
-                        except Exception:
+                        except (ConnectionError, BrokenPipeError, ConnectionResetError):
+                            # Only drop & reconnect when the underlying TCP connection actually died!
                             self._ptpip_client.close()
                             self._ptpip_client = None
+                            self._broadcast_threadsafe({"type": "status", "status": self.status()})
+                        except Exception:
+                            # Keep persistent session alive (-PC- stays WHITE!) on transient timeouts/busy
+                            pass
 
                 if self._folder.exists():
                     candidates: list[Path] = []

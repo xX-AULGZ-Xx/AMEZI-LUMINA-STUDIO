@@ -498,10 +498,14 @@ _PTP_OP_GET_DEVICE_PROP_VALUE = 0x1015
 _PTP_OP_SONY_SDIO_CONNECT = 0x9201
 _PTP_OP_SONY_SDIO_GET_EXT_DEV_INFO = 0x9202
 _PTP_OP_SONY_SDIO_CONTROL_DEVICE = 0x9207
+_PTP_OP_SONY_SDIO_GET_ALL_EXT_PROP_INFO = 0x9209
 _PTP_PROP_SONY_OBJECT_IN_MEMORY = 0xD215
 _PTP_PROP_SONY_AF_HALF_PRESS = 0xD2C1
 _PTP_PROP_SONY_SHUTTER_FULL = 0xD2C2
 _SONY_RAM_OBJECT_HANDLE = 0xFFFFC001
+
+_PTP_RESP_OK = 0x2001
+_PTP_RESP_DEVICE_BUSY = 0x2019
 
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:
@@ -719,10 +723,25 @@ class SonyPTPIPClient:
                 break
         return events
 
+    def _parse_sony_object_in_memory_from_9209(self, data: bytes) -> int | None:
+        """
+        Scan Sony SDIO_GetAllExtDevicePropInfo (0x9209) binary blob for property 0xD215
+        (ObjectInMemory, DataType=0x0004 uint16). Returns the uint16 value or None.
+        Sony 0x9209 layout for a uint16 prop:
+          prop_code(2)=0xD215, data_type(2)=0x0004, get_set(1), is_enable(1),
+          factory_default(2), current_value(2) -> current_value is at offset +8!
+        """
+        needle = struct.pack("<HH", _PTP_PROP_SONY_OBJECT_IN_MEMORY, 0x0004)
+        idx = data.find(needle)
+        if idx >= 0 and idx + 10 <= len(data):
+            return int(struct.unpack("<H", data[idx + 8 : idx + 10])[0])
+        return None
+
     def poll_ram_object_ready(self) -> bool:
         """
         Check whether a newly captured photo is waiting in Sony camera RAM (0xFFFFC001)
-        by inspecting both the Event channel and Sony property 0xD215 (ObjectInMemory >= 0x8000).
+        via Event Channel (0xC201/0x4002), Sony 0x9209 (SDIO_GetAllExtDevicePropInfo),
+        and fallback 0x1015 (GetDevicePropValue 0xD215). Never drops the session on busy/timeout!
         """
         with self._lock:
             if not self.is_connected:
@@ -732,26 +751,69 @@ class SonyPTPIPClient:
             if 0xC201 in events or 0x4002 in events:
                 return True
             if self.sdio_ready:
+                # 1. Preferred Sony ZV-E10 / Alpha method: SDIO_GetAllExtDevicePropInfo (0x9209)
                 try:
                     resp, data = self._ptp_command_unlocked(
-                        _PTP_OP_GET_DEVICE_PROP_VALUE, [_PTP_PROP_SONY_OBJECT_IN_MEMORY]
+                        _PTP_OP_SONY_SDIO_GET_ALL_EXT_PROP_INFO, [0, 0], read_timeout=6.0
                     )
-                    if resp == 0x2001 and len(data) >= 2:
+                    if resp == _PTP_RESP_OK and data:
+                        val = self._parse_sony_object_in_memory_from_9209(data)
+                        if val is not None:
+                            return val >= 0x8000
+                except socket.timeout:
+                    return False
+                except ConnectionError:
+                    raise
+                except Exception:
+                    pass
+
+                # 2. Fallback: standard GetDevicePropValue (0x1015) for 0xD215
+                try:
+                    resp, data = self._ptp_command_unlocked(
+                        _PTP_OP_GET_DEVICE_PROP_VALUE, [_PTP_PROP_SONY_OBJECT_IN_MEMORY], read_timeout=6.0
+                    )
+                    if resp == _PTP_RESP_OK and len(data) >= 2:
                         val = struct.unpack("<H", data[0:2])[0]
                         if val >= 0x8000:
                             return True
+                except socket.timeout:
+                    return False
+                except ConnectionError:
+                    raise
                 except Exception:
                     pass
             return False
 
     def download_ram_shot(self, dest_folder: Path) -> Path | None:
-        """Download the pending shot from Sony camera RAM (handle 0xFFFFC001) atomically."""
+        """
+        Download the pending shot from Sony camera RAM (handle 0xFFFFC001) atomically.
+        Retries gracefully on DeviceBusy (0x2019) while ZV-E10 finishes writing to RAM,
+        and uses a generous 60s WiFi read timeout for 24MP RAW (.ARW) transfers!
+        """
+        import time
+
         with self._lock:
             if not self.is_connected:
                 return None
-            resp_info, info_data = self._ptp_command_unlocked(_PTP_OP_GET_OBJECT_INFO, [_SONY_RAM_OBJECT_HANDLE])
+
+            # Wait up to ~2.0s if camera is still encoding the shot into RAM (DeviceBusy / not ready yet)
+            info_data = b""
+            resp_info = 0
+            for _ in range(8):
+                resp_info, info_data = self._ptp_command_unlocked(
+                    _PTP_OP_GET_OBJECT_INFO, [_SONY_RAM_OBJECT_HANDLE], read_timeout=12.0
+                )
+                if resp_info == _PTP_RESP_OK:
+                    break
+                if resp_info in (_PTP_RESP_DEVICE_BUSY, 0x2009):
+                    time.sleep(0.25)
+                    continue
+                return None
+            if resp_info != _PTP_RESP_OK:
+                return None
+
             fname = None
-            if resp_info == 0x2001 and len(info_data) >= 53:
+            if len(info_data) >= 53:
                 fname, _ = _parse_ptp_string(info_data, 52)
             if not fname:
                 fname = f"SONY_{uuid.uuid4().hex[:6]}.jpg"
@@ -765,11 +827,23 @@ class SonyPTPIPClient:
                 while (dest_folder / f"{stem}_{idx}{suf}").exists():
                     idx += 1
                 final_path = dest_folder / f"{stem}_{idx}{suf}"
-            resp_obj, obj_data = self._ptp_command_unlocked(
-                _PTP_OP_GET_OBJECT, [_SONY_RAM_OBJECT_HANDLE], read_timeout=30.0
-            )
-            if resp_obj != 0x2001 or not obj_data:
+
+            # Stream full RAW/JPEG over WiFi (60s timeout for 24MP+ .ARW over 2.4GHz WiFi)
+            resp_obj = 0
+            obj_data = b""
+            for _ in range(5):
+                resp_obj, obj_data = self._ptp_command_unlocked(
+                    _PTP_OP_GET_OBJECT, [_SONY_RAM_OBJECT_HANDLE], read_timeout=60.0
+                )
+                if resp_obj == _PTP_RESP_OK and obj_data:
+                    break
+                if resp_obj == _PTP_RESP_DEVICE_BUSY:
+                    time.sleep(0.3)
+                    continue
                 return None
+            if resp_obj != _PTP_RESP_OK or not obj_data:
+                return None
+
             part_path.write_bytes(obj_data)
             os.replace(part_path, final_path)
             return final_path
