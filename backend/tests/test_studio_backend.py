@@ -2956,6 +2956,38 @@ def test_phase48_canon_anti_busy_guard_and_tools_detection(tmp_path: Path) -> No
     client.post("/api/tether/stop")
 
 
+def test_directional_glow_streak_wysiwyg_resolution_parity() -> None:
+    from app.pipeline.color_tone import ColorToneStage
+
+    stage = ColorToneStage()
+    rec = EditRecipe()
+    rec.raw.profile = "neutral"
+    rec.raw.profileAmount = 0.0
+    rec.effects.glowStyle = "directional"
+    rec.effects.glowAmount = 60.0
+    rec.effects.glowRadius = 20.0
+    rec.effects.glowThreshold = 60.0
+    rec.effects.glowDirection = 0.0  # horizontal streak
+
+    # Render same synthetic bright spot at 2 different resolutions (600px preview vs 1200px export)
+    outs = []
+    for sz in (300, 600):
+        img = np.zeros((sz, sz, 3), dtype=np.float32)
+        c = sz // 2
+        r = max(4, sz // 30)
+        img[c - r : c + r, c - r : c + r] = 1.0
+        out = stage.run(img, rec, PipelineContext(metadata={"is_linear_raw": False}))
+        # Streak reaches far horizontally (20% away from center) with noticeable intensity
+        far_x = c + int(sz * 0.20)
+        assert float(out[c, far_x].mean()) > 0.04
+        # While staying tight vertically (20% below center is still near zero)
+        assert float(out[c + int(sz * 0.20), c].mean()) < 0.01
+        outs.append(float(out[c, far_x].mean()))
+
+    # Resolution-independent parity: 300px and 600px streak intensities match closely!
+    assert abs(outs[0] - outs[1]) < 0.05
+
+
 
 
 

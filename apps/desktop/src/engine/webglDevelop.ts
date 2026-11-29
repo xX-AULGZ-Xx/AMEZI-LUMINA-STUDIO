@@ -1508,9 +1508,10 @@ export class WebGLDevelopEngine {
     const uDir = gl.getUniformLocation(this.blurProg, "u_dir");
     gl.uniform1i(uSrc, 0);
 
+    const resScale = Math.max(bw, bh) / 512.0;
     let readTex = srcTex;
     for (let p = 0; p < passes; p++) {
-      const spread = (1.0 + radiusNorm * 3.8) * (1.0 + p * 0.75);
+      const spread = (1.0 + radiusNorm * 3.8) * (1.0 + p * 0.75) * resScale;
       // Horizontal -> fboBloomB
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomB);
       gl.activeTexture(gl.TEXTURE0);
@@ -1548,9 +1549,10 @@ export class WebGLDevelopEngine {
     const rad = (angleDeg * Math.PI) / 180.0;
     const ca = Math.cos(rad);
     const sa = -Math.sin(rad); // flip Y for WebGL FBO bottom-up coords
+    const resScale = Math.max(bw, bh) / 512.0;
     let readTex = srcTex;
     for (let p = 0; p < 4; p++) {
-      const spread = (2.0 + radiusNorm * 8.2) * (1.0 + p * 0.95);
+      const spread = (2.0 + radiusNorm * 8.2) * (1.0 + p * 0.95) * resScale;
       // Pass A -> fboBloomB along direction
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomB);
       gl.activeTexture(gl.TEXTURE0);

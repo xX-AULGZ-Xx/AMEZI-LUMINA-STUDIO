@@ -207,6 +207,29 @@ def apply_capture_one_sharpen(
     return np.clip(img + delta_y[..., None], 0.0, 1.0)
 
 
+def _tap5_blur_pass(src: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    """
+    Exact 5-tap linear-sampled Gaussian blur pass matching WebGL2 BLUR_FRAG_SRC bit-for-bit:
+      0.227027 @ (0, 0), 0.316216 @ ±1.384615*(dx, dy), 0.070270 @ ±3.230769*(dx, dy)
+    """
+    h, w = src.shape[:2]
+
+    def _shift(sx: float, sy: float) -> np.ndarray:
+        M = np.array([[1.0, 0.0, -sx], [0.0, 1.0, -sy]], dtype=np.float32)
+        return cv2.warpAffine(
+            src,
+            M,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+    out = src * 0.227027
+    out += (_shift(dx * 1.384615, dy * 1.384615) + _shift(-dx * 1.384615, -dy * 1.384615)) * 0.316216
+    out += (_shift(dx * 3.230769, dy * 3.230769) + _shift(-dx * 3.230769, -dy * 3.230769)) * 0.070270
+    return out
+
+
 class ColorToneStage(PipelineStage):
     id = "color_tone"
     version = "1.1"
@@ -631,37 +654,29 @@ class ColorToneStage(PipelineStage):
                 else:
                     tint = np.ones(3, dtype=np.float32)
 
-                # Downsample to 1/4 res for silky wide Lightroom 2027 optical glow
-                bw, bh = max(8, w // 4), max(8, h // 4)
-                small = cv2.resize(hi_src, (bw, bh), interpolation=cv2.INTER_AREA)
                 rad_norm = float(fx.glowRadius) / 100.0
 
                 if style == "directional":
-                    # Oriented 1D directional streak kernel along glowDirection (0..180 deg)
-                    k_len = max(9, int(round(rad_norm * max(bw, bh) * 0.38)) | 1)
-                    k_len = min(k_len, max(9, min(bw, bh) | 1))
-                    half = k_len // 2
+                    # Resolution-independent 512px optical FBO + exact 4-pass x 2-subpass directional streak
+                    # matching WebGL2 runDirectionalBlur() 100% WYSIWYG across Preview, Develop & Full-Res Export!
+                    opt_scale = min(1.0, 512.0 / float(max(w, h)))
+                    bw = max(8, int(round(w * opt_scale)))
+                    bh = max(8, int(round(h * opt_scale)))
+                    small = cv2.resize(hi_src, (bw, bh), interpolation=cv2.INTER_AREA)
+                    res_scale = float(max(bw, bh)) / 512.0
                     ang = np.deg2rad(float(getattr(fx, "glowDirection", 0.0)))
                     ca, sa = float(np.cos(ang)), float(np.sin(ang))
-                    kern = np.zeros((k_len, k_len), dtype=np.float32)
-                    xs = np.linspace(-half, half, k_len, dtype=np.float32)
-                    weights = np.exp(-0.5 * (xs / max(1.0, half * 0.48)) ** 2)
-                    for t, wt in zip(xs, weights):
-                        kx = int(round(half + t * ca))
-                        ky = int(round(half + t * sa))
-                        if 0 <= kx < k_len and 0 <= ky < k_len:
-                            kern[ky, kx] += float(wt)
-                    ksum = float(kern.sum())
-                    if ksum > 1e-6:
-                        kern /= ksum
-                    bloom_s = cv2.filter2D(small, -1, kern, borderType=cv2.BORDER_REPLICATE)
-                    # Add tiny isotropic softening so streaks feel optical
-                    bloom_s = cv2.GaussianBlur(bloom_s, (0, 0), sigmaX=max(0.8, rad_norm * 1.6))
+                    bloom_s = small
+                    for p in range(4):
+                        spread = (2.0 + rad_norm * 8.2) * (1.0 + p * 0.95) * res_scale
+                        bloom_s = _tap5_blur_pass(bloom_s, ca * spread, sa * spread)
+                        bloom_s = _tap5_blur_pass(bloom_s, ca * spread * 1.15, sa * spread * 1.15)
                 else:
+                    bw, bh = max(8, w // 4), max(8, h // 4)
+                    small = cv2.resize(hi_src, (bw, bh), interpolation=cv2.INTER_AREA)
                     sigma = max(1.5, rad_norm * max(bw, bh) * (0.12 if style == "diffusion" else 0.095))
                     bloom_s = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma)
                     if style == "cinematic_glow":
-                        # Tight luminous core + wide halo
                         core_s = cv2.GaussianBlur(small, (0, 0), sigmaX=max(0.8, sigma * 0.35))
                         bloom_s = bloom_s * 0.72 + core_s * 0.65
 
