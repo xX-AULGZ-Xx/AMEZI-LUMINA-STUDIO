@@ -1914,14 +1914,32 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/tether/cameras")
     def list_tether_cameras(customDccDir: str | None = Query(default=None)) -> dict[str, Any]:
         from app.core.camera_bridge import detect_connected_cameras, detect_digicamcontrol
+        from app.core.canon_edsdk import detect_canon_tools
         from app.core.wifi_tether import get_local_lan_ips
 
         return {
             "cameras": detect_connected_cameras(),
             "digicamcontrol": detect_digicamcontrol(custom_dir=customDccDir),
+            "canonTools": detect_canon_tools(data_dir),
             "lanIps": get_local_lan_ips(),
             "defaultFtpPort": 2121,
         }
+
+    @app.post("/api/tether/usb/pull")
+    def manual_pull_tether_usb() -> dict[str, Any]:
+        try:
+            return tether_manager.manual_pull_usb_shots()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tether/canon/launch-eos-utility")
+    def launch_canon_eos_utility_endpoint() -> dict[str, Any]:
+        from app.core.canon_edsdk import launch_eos_utility
+
+        try:
+            return launch_eos_utility(data_dir)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/tether/wifi-info")
     def get_tether_wifi_info(request: Request) -> dict[str, Any]:
@@ -2033,6 +2051,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         from app.core.wifi_tether import trigger_ccapi_capture
 
         st = tether_manager.status()
+        if st.get("sourceMode") == "canon_edsdk":
+            try:
+                return tether_manager.trigger_edsdk_capture()
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
         if st.get("sourceMode") == "wifi_ptpip":
             try:
                 return tether_manager.trigger_ptpip_capture()

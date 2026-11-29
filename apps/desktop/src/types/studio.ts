@@ -540,9 +540,17 @@ export type TetherSourceMode =
   | "folder"
   | "usb_wpd"
   | "digicamcontrol"
+  | "canon_edsdk"
   | "wifi_ftp"
   | "wifi_ccapi"
   | "wifi_ptpip";
+
+export interface CanonToolsInfo {
+  edsdkFound: boolean;
+  edsdkPath: string | null;
+  eosUtilityFound: boolean;
+  eosUtilityPath: string | null;
+}
 export type TetherCopyMode = "none" | "preset" | "last_shot" | "active_photo";
 export type TetherFileFilter = "all" | "raw_only" | "jpeg_only";
 
@@ -615,6 +623,8 @@ export interface TetherStatus {
   lastFile: string | null;
   lastShot?: TetherShotSummary | null;
   recentShots?: TetherShotSummary[];
+  wpdAutoPoll?: boolean;
+  edsdkConnected?: boolean;
   wifiInfo?: TetherWifiInfo;
 }
 

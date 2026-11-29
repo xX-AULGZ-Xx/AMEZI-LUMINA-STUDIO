@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.core.camera_bridge import pull_new_wpd_shots, snapshot_wpd_existing_names
+from app.core.canon_edsdk import CanonEDSDKSession, detect_canon_tools, is_canon_camera_name
 from app.core.raw_loader import is_raw_file, is_supported_image
 from app.core.recipe import EditRecipe
 from app.core.wifi_tether import (
@@ -21,7 +22,7 @@ from app.core.wifi_tether import (
 )
 from app.db.catalog import CatalogDB
 
-TetherSourceMode = Literal["folder", "usb_wpd", "digicamcontrol", "wifi_ftp", "wifi_ccapi", "wifi_ptpip"]
+TetherSourceMode = Literal["folder", "usb_wpd", "digicamcontrol", "canon_edsdk", "wifi_ftp", "wifi_ccapi", "wifi_ptpip"]
 TetherCopyMode = Literal["none", "preset", "last_shot", "active_photo"]
 TetherFileFilter = Literal["all", "raw_only", "jpeg_only"]
 
@@ -80,6 +81,8 @@ class TetherManager:
         self._seen_ccapi_urls: set[str] = set()
         self._seen_ptpip_handles: set[int] = set()
         self._ptpip_client: SonyPTPIPClient | None = None
+        self._edsdk_session: CanonEDSDKSession | None = None
+        self._wpd_auto_poll: bool = True
         self._ftp_server: StudioFTPServer | None = None
         self._ftp_port: int = 2121
         self._ftp_user: str | None = None
@@ -135,6 +138,8 @@ class TetherManager:
             "lastFile": self._last_file,
             "lastShot": self._last_shot,
             "recentShots": list(self._recent_shots),
+            "wpdAutoPoll": self._wpd_auto_poll,
+            "edsdkConnected": bool(self._edsdk_session and self._edsdk_session.connected),
             "wifiInfo": {
                 "lanIps": get_local_lan_ips(),
                 "ftpActive": bool(self._ftp_server and self._ftp_server.active),
@@ -248,7 +253,7 @@ class TetherManager:
         ptpip_port: int = 15740,
     ) -> dict[str, Any]:
         p = Path(folder).expanduser()
-        if source_mode in ("usb_wpd", "digicamcontrol", "wifi_ftp", "wifi_ccapi", "wifi_ptpip"):
+        if source_mode in ("usb_wpd", "digicamcontrol", "canon_edsdk", "wifi_ftp", "wifi_ccapi", "wifi_ptpip"):
             p.mkdir(parents=True, exist_ok=True)
         if not p.exists() or not p.is_dir():
             raise ValueError(f"Watched folder does not exist: {folder}")
@@ -256,9 +261,11 @@ class TetherManager:
         await self.stop()
         self._loop = asyncio.get_running_loop()
         self._folder = p.resolve()
-        valid_modes = ("folder", "usb_wpd", "digicamcontrol", "wifi_ftp", "wifi_ccapi", "wifi_ptpip")
+        valid_modes = ("folder", "usb_wpd", "digicamcontrol", "canon_edsdk", "wifi_ftp", "wifi_ccapi", "wifi_ptpip")
         self._source_mode = source_mode if source_mode in valid_modes else "folder"
         self._camera_name = (camera_name or "").strip() or None
+        # Phase 48 Anti-BUSY Guard: Never auto-poll WPD on Canon EOS DSLRs (locks shutter with BUSY!)
+        self._wpd_auto_poll = not (self._source_mode == "usb_wpd" and is_canon_camera_name(self._camera_name))
         self._ftp_port = int(ftp_port) if ftp_port is not None else 2121
         self._ftp_user = (ftp_user or "").strip() or None
         self._ccapi_ip = (ccapi_ip or "").strip() or None
@@ -268,7 +275,19 @@ class TetherManager:
         self._seen_ccapi_urls = set()
         self._seen_ptpip_handles = set()
 
-        if self._source_mode == "wifi_ftp":
+        if self._source_mode == "canon_edsdk":
+            tools = detect_canon_tools(self.catalog.cache_dir.parent)
+            if not tools.get("edsdkFound") or not tools.get("edsdkPath"):
+                raise ValueError(
+                    "Canon EDSDK.dll not found. Install Canon EOS Utility or digiCamControl, "
+                    "or copy 64-bit EDSDK.dll into ~/.amezi_lumina/sdk/"
+                )
+            sess = CanonEDSDKSession(str(tools["edsdkPath"]), self._folder)
+            info = sess.start()
+            self._edsdk_session = sess
+            if not self._camera_name:
+                self._camera_name = info.get("cameraName") or "Canon EOS (EDSDK Direct)"
+        elif self._source_mode == "wifi_ftp":
             self._ftp_server = StudioFTPServer(
                 dest_folder=self._folder,
                 port=self._ftp_port,
@@ -333,7 +352,7 @@ class TetherManager:
         if not import_existing:
             for child in self._iter_folder_images(self._folder):
                 self._seen_files.add(str(child.resolve()))
-            if self._source_mode == "usb_wpd" and self._camera_name:
+            if self._source_mode == "usb_wpd" and self._camera_name and self._wpd_auto_poll:
                 self._seen_wpd_names = snapshot_wpd_existing_names(self._camera_name)
             elif self._source_mode == "wifi_ccapi" and self._ccapi_ip:
                 self._seen_ccapi_urls = snapshot_ccapi_urls(self._ccapi_ip, self._ccapi_port)
@@ -383,6 +402,19 @@ class TetherManager:
             raise RuntimeError("Sony WiFi PTP/IP camera is not connected")
         return self._ptpip_client.trigger_sony_shutter()
 
+    def trigger_edsdk_capture(self) -> dict[str, Any]:
+        if self._edsdk_session is None or not self._edsdk_session.connected:
+            raise RuntimeError("Canon EDSDK camera is not connected")
+        return self._edsdk_session.trigger_shutter()
+
+    def manual_pull_usb_shots(self) -> dict[str, Any]:
+        if not self._active or self._folder is None:
+            raise RuntimeError("Tether session is not active")
+        if not self._camera_name:
+            raise RuntimeError("No USB camera selected")
+        pulled = pull_new_wpd_shots(self._camera_name, self._folder, self._seen_wpd_names)
+        return {"ok": True, "pulled": len(pulled), "files": [p.name for p in pulled]}
+
     async def stop(self) -> dict[str, Any]:
         self._active = False
         self._paused = False
@@ -396,6 +428,9 @@ class TetherManager:
         if self._ptpip_client is not None:
             self._ptpip_client.close()
             self._ptpip_client = None
+        if self._edsdk_session is not None:
+            self._edsdk_session.stop()
+            self._edsdk_session = None
         await self._broadcast({"type": "status", "status": self.status()})
         return self.status()
 
@@ -407,8 +442,8 @@ class TetherManager:
                     self._stop_evt.wait(0.35)
                     continue
 
-                # If Direct USB WPD/MTP or Canon CCAPI WiFi mode is active, pull any new camera shots every ~1.4s
-                if self._source_mode == "usb_wpd" and self._camera_name:
+                # If Direct USB WPD/MTP (non-Canon, where auto-poll does not lock shutter) is active
+                if self._source_mode == "usb_wpd" and self._camera_name and self._wpd_auto_poll:
                     wpd_poll_counter += 1
                     if wpd_poll_counter >= 4:
                         wpd_poll_counter = 0

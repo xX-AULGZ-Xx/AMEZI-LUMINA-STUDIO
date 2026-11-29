@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Camera,
+  Download,
   ExternalLink,
   Pause,
   Play,
@@ -28,6 +29,7 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
   onOpenSettings,
 }) => {
   const [capturing, setCapturing] = useState(false);
+  const [pullingUsb, setPullingUsb] = useState(false);
   const [captureErr, setCaptureErr] = useState<string | null>(null);
   const [camProps, setCamProps] = useState<Record<string, string>>({});
 
@@ -52,6 +54,7 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
 
   const canRemoteCapture =
     status.sourceMode === "digicamcontrol" ||
+    status.sourceMode === "canon_edsdk" ||
     status.sourceMode === "wifi_ccapi" ||
     status.sourceMode === "wifi_ptpip";
 
@@ -136,6 +139,21 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
         {status.cameraName && (
           <span style={{ color: "var(--text-1)", fontWeight: 600 }}>{status.cameraName}</span>
         )}
+        {status.sourceMode === "canon_edsdk" && status.edsdkConnected && (
+          <span
+            style={{
+              padding: "1px 6px",
+              borderRadius: 4,
+              background: "rgba(52,211,153,0.18)",
+              border: "1px solid rgba(52,211,153,0.45)",
+              color: "#34d399",
+              fontSize: 10,
+              fontWeight: 700,
+            }}
+          >
+            EOS EDSDK
+          </span>
+        )}
         {status.sourceMode === "wifi_ptpip" && status.wifiInfo?.sdioReady && (
           <span
             style={{
@@ -180,8 +198,29 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
         {captureErr && <span style={{ color: "#f87171" }}>{captureErr}</span>}
       </div>
 
-      {/* Right: Remote Capture (digiCamControl / Canon CCAPI WiFi) + Quick Controls */}
+      {/* Right: Remote Capture / Manual USB Pull + Quick Controls */}
       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        {status.sourceMode === "usb_wpd" && status.wpdAutoPoll === false && (
+          <button
+            className="btn btn-primary"
+            style={{ padding: "3px 9px", fontSize: 11 }}
+            disabled={pullingUsb || isPaused}
+            onClick={async () => {
+              setPullingUsb(true);
+              try {
+                await studioApi.pullUsbTetherShots();
+              } catch (e) {
+                setCaptureErr(String(e));
+                window.setTimeout(() => setCaptureErr(null), 4000);
+              } finally {
+                setPullingUsb(false);
+              }
+            }}
+            title="Pull newly shot photos from Canon USB camera (Anti-BUSY safe mode)"
+          >
+            <Download size={12} /> {pullingUsb ? "Pulling..." : "Pull USB"}
+          </button>
+        )}
         {canRemoteCapture && (
           <>
             {status.sourceMode === "digicamcontrol" && camProps.iso && (

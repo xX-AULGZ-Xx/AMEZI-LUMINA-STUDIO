@@ -986,11 +986,22 @@ export const studioApi = {
     req<{
       cameras: import("../types/studio").ConnectedCamera[];
       digicamcontrol: import("../types/studio").DigiCamControlInfo;
+      canonTools?: import("../types/studio").CanonToolsInfo;
       lanIps?: string[];
       defaultFtpPort?: number;
     }>(
       `/api/tether/cameras${customDccDir ? `?customDccDir=${encodeURIComponent(customDccDir)}` : ""}`
     ),
+
+  pullUsbTetherShots: () =>
+    req<{ ok: boolean; pulled: number; files: string[] }>("/api/tether/usb/pull", {
+      method: "POST",
+    }),
+
+  launchCanonEosUtility: () =>
+    req<{ ok: boolean; path: string }>("/api/tether/canon/launch-eos-utility", {
+      method: "POST",
+    }),
 
   getTetherWifiInfo: () =>
     req<{

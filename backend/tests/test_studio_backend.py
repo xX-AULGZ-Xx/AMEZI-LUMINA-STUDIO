@@ -2913,6 +2913,49 @@ def test_phase47_sony_sdio_persistent_ptpip_handshake_and_ram_download(tmp_path:
         t.join(timeout=2.0)
 
 
+def test_phase48_canon_anti_busy_guard_and_tools_detection(tmp_path: Path) -> None:
+    watch_dir = tmp_path / "canon_5d2_shoot"
+    watch_dir.mkdir()
+    app = create_app(data_dir=tmp_path / "data_p48")
+    client = TestClient(app)
+
+    # 1. /api/tether/cameras returns canonTools structure safely
+    cam_res = client.get("/api/tether/cameras")
+    assert cam_res.status_code == 200
+    ct = cam_res.json()["canonTools"]
+    assert "edsdkFound" in ct and "eosUtilityFound" in ct
+
+    # 2. Canon EOS 5D Mark II in usb_wpd mode automatically disables WPD auto-poll (Anti-BUSY!)
+    st_canon = client.post(
+        "/api/tether/start",
+        json={
+            "folder": str(watch_dir),
+            "sourceMode": "usb_wpd",
+            "cameraName": "Canon EOS 5D Mark II",
+        },
+    )
+    assert st_canon.status_code == 200
+    assert st_canon.json()["wpdAutoPoll"] is False
+
+    # 3. Manual USB Pull endpoint responds cleanly without crashing
+    pull_res = client.post("/api/tether/usb/pull")
+    assert pull_res.status_code == 200
+    assert pull_res.json()["ok"] is True
+
+    # 4. Non-Canon USB camera keeps wpdAutoPoll=True
+    st_sony = client.post(
+        "/api/tether/start",
+        json={
+            "folder": str(watch_dir),
+            "sourceMode": "usb_wpd",
+            "cameraName": "Sony ZV-E10",
+        },
+    )
+    assert st_sony.status_code == 200
+    assert st_sony.json()["wpdAutoPoll"] is True
+    client.post("/api/tether/stop")
+
+
 
 
 

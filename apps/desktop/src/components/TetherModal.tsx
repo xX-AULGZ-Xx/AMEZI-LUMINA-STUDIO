@@ -17,6 +17,7 @@ import {
 import { studioApi } from "../api/client";
 import { useStudioStore } from "../stores/studioStore";
 import type {
+  CanonToolsInfo,
   ConnectedCamera,
   DigiCamControlInfo,
   DiscoveredWifiCamera,
@@ -101,6 +102,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
   const [cameras, setCameras] = useState<ConnectedCamera[]>([]);
   const [selectedCamera, setSelectedCamera] = useState<string>("");
   const [dccInfo, setDccInfo] = useState<DigiCamControlInfo | null>(null);
+  const [canonTools, setCanonTools] = useState<CanonToolsInfo | null>(null);
   const [scanning, setScanning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -140,6 +142,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
       ]);
       setCameras(res.cameras);
       setDccInfo(res.digicamcontrol);
+      if (res.canonTools) setCanonTools(res.canonTools);
       if (wifi?.lanIps) setLanIps(wifi.lanIps);
       else if (res.lanIps) setLanIps(res.lanIps);
       if (wifi?.uploadUrl) setWifiUploadUrl(wifi.uploadUrl);
@@ -197,7 +200,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
         folder: prefs.folder.trim(),
         sourceMode: prefs.sourceMode,
         cameraName:
-          prefs.sourceMode === "usb_wpd"
+          prefs.sourceMode === "usb_wpd" || prefs.sourceMode === "canon_edsdk"
             ? selectedCamera || cameras[0]?.name || null
             : prefs.sourceMode === "digicamcontrol"
               ? selectedCamera || "digiCamControl Camera"
@@ -659,8 +662,10 @@ export const TetherModal: React.FC<TetherModalProps> = ({
             </div>
           )}
 
-          {/* Camera Detection Box (USB Direct or digiCamControl) */}
-          {(prefs.sourceMode === "usb_wpd" || prefs.sourceMode === "digicamcontrol") && (
+          {/* Camera Detection Box (USB Direct, Canon EDSDK, or digiCamControl) */}
+          {(prefs.sourceMode === "usb_wpd" ||
+            prefs.sourceMode === "canon_edsdk" ||
+            prefs.sourceMode === "digicamcontrol") && (
             <div
               style={{
                 padding: 10,
@@ -674,9 +679,9 @@ export const TetherModal: React.FC<TetherModalProps> = ({
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)" }}>
-                  {prefs.sourceMode === "usb_wpd"
-                    ? "Connected USB Cameras (Canon / Sony / Nikon / Fuji)"
-                    : "digiCamControl Remote Shutter & ISO/F/Shutter Bridge"}
+                  {prefs.sourceMode === "digicamcontrol"
+                    ? "digiCamControl Remote Shutter & ISO/F/Shutter Bridge"
+                    : "Connected USB Cameras (Canon / Sony / Nikon / Fuji)"}
                 </span>
                 <button
                   className="btn"
@@ -688,26 +693,102 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                 </button>
               </div>
 
-              {prefs.sourceMode === "usb_wpd" ? (
-                cameras.length > 0 ? (
-                  <select
-                    className="zoom-select"
-                    style={{ width: "100%", padding: "6px 8px" }}
-                    value={selectedCamera || cameras[0].name}
-                    onChange={(e) => setSelectedCamera(e.target.value)}
-                  >
-                    {cameras.map((cam) => (
-                      <option key={cam.id} value={cam.name}>
-                        {cam.brand} — {cam.name} ({cam.connection.toUpperCase()})
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.5 }}>
-                    No USB camera detected yet. Connect your camera via USB (MTP/PTP mode) and click{" "}
-                    <b>Refresh</b> — or switch to <b>Watched Folder</b> if using EOS Utility / Sony Imaging Edge.
-                  </div>
-                )
+              {prefs.sourceMode !== "digicamcontrol" ? (
+                <>
+                  {cameras.length > 0 ? (
+                    <select
+                      className="zoom-select"
+                      style={{ width: "100%", padding: "6px 8px" }}
+                      value={selectedCamera || cameras[0].name}
+                      onChange={(e) => setSelectedCamera(e.target.value)}
+                    >
+                      {cameras.map((cam) => (
+                        <option key={cam.id} value={cam.name}>
+                          {cam.brand} — {cam.name} ({cam.connection.toUpperCase()})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.5 }}>
+                      No USB camera detected yet. Connect your camera via USB and click <b>Refresh</b>.
+                    </div>
+                  )}
+
+                  {/* Canon EOS Anti-BUSY Notice & EDSDK / EOS Utility 1-Click Switcher */}
+                  {(selectedCamera || cameras[0]?.name || "").toLowerCase().match(/canon|eos|5d|6d/) && (
+                    <div
+                      style={{
+                        padding: "7px 9px",
+                        borderRadius: 6,
+                        background:
+                          prefs.sourceMode === "canon_edsdk"
+                            ? "rgba(52,211,153,0.10)"
+                            : "rgba(251,191,36,0.10)",
+                        border:
+                          prefs.sourceMode === "canon_edsdk"
+                            ? "1px solid rgba(52,211,153,0.35)"
+                            : "1px solid rgba(251,191,36,0.35)",
+                        fontSize: 11,
+                        lineHeight: 1.5,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      {canonTools?.edsdkFound ? (
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ color: "#34d399" }}>
+                            ✓ พบ <b>Canon EDSDK.dll</b> — โหมด Direct ไม่ขึ้น BUSY + กดถ่ายจากกล้องหรือ F12 ได้ทันที
+                          </span>
+                          <button
+                            type="button"
+                            className={`btn ${prefs.sourceMode === "canon_edsdk" ? "btn-primary" : ""}`}
+                            style={{ padding: "2px 8px", fontSize: 10.5, flexShrink: 0 }}
+                            onClick={() =>
+                              updatePref("sourceMode", prefs.sourceMode === "canon_edsdk" ? "usb_wpd" : "canon_edsdk")
+                            }
+                          >
+                            {prefs.sourceMode === "canon_edsdk" ? "EDSDK Active ✓" : "Use EDSDK Direct"}
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div style={{ color: "#fbbf24" }}>
+                            <b>Canon EOS Anti-BUSY Protection:</b> ระบบหยุดการสแกน WPD อัตโนมัติไว้เพื่อไม่ให้ 5D2 ขึ้น <b>BUSY</b> ล็อกชัตเตอร์ — คุณกดถ่ายบนกล้องได้ปกติ แล้วกดปุ่ม <b>Pull USB</b> บนแถบด้านบนเพื่อดึงภาพ หรือติดตั้ง <b>Canon EOS Utility / digiCamControl</b> เพื่อให้ภาพ .CR2 เด้งเข้าอัตโนมัติทุกช็อต
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {canonTools?.eosUtilityFound && (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ padding: "3px 8px", fontSize: 10.5 }}
+                                onClick={async () => {
+                                  try {
+                                    await studioApi.launchCanonEosUtility();
+                                    updatePref("sourceMode", "folder");
+                                  } catch (e) {
+                                    setErr(String(e));
+                                  }
+                                }}
+                              >
+                                Launch EOS Utility → Folder Mode
+                              </button>
+                            )}
+                            <a
+                              className="btn"
+                              style={{ padding: "3px 8px", fontSize: 10.5, textDecoration: "none" }}
+                              href={dccInfo?.downloadUrl || "https://digicamcontrol.com/download"}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              Download digiCamControl (ฟรี + มี EDSDK)
+                            </a>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </>
               ) : (
                 <div style={{ fontSize: 11.5, lineHeight: 1.5 }}>
                   {dccInfo?.installed ? (
