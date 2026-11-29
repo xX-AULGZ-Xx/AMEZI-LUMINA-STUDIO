@@ -536,13 +536,117 @@ export interface CatalogItem {
   clientNote?: string;
 }
 
+export type TetherSourceMode =
+  | "folder"
+  | "usb_wpd"
+  | "digicamcontrol"
+  | "wifi_ftp"
+  | "wifi_ccapi"
+  | "wifi_ptpip";
+export type TetherCopyMode = "none" | "preset" | "last_shot" | "active_photo";
+export type TetherFileFilter = "all" | "raw_only" | "jpeg_only";
+
+export interface DiscoveredWifiCamera {
+  ip: string;
+  port: number;
+  brand: string;
+  name: string;
+  protocol: "wifi_ptpip" | "wifi_ccapi";
+  source: string;
+}
+
+export interface TetherWifiInfo {
+  lanIps: string[];
+  ftpActive: boolean;
+  ftpPort: number;
+  ftpUser: string;
+  ftpFilesReceived: number;
+  ccapiIp: string | null;
+  ccapiPort: number;
+  ptpipIp?: string | null;
+  ptpipPort?: number;
+}
+
+export interface ConnectedCamera {
+  id: string;
+  name: string;
+  brand: string;
+  connection: "wpd" | "image";
+  instanceId: string;
+}
+
+export interface DigiCamControlInfo {
+  installed: boolean;
+  cmdPath: string | null;
+  remoteCmdPath: string | null;
+  downloadUrl: string;
+}
+
+export interface TetherShotSummary {
+  id: string;
+  fileName: string;
+  cameraModel?: string | null;
+  lensModel?: string | null;
+  iso?: number | null;
+  shutter?: string | null;
+  aperture?: number | null;
+  focalLength?: number | null;
+  width?: number;
+  height?: number;
+  importedAt?: string;
+}
+
 export interface TetherStatus {
   active: boolean;
+  paused?: boolean;
+  sourceMode?: TetherSourceMode;
+  cameraName?: string | null;
   folder: string | null;
+  sessionName?: string | null;
+  collectionId?: string | null;
+  copyMode?: TetherCopyMode;
   presetId: string | null;
+  activeSourceId?: string | null;
+  fileFilter?: TetherFileFilter;
+  includeSubfolders?: boolean;
   autoJump: boolean;
   importedCount: number;
   lastFile: string | null;
+  lastShot?: TetherShotSummary | null;
+  recentShots?: TetherShotSummary[];
+  wifiInfo?: TetherWifiInfo;
+}
+
+export interface TetherStartOptions {
+  folder: string;
+  sourceMode?: TetherSourceMode;
+  cameraName?: string | null;
+  sessionName?: string | null;
+  autoCollection?: boolean;
+  copyMode?: TetherCopyMode;
+  presetId?: string | null;
+  activeSourceId?: string | null;
+  fileFilter?: TetherFileFilter;
+  includeSubfolders?: boolean;
+  autoJump?: boolean;
+  importExisting?: boolean;
+  ftpPort?: number;
+  ftpUser?: string | null;
+  ftpPass?: string | null;
+  ccapiIp?: string | null;
+  ccapiPort?: number;
+  ptpipIp?: string | null;
+  ptpipPort?: number;
+}
+
+export interface TetherConfigPatch {
+  paused?: boolean;
+  autoJump?: boolean;
+  copyMode?: TetherCopyMode;
+  presetId?: string | null;
+  activeSourceId?: string | null;
+  fileFilter?: TetherFileFilter;
+  includeSubfolders?: boolean;
 }
 
 export interface ProofingGallery {

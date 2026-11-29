@@ -1098,20 +1098,7 @@ export const DevelopView: React.FC = () => {
     zoomPan.zoomOut,
   ]);
 
-  // Phase 23: Live Tethering WS Auto-Jump in Develop View
-  useEffect(() => {
-    const ws = studioApi.connectTetherSocket((msg) => {
-      if (msg.type === "new_shot" && msg.item && typeof msg.item === "object") {
-        const shot = msg.item as { id?: string };
-        void useStudioStore.getState().refreshCatalog().then(() => {
-          if (msg.autoJump && shot.id) {
-            setActiveId(shot.id);
-          }
-        });
-      }
-    });
-    return () => ws.close();
-  }, [setActiveId]);
+  // Live Tethering WS Auto-Jump is now managed globally in App.tsx (Phase 44)
 
   const histTimerRef = useRef<number | null>(null);
   const hadMasksRef = useRef<boolean>(false);

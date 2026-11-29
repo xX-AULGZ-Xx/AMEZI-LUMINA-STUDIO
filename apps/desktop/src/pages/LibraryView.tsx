@@ -13,7 +13,6 @@ import {
   LayoutGrid,
   Maximize2,
   Plus,
-  Radio,
   RefreshCw,
   Search,
   Share2,
@@ -100,21 +99,7 @@ export const LibraryView: React.FC = () => {
   const [cullFilter, setCullFilter] = useState<"all" | "sharp" | "soft" | "blink" | "best_burst">("all");
   const [cullNotice, setCullNotice] = useState<string | null>(null);
 
-  // Phase 23: Live Tethering & Client Proofing Gallery state
-  const [tetherModalOpen, setTetherModalOpen] = useState(false);
-  const [tetherFolder, setTetherFolder] = useState("C:\\Users\\Administrator\\Pictures\\Tether");
-  const [tetherPresetId, setTetherPresetId] = useState<string>("");
-  const [tetherAutoJump, setTetherAutoJump] = useState(true);
-  const [tetherStatus, setTetherStatus] = useState<{
-    active: boolean;
-    folder: string | null;
-    presetId: string | null;
-    autoJump: boolean;
-    importedCount: number;
-    lastFile: string | null;
-  }>({ active: false, folder: null, presetId: null, autoJump: true, importedCount: 0, lastFile: null });
-  const [tetherError, setTetherError] = useState<string | null>(null);
-
+  // Phase 23: Client Proofing Gallery state
   const [galleryModalOpen, setGalleryModalOpen] = useState(false);
   const [galleryTitle, setGalleryTitle] = useState("Client Proofing Gallery");
   const [galleryPin, setGalleryPin] = useState("");
@@ -126,22 +111,7 @@ export const LibraryView: React.FC = () => {
 
   useEffect(() => {
     studioApi.getFsRoots().then((r) => setLocalDrives(r.drives)).catch(() => {});
-    studioApi.getTetherStatus().then(setTetherStatus).catch(() => {});
-    const ws = studioApi.connectTetherSocket((msg) => {
-      if (msg.status && typeof msg.status === "object") {
-        setTetherStatus(msg.status as typeof tetherStatus);
-      }
-      if (msg.type === "new_shot" && msg.item && typeof msg.item === "object") {
-        const shot = msg.item as { id?: string };
-        void refreshCatalog().then(() => {
-          if (msg.autoJump && shot.id) {
-            setActiveId(shot.id);
-          }
-        });
-      }
-    });
-    return () => ws.close();
-  }, [refreshCatalog, setActiveId]);
+  }, []);
 
   useEffect(() => {
     if (!galleryModalOpen) return;
@@ -761,14 +731,6 @@ export const LibraryView: React.FC = () => {
                 {cullNotice}
               </span>
             )}
-            <button
-              className={`btn ${tetherStatus.active ? "btn-primary" : ""}`}
-              style={{ padding: "3px 7px", fontSize: 11 }}
-              onClick={() => setTetherModalOpen(true)}
-              title="Live Tethering — Watch camera folder for instant auto-import"
-            >
-              <Radio size={12} /> {tetherStatus.active ? `Tether (${tetherStatus.importedCount})` : "Tether"}
-            </button>
             <button
               className="btn"
               style={{ padding: "3px 7px", fontSize: 11 }}
@@ -1554,107 +1516,6 @@ export const LibraryView: React.FC = () => {
                     ? "Delete from Disk"
                     : "Remove from Catalog"}
               </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Phase 23: Live Tethering (Watched Folder) Modal */}
-      {tetherModalOpen && (
-        <div className="modal-backdrop" onClick={() => setTetherModalOpen(false)}>
-          <div className="modal-card" style={{ width: 440, gap: 10 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h3 style={{ margin: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 6 }}>
-                <Radio size={15} color={tetherStatus.active ? "#34d399" : "var(--accent)"} />
-                Live Tethering (Watched Folder)
-              </h3>
-              <button className="btn" style={{ padding: 4 }} onClick={() => setTetherModalOpen(false)}>
-                <X size={14} />
-              </button>
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-2)" }}>
-              Point to the folder where Sony Imaging Edge, Canon EOS Utility, Nikon NX Tether, or Fujifilm X Acquire saves shots.
-            </div>
-            <div>
-              <label className="label-sm">Watched Folder Path</label>
-              <input
-                className="input"
-                value={tetherFolder}
-                onChange={(e) => setTetherFolder(e.target.value)}
-                placeholder="C:\Users\...\Pictures\Tether"
-              />
-            </div>
-            <div>
-              <label className="label-sm">Auto-Apply Studio Preset (Optional)</label>
-              <select
-                className="select"
-                value={tetherPresetId}
-                onChange={(e) => setTetherPresetId(e.target.value)}
-              >
-                <option value="">None (As Shot)</option>
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    [{p.category}] {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={tetherAutoJump}
-                onChange={(e) => setTetherAutoJump(e.target.checked)}
-              />
-              Auto-jump to latest incoming shot immediately
-            </label>
-            {tetherStatus.active && (
-              <div
-                style={{
-                  padding: "7px 10px",
-                  borderRadius: 6,
-                  background: "rgba(16,185,129,0.12)",
-                  border: "1px solid rgba(16,185,129,0.35)",
-                  fontSize: 11.5,
-                  color: "#34d399",
-                }}
-              >
-                Live Watching: {tetherStatus.folder} · {tetherStatus.importedCount} shots imported
-                {tetherStatus.lastFile ? ` (Last: ${tetherStatus.lastFile})` : ""}
-              </div>
-            )}
-            {tetherError && <div style={{ fontSize: 11.5, color: "#f87171" }}>{tetherError}</div>}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              {tetherStatus.active ? (
-                <button
-                  className="btn"
-                  style={{ color: "#f87171" }}
-                  onClick={async () => {
-                    const st = await studioApi.stopTether();
-                    setTetherStatus(st);
-                  }}
-                >
-                  Stop Tethering
-                </button>
-              ) : (
-                <button
-                  className="btn btn-primary"
-                  onClick={async () => {
-                    setTetherError(null);
-                    try {
-                      const st = await studioApi.startTether(
-                        tetherFolder,
-                        tetherPresetId || null,
-                        tetherAutoJump
-                      );
-                      setTetherStatus(st);
-                    } catch (err) {
-                      setTetherError(String(err));
-                    }
-                  }}
-                >
-                  Start Live Tether
-                </button>
-              )}
             </div>
           </div>
         </div>

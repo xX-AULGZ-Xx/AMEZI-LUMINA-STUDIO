@@ -981,39 +981,98 @@ export const studioApi = {
     return ws;
   },
 
-  // --- Phase 23: Live Tethering & Client Proofing Galleries ---
-  getTetherStatus: () =>
+  // --- Phase 44: Pro Live Tethering Studio + Hybrid Direct Camera Bridge ---
+  listTetherCameras: (customDccDir?: string) =>
     req<{
-      active: boolean;
-      folder: string | null;
-      presetId: string | null;
-      autoJump: boolean;
-      importedCount: number;
-      lastFile: string | null;
-    }>("/api/tether/status"),
+      cameras: import("../types/studio").ConnectedCamera[];
+      digicamcontrol: import("../types/studio").DigiCamControlInfo;
+      lanIps?: string[];
+      defaultFtpPort?: number;
+    }>(
+      `/api/tether/cameras${customDccDir ? `?customDccDir=${encodeURIComponent(customDccDir)}` : ""}`
+    ),
 
-  startTether: (folder: string, presetId: string | null, autoJump = true) =>
+  getTetherWifiInfo: () =>
     req<{
-      active: boolean;
-      folder: string | null;
-      presetId: string | null;
-      autoJump: boolean;
-      importedCount: number;
-      lastFile: string | null;
-    }>("/api/tether/start", {
+      lanIps: string[];
+      defaultFtpPort: number;
+      uploadUrl: string;
+      monitorUrl: string;
+    }>("/api/tether/wifi-info"),
+
+  discoverWifiCameras: () =>
+    req<{
+      cameras: import("../types/studio").DiscoveredWifiCamera[];
+      lanIps: string[];
+      defaultFtpPort: number;
+    }>("/api/tether/wifi/discover"),
+
+  probePtpipCamera: (ip: string, port = 15740) =>
+    req<{
+      connected: boolean;
+      ip: string;
+      port: number;
+      model: string;
+      manufacturer: string;
+      friendlyName: string;
+    }>("/api/tether/ptpip/probe", {
       method: "POST",
-      body: JSON.stringify({ folder, presetId, autoJump }),
+      body: JSON.stringify({ ip, port }),
     }),
 
-  stopTether: () =>
+  probeCanonCcapi: (ip: string, port = 8080) =>
     req<{
-      active: boolean;
-      folder: string | null;
-      presetId: string | null;
-      autoJump: boolean;
-      importedCount: number;
-      lastFile: string | null;
-    }>("/api/tether/stop", { method: "POST" }),
+      connected: boolean;
+      ip: string;
+      port: number;
+      model: string;
+      firmware?: string;
+      versions?: string[];
+    }>("/api/tether/ccapi/probe", {
+      method: "POST",
+      body: JSON.stringify({ ip, port }),
+    }),
+
+  tetherUploadUrl: () => {
+    const base = API_BASE || window.location.origin;
+    return `${base}/tether-upload`;
+  },
+
+  getTetherStatus: () => req<import("../types/studio").TetherStatus>("/api/tether/status"),
+
+  startTether: (options: import("../types/studio").TetherStartOptions) =>
+    req<import("../types/studio").TetherStatus>("/api/tether/start", {
+      method: "POST",
+      body: JSON.stringify(options),
+    }),
+
+  updateTetherConfig: (patch: import("../types/studio").TetherConfigPatch) =>
+    req<import("../types/studio").TetherStatus>("/api/tether/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+
+  triggerTetherCapture: (folder?: string) =>
+    req<{ ok: boolean; engine: string; output: string }>("/api/tether/capture", {
+      method: "POST",
+      body: JSON.stringify(folder ? { folder } : {}),
+    }),
+
+  getTetherCameraProps: () =>
+    req<{ connected: boolean; props: Record<string, string> }>("/api/tether/camera-props"),
+
+  setTetherCameraProp: (prop: string, value: string) =>
+    req<{ ok: boolean; prop: string; value: string; output: string }>("/api/tether/camera-props", {
+      method: "POST",
+      body: JSON.stringify({ prop, value }),
+    }),
+
+  stopTether: () => req<import("../types/studio").TetherStatus>("/api/tether/stop", { method: "POST" }),
+
+  tetherMonitorUrl: () => {
+    const base = API_BASE || window.location.origin;
+    return `${base}/tether-monitor`;
+  },
 
   connectTetherSocket: (onMessage: (msg: Record<string, unknown>) => void): WebSocket => {
     const ws = new WebSocket(wsUrl("/ws/tether"));

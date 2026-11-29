@@ -1,8 +1,14 @@
-# AMEZI Lumina Studio (v2.3.0)
+# AMEZI Lumina Studio (v2.4.0)
 
-**AMEZI Lumina Studio** is a 100% offline, zero-credit desktop RAW photo management, color grading, and local GPU AI portrait & outdoor retouching studio — combining **Adobe Lightroom / Capture One Pro** workflows (16-bit RGBA16F WebGL2 Develop engine, SQLite Multi-Catalog, `.cube` 3D LUTs, `.xmp`/`.lrtemplate` presets, Multi-Recipe Batch Export) with **Local ONNX AI** (DirectML / NVIDIA CUDA GPU).
+**AMEZI Lumina Studio** is a 100% offline, zero-credit desktop RAW photo management, color grading, and local GPU AI portrait & outdoor retouching studio — combining **Adobe Lightroom / Capture One Pro** workflows (16-bit RGBA16F WebGL2 Develop engine, Hybrid USB & WiFi Live Tethering Studio, SQLite Multi-Catalog, `.cube` 3D LUTs, `.xmp`/`.lrtemplate` presets, Multi-Recipe Batch Export) with **Local ONNX AI** (DirectML / NVIDIA CUDA GPU).
 
-## Key Highlights (v2.3.0)
+## Key Highlights (v2.4.0)
+
+- **Capture One-Style Hybrid USB & WiFi Live Tethering Studio:**
+  - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)** via SSDP UPnP + subnet probe
+  - **Built-in Studio FTP Server (`:2121`)** for Sony Alpha (A7 IV / A7R V / A7C II / A9 / FX3), Canon EOS R, Nikon Z, and Fujifilm
+  - **Sony / Universal PTP-IP WiFi (`TCP 15740`)** for Sony ZV-E10 Mark 1 & Alpha WiFi Direct, **Canon CCAPI Direct WiFi** (pull + remote shutter), **Direct USB WPD/MTP Pull**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**
+  - **Floating Tether HUD Bar** (live EXIF, Pause/Resume, Web Audio shutter chime, Next Capture Adjustments: Copy from Last / Active / Preset, RAW+JPEG filter, Auto-Collection), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**
 
 - **16-bit RGBA16F WebGL2 RAW Develop Engine:** Scene-referred linear RAW decoding (`rawpy` / LibRaw) with +2 EV highlight headroom, Camera Match profiles, Capture One-style Sharpening/Structure/Clarity, 6 Film Grain styles (including Color Negative dye-cloud grain), Filmic Color Grading, Point Color, Calibration, Tone Curves, and Smart 2-Tier HD Zoom (2048px Fit → 3200px 100% zoom).
 - **16-bit ICC Color Management:** Exact analytical 16-bit float32 conversion for **ProPhoto RGB / ROMM RGB**, **Adobe RGB (1998)**, and **Display P3** into sRGB (with LittleCMS fallback for custom ICC profiles) across Develop, Reference View, Batch Export, and AI Color Match.

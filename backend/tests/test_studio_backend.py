@@ -2627,6 +2627,181 @@ def test_icc_wide_gamut_srgb_conversion_and_export_preview_import(tmp_path: Path
     assert client.post("/api/fs/reveal", json={"path": str(tmp_path / "does_not_exist.jpg")}).status_code == 404
 
 
+def test_phase44_pro_tether_studio_and_camera_bridge(tmp_path: Path) -> None:
+    import time
+
+    watch_dir = tmp_path / "tether_shoot"
+    watch_dir.mkdir()
+    app = create_app(data_dir=tmp_path / "data_p44")
+    client = TestClient(app)
+
+    # 1. Camera discovery endpoint returns structured cameras list & digiCamControl status
+    cam_res = client.get("/api/tether/cameras")
+    assert cam_res.status_code == 200
+    cam_data = cam_res.json()
+    assert isinstance(cam_data["cameras"], list)
+    assert "installed" in cam_data["digicamcontrol"]
+
+    # 2. Client Live Monitor HTML endpoint returns 200 HTML
+    mon_res = client.get("/tether-monitor")
+    assert mon_res.status_code == 200
+    assert "AMEZI LIVE TETHER MONITOR" in mon_res.text
+
+    # 3. Start Pro Tether with sessionName -> auto-collection & copyMode="last_shot"
+    st_res = client.post(
+        "/api/tether/start",
+        json={
+            "folder": str(watch_dir),
+            "sourceMode": "folder",
+            "sessionName": "LookA",
+            "autoCollection": True,
+            "copyMode": "last_shot",
+            "fileFilter": "jpeg_only",
+            "autoJump": True,
+        },
+    )
+    assert st_res.status_code == 200
+    st = st_res.json()
+    assert st["active"] is True
+    assert st["sessionName"] == "LookA"
+    assert st["collectionId"] is not None
+    col_id = st["collectionId"]
+
+    try:
+        # Drop shot #1 (JPEG)
+        shot1 = watch_dir / "IMG_0001.jpg"
+        Image.fromarray(np.full((64, 96, 3), 120, dtype=np.uint8), mode="RGB").save(shot1, format="JPEG")
+        for _ in range(25):
+            cur = client.get("/api/tether/status").json()
+            if cur["importedCount"] >= 1:
+                break
+            time.sleep(0.15)
+        cur = client.get("/api/tether/status").json()
+        assert cur["importedCount"] == 1
+        assert cur["lastShot"]["fileName"] == "IMG_0001.jpg"
+
+        # Grade shot #1 (+1.25 EV exposure), then drop shot #2 -> shot #2 inherits +1.25 EV via copyMode="last_shot"!
+        shot1_id = cur["lastShot"]["id"]
+        rec = EditRecipe()
+        rec.basic.exposure = 1.25
+        upd = client.put(f"/api/catalog/items/{shot1_id}/recipe", json=rec.model_dump())
+        assert upd.status_code == 200
+
+        # Test live pause -> drop shot #2 while paused -> count stays 1, then resume -> imports shot #2!
+        p_res = client.post("/api/tether/config", json={"paused": True})
+        assert p_res.status_code == 200 and p_res.json()["paused"] is True
+
+        shot2 = watch_dir / "IMG_0002.jpg"
+        Image.fromarray(np.full((64, 96, 3), 140, dtype=np.uint8), mode="RGB").save(shot2, format="JPEG")
+        time.sleep(0.5)
+        assert client.get("/api/tether/status").json()["importedCount"] == 1
+
+        r_res = client.post("/api/tether/config", json={"paused": False})
+        assert r_res.status_code == 200 and r_res.json()["paused"] is False
+
+        for _ in range(25):
+            cur2 = client.get("/api/tether/status").json()
+            if cur2["importedCount"] >= 2:
+                break
+            time.sleep(0.15)
+        cur2 = client.get("/api/tether/status").json()
+        assert cur2["importedCount"] == 2
+        shot2_id = cur2["lastShot"]["id"]
+
+        # Verify shot #2 inherited shot #1's +1.25 EV exposure & joined the auto-created collection!
+        items_in_col = client.get(f"/api/catalog/items?collectionId={col_id}").json()["items"]
+        assert len(items_in_col) == 2
+        shot2_item = next(it for it in items_in_col if it["id"] == shot2_id)
+        assert abs(float(shot2_item["recipe"]["basic"]["exposure"]) - 1.25) < 1e-4
+    finally:
+        client.post("/api/tether/stop")
+
+
+def test_phase45_wifi_ftp_and_upload_tether(tmp_path: Path) -> None:
+    import ftplib
+    import io
+    import time
+
+    watch_dir = tmp_path / "wifi_shoot"
+    watch_dir.mkdir()
+    app = create_app(data_dir=tmp_path / "data_p45")
+    client = TestClient(app)
+
+    # 1. WiFi info & mobile uploader HTML page
+    info_res = client.get("/api/tether/wifi-info")
+    assert info_res.status_code == 200
+    assert len(info_res.json()["lanIps"]) >= 1
+    up_page = client.get("/tether-upload")
+    assert up_page.status_code == 200
+    assert "AMEZI WiFi Tether Upload" in up_page.text
+
+    # 2. Start Built-in Studio FTP Server on ephemeral port (ftpPort=0)
+    st_res = client.post(
+        "/api/tether/start",
+        json={
+            "folder": str(watch_dir),
+            "sourceMode": "wifi_ftp",
+            "ftpPort": 0,
+            "ftpUser": "cam",
+            "ftpPass": "1234",
+            "sessionName": "WiFiLook",
+            "autoCollection": True,
+        },
+    )
+    assert st_res.status_code == 200
+    st = st_res.json()
+    assert st["active"] is True
+    assert st["wifiInfo"]["ftpActive"] is True
+    ftp_port = int(st["wifiInfo"]["ftpPort"])
+    assert ftp_port > 0
+
+    try:
+        # 3. Upload a real JPEG via stdlib FTP passive STOR (just like Sony/Canon/Nikon/Fuji cameras!)
+        buf = io.BytesIO()
+        Image.fromarray(np.full((64, 96, 3), 135, dtype=np.uint8), mode="RGB").save(buf, format="JPEG")
+        buf.seek(0)
+        ftp = ftplib.FTP()
+        ftp.connect("127.0.0.1", ftp_port, timeout=5)
+        ftp.login("cam", "1234")
+        ftp.set_pasv(True)
+        ftp.storbinary("STOR WIFI_0001.jpg", buf)
+        ftp.quit()
+
+        for _ in range(25):
+            cur = client.get("/api/tether/status").json()
+            if cur["importedCount"] >= 1:
+                break
+            time.sleep(0.15)
+        cur = client.get("/api/tether/status").json()
+        assert cur["importedCount"] == 1
+        assert cur["lastShot"]["fileName"] == "WIFI_0001.jpg"
+        assert cur["wifiInfo"]["ftpFilesReceived"] == 1
+
+        # 4. Also test WiFi Mobile HTTP Upload (/api/tether/upload) -> live auto-import!
+        buf2 = io.BytesIO()
+        Image.fromarray(np.full((64, 96, 3), 160, dtype=np.uint8), mode="RGB").save(buf2, format="JPEG")
+        buf2.seek(0)
+        up_res = client.post(
+            "/api/tether/upload",
+            files={"file": ("PHONE_0002.jpg", buf2, "image/jpeg")},
+        )
+        assert up_res.status_code == 200
+        for _ in range(25):
+            cur2 = client.get("/api/tether/status").json()
+            if cur2["importedCount"] >= 2:
+                break
+            time.sleep(0.15)
+        assert client.get("/api/tether/status").json()["importedCount"] == 2
+    finally:
+        client.post("/api/tether/stop")
+
+    # 5. WiFi camera auto-discovery endpoint returns structured cameras + lanIps
+    disc = client.get("/api/tether/wifi/discover")
+    assert disc.status_code == 200
+    assert isinstance(disc.json()["cameras"], list)
+    assert len(disc.json()["lanIps"]) >= 1
+
+
 
 
 

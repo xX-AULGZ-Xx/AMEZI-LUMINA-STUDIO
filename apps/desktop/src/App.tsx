@@ -1,11 +1,38 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
-import { Cpu, Database, Download, FolderPlus, HelpCircle, Settings } from "lucide-react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Cpu, Database, Download, FolderPlus, HelpCircle, Radio, Settings } from "lucide-react";
 import { studioApi } from "./api/client";
 import { CopySettingsModal } from "./components/CopySettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { TetherHudBar } from "./components/TetherHudBar";
+import { TetherModal } from "./components/TetherModal";
 import { LibraryView } from "./pages/LibraryView";
 import { useLayoutStore } from "./stores/layoutStore";
 import { useStudioStore } from "./stores/studioStore";
+import type { TetherStatus } from "./types/studio";
+
+function playTetherChime(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.exponentialRampToValueAtTime(1318.5, now + 0.09);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.11, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.24);
+    window.setTimeout(() => void ctx.close(), 350);
+  } catch {
+    // Ignore autoplay-blocked audio errors gracefully
+  }
+}
 
 const DevelopView = lazy(() =>
   import("./pages/DevelopView").then((m) => ({ default: m.DevelopView }))
@@ -30,6 +57,34 @@ export const App: React.FC = () => {
   const [modelsOpen, setModelsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tetherModalOpen, setTetherModalOpen] = useState(false);
+  const [tetherChime, setTetherChime] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("amezi.tether.chime") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const chimeRef = useRef(tetherChime);
+  chimeRef.current = tetherChime;
+  const [tetherStatus, setTetherStatus] = useState<TetherStatus>({
+    active: false,
+    paused: false,
+    sourceMode: "folder",
+    cameraName: null,
+    folder: null,
+    sessionName: null,
+    collectionId: null,
+    copyMode: "none",
+    presetId: null,
+    fileFilter: "all",
+    includeSubfolders: false,
+    autoJump: true,
+    importedCount: 0,
+    lastFile: null,
+    lastShot: null,
+    recentShots: [],
+  });
   const { toggleSidePanels, toggleFilmstrip } = useLayoutStore();
   const {
     mode,
@@ -45,6 +100,8 @@ export const App: React.FC = () => {
     setImportModalOpen,
     setImportJob,
     refreshCatalog,
+    activeId,
+    setActiveId,
     selectedIds,
     studioSettings,
     setStudioSettings,
@@ -112,8 +169,34 @@ export const App: React.FC = () => {
         void refreshCatalog();
       }
     });
-    return () => ws.close();
-  }, [backendStatus, setImportJob, refreshCatalog, setStudioSettings]);
+
+    studioApi.getTetherStatus().then(setTetherStatus).catch(() => {});
+    const tetherWs = studioApi.connectTetherSocket((msg) => {
+      if (msg.status && typeof msg.status === "object") {
+        setTetherStatus(msg.status as TetherStatus);
+      }
+      if (msg.type === "new_shot" && msg.item && typeof msg.item === "object") {
+        const shot = msg.item as { id?: string };
+        if (chimeRef.current) playTetherChime();
+        void refreshCatalog().then(() => {
+          if (msg.autoJump && shot.id) {
+            setActiveId(shot.id);
+          }
+        });
+      }
+    });
+
+    return () => {
+      ws.close();
+      tetherWs.close();
+    };
+  }, [backendStatus, setImportJob, refreshCatalog, setStudioSettings, setActiveId]);
+
+  // Sync currently selected photo to backend when Next Capture = "Copy from Active Photo"
+  useEffect(() => {
+    if (!tetherStatus.active || tetherStatus.copyMode !== "active_photo" || !activeId) return;
+    void studioApi.updateTetherConfig({ activeSourceId: activeId }).catch(() => {});
+  }, [tetherStatus.active, tetherStatus.copyMode, activeId]);
 
   return (
     <div className="studio-shell">
@@ -215,6 +298,19 @@ export const App: React.FC = () => {
             {backendStatus === "ready" ? accelerator : "Worker Offline"}
             <Cpu size={12} style={{ marginLeft: 2 }} />
           </button>
+          <button
+            className={`btn ${tetherStatus.active ? "btn-primary" : ""}`}
+            onClick={() => setTetherModalOpen(true)}
+            title="Pro Live Tethering — Direct USB Camera, digiCamControl Remote, or Watched Folder"
+            style={
+              tetherStatus.active
+                ? { background: tetherStatus.paused ? "#b45309" : "#059669", borderColor: "transparent" }
+                : undefined
+            }
+          >
+            <Radio size={13} />
+            {tetherStatus.active ? `Tether (${tetherStatus.importedCount})` : "Tether"}
+          </button>
           <button className="btn" onClick={() => setImportModalOpen(true)}>
             <FolderPlus size={14} /> Import
           </button>
@@ -223,6 +319,24 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      <TetherHudBar
+        status={tetherStatus}
+        chimeEnabled={tetherChime}
+        onToggleChime={() => {
+          setTetherChime((v) => {
+            const next = !v;
+            try {
+              window.localStorage.setItem("amezi.tether.chime", next ? "1" : "0");
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+        }}
+        onStatusChange={setTetherStatus}
+        onOpenSettings={() => setTetherModalOpen(true)}
+      />
 
       <Suspense
         fallback={
@@ -254,6 +368,26 @@ export const App: React.FC = () => {
       </Suspense>
       <CopySettingsModal />
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <TetherModal
+        open={tetherModalOpen}
+        status={tetherStatus}
+        chimeEnabled={tetherChime}
+        onToggleChime={(v) => {
+          setTetherChime(v);
+          try {
+            window.localStorage.setItem("amezi.tether.chime", v ? "1" : "0");
+          } catch {
+            // ignore
+          }
+        }}
+        onStatusChange={(st) => {
+          setTetherStatus(st);
+          if (st.collectionId) {
+            void bootstrap();
+          }
+        }}
+        onClose={() => setTetherModalOpen(false)}
+      />
     </div>
   );
 };

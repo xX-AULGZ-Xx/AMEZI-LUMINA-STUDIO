@@ -1910,7 +1910,70 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         finally:
             job_manager.unsubscribe(q)
 
-    # --- Phase 23: Live Tethering (Watched Folder Auto-Import) ---
+    # --- Phase 44 & 45: Pro Live Tethering Studio + Hybrid USB & WiFi Camera Bridge ---
+    @app.get("/api/tether/cameras")
+    def list_tether_cameras(customDccDir: str | None = Query(default=None)) -> dict[str, Any]:
+        from app.core.camera_bridge import detect_connected_cameras, detect_digicamcontrol
+        from app.core.wifi_tether import get_local_lan_ips
+
+        return {
+            "cameras": detect_connected_cameras(),
+            "digicamcontrol": detect_digicamcontrol(custom_dir=customDccDir),
+            "lanIps": get_local_lan_ips(),
+            "defaultFtpPort": 2121,
+        }
+
+    @app.get("/api/tether/wifi-info")
+    def get_tether_wifi_info(request: Request) -> dict[str, Any]:
+        from app.core.wifi_tether import get_local_lan_ips
+
+        lan_ips = get_local_lan_ips()
+        port = request.url.port or 8765
+        primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
+        base_lan = f"http://{primary_ip}:{port}"
+        return {
+            "lanIps": lan_ips,
+            "defaultFtpPort": 2121,
+            "uploadUrl": f"{base_lan}/tether-upload",
+            "monitorUrl": f"{base_lan}/tether-monitor",
+        }
+
+    @app.get("/api/tether/wifi/discover")
+    def discover_tether_wifi_cameras() -> dict[str, Any]:
+        from app.core.wifi_tether import discover_wifi_cameras, get_local_lan_ips
+
+        return {
+            "cameras": discover_wifi_cameras(),
+            "lanIps": get_local_lan_ips(),
+            "defaultFtpPort": 2121,
+        }
+
+    @app.post("/api/tether/ptpip/probe")
+    def probe_tether_ptpip(body: dict[str, Any]) -> dict[str, Any]:
+        from app.core.wifi_tether import probe_ptpip_camera
+
+        ip = str(body.get("ip") or "").strip()
+        port = int(body.get("port") or 15740)
+        if not ip:
+            raise HTTPException(status_code=400, detail="Missing camera WiFi IP address")
+        try:
+            return probe_ptpip_camera(ip, port)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Cannot reach PTP/IP camera at {ip}:{port} — {exc}") from exc
+
+    @app.post("/api/tether/ccapi/probe")
+    def probe_tether_ccapi(body: dict[str, Any]) -> dict[str, Any]:
+        from app.core.wifi_tether import probe_canon_ccapi
+
+        ip = str(body.get("ip") or "").strip()
+        port = int(body.get("port") or 8080)
+        if not ip:
+            raise HTTPException(status_code=400, detail="Missing Canon camera IP address")
+        try:
+            return probe_canon_ccapi(ip, port)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Cannot reach Canon CCAPI at {ip}:{port} — {exc}") from exc
+
     @app.get("/api/tether/status")
     def get_tether_status() -> dict[str, Any]:
         return tether_manager.status()
@@ -1926,13 +1989,334 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 preset_id=body.get("presetId") or None,
                 auto_jump=bool(body.get("autoJump", True)),
                 import_existing=bool(body.get("importExisting", False)),
+                source_mode=str(body.get("sourceMode") or "folder"),  # type: ignore[arg-type]
+                camera_name=body.get("cameraName") or None,
+                session_name=body.get("sessionName") or None,
+                auto_collection=bool(body.get("autoCollection", False)),
+                copy_mode=body.get("copyMode") or None,
+                active_source_id=body.get("activeSourceId") or None,
+                file_filter=str(body.get("fileFilter") or "all"),  # type: ignore[arg-type]
+                include_subfolders=bool(body.get("includeSubfolders", False)),
+                ftp_port=int(body["ftpPort"]) if body.get("ftpPort") is not None else 2121,
+                ftp_user=body.get("ftpUser") or None,
+                ftp_pass=body.get("ftpPass") or None,
+                ccapi_ip=body.get("ccapiIp") or None,
+                ccapi_port=int(body.get("ccapiPort") or 8080),
+                ptpip_ip=body.get("ptpipIp") or None,
+                ptpip_port=int(body.get("ptpipPort") or 15740),
             )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tether/config")
+    async def update_tether_config(body: dict[str, Any]) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if "paused" in body:
+            kwargs["paused"] = bool(body["paused"])
+        if "autoJump" in body:
+            kwargs["auto_jump"] = bool(body["autoJump"])
+        if "copyMode" in body and body["copyMode"] is not None:
+            kwargs["copy_mode"] = str(body["copyMode"])
+        if "presetId" in body:
+            kwargs["preset_id"] = body["presetId"] or None
+        if "activeSourceId" in body:
+            kwargs["active_source_id"] = body["activeSourceId"] or None
+        if "fileFilter" in body and body["fileFilter"] is not None:
+            kwargs["file_filter"] = str(body["fileFilter"])
+        if "includeSubfolders" in body:
+            kwargs["include_subfolders"] = bool(body["includeSubfolders"])
+        return await tether_manager.update_config(**kwargs)
+
+    @app.post("/api/tether/capture")
+    def trigger_tether_capture(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        from app.core.camera_bridge import trigger_remote_capture
+        from app.core.wifi_tether import trigger_ccapi_capture
+
+        st = tether_manager.status()
+        if st.get("sourceMode") == "wifi_ccapi":
+            wifi = st.get("wifiInfo") or {}
+            ccapi_ip = wifi.get("ccapiIp")
+            ccapi_port = int(wifi.get("ccapiPort") or 8080)
+            if not ccapi_ip:
+                raise HTTPException(status_code=400, detail="Canon CCAPI camera IP not configured")
+            try:
+                return trigger_ccapi_capture(str(ccapi_ip), ccapi_port)
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        dest_str = (body or {}).get("folder") or st.get("folder")
+        if not dest_str:
+            raise HTTPException(status_code=400, detail="Start a Tether session or provide a folder first")
+        try:
+            return trigger_remote_capture(Path(dest_str))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/tether/upload")
+    async def upload_tether_wifi_photo(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Receive a photo pushed over WiFi from a phone/tablet/device into the active Tether folder."""
+        st = tether_manager.status()
+        folder_str = st.get("folder")
+        if not st.get("active") or not folder_str:
+            raise HTTPException(status_code=400, detail="Start a Live Tether session first")
+        dest_dir = Path(folder_str)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        orig_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(file.filename or "wifi_shot.jpg").name).strip()
+        if not orig_name:
+            orig_name = f"wifi_{uuid.uuid4().hex[:6]}.jpg"
+        target = dest_dir / orig_name
+        if target.exists():
+            target = dest_dir / f"{target.stem}_{uuid.uuid4().hex[:4]}{target.suffix}"
+        part = dest_dir / f".{target.name}.part"
+        data = await file.read()
+        part.write_bytes(data)
+        os.replace(part, target)
+        return {"ok": True, "fileName": target.name, "bytes": len(data)}
+
+    @app.get("/tether-upload", response_class=HTMLResponse)
+    def tether_wifi_upload_page() -> HTMLResponse:
+        """Mobile-friendly dark-studio WiFi Photo Uploader for phones/tablets on the same WiFi."""
+        html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AMEZI WiFi Tether Upload</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0c0c0e; color: #f4f4f5; font-family: system-ui, -apple-system, sans-serif; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .card { width: 100%; max-width: 420px; background: #16161a; border: 1px solid rgba(255,255,255,0.1); border-radius: 14px; padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+  h1 { font-size: 17px; display: flex; align-items: center; gap: 8px; }
+  p { font-size: 13px; color: #a1a1aa; line-height: 1.5; }
+  .drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; border: 2px dashed rgba(56,189,248,0.45); border-radius: 12px; padding: 32px 16px; background: rgba(56,189,248,0.06); cursor: pointer; text-align: center; }
+  input[type=file] { display: none; }
+  .log { font-size: 12px; color: #34d399; max-height: 160px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .err { color: #f87171; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>AMEZI WiFi Tether Upload</h1>
+  <p>Select or shoot photos on this phone/tablet to beam them directly into the active AMEZI Lumina Studio Tether session over WiFi.</p>
+  <label class="drop">
+    <strong style="color:#38bdf8;font-size:15px;">Tap to Select / Capture Photos</strong>
+    <span style="font-size:12px;color:#a1a1aa;">Supports RAW, JPEG, PNG, TIFF</span>
+    <input id="picker" type="file" accept="image/*,.cr2,.cr3,.arw,.nef,.dng,.raf" multiple />
+  </label>
+  <div id="log" class="log"></div>
+</div>
+<script>
+const picker = document.getElementById('picker');
+const log = document.getElementById('log');
+picker.addEventListener('change', async () => {
+  for (const file of picker.files) {
+    const row = document.createElement('div');
+    row.textContent = 'Sending ' + file.name + '...';
+    log.prepend(row);
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      const res = await fetch('/api/tether/upload', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+      row.textContent = '✓ Sent ' + data.fileName;
+    } catch (e) {
+      row.className = 'err';
+      row.textContent = '✗ ' + file.name + ': ' + e.message;
+    }
+  }
+  picker.value = '';
+});
+</script>
+</body>
+</html>"""
+        return HTMLResponse(content=html)
+
+    @app.get("/api/tether/camera-props")
+    def get_tether_camera_props() -> dict[str, Any]:
+        from app.core.camera_bridge import get_camera_properties
+
+        return get_camera_properties()
+
+    @app.post("/api/tether/camera-props")
+    def set_tether_camera_prop(body: dict[str, Any]) -> dict[str, Any]:
+        from app.core.camera_bridge import set_camera_property
+
+        prop = str(body.get("prop") or "").strip()
+        value = str(body.get("value") or "").strip()
+        if not prop or not value:
+            raise HTTPException(status_code=400, detail="Missing prop or value")
+        try:
+            return set_camera_property(prop, value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post("/api/tether/stop")
     async def stop_tether() -> dict[str, Any]:
         return await tether_manager.stop()
+
+    @app.get("/tether-monitor", response_class=HTMLResponse)
+    def tether_live_monitor() -> HTMLResponse:
+        """Fullscreen Dark-Studio Client Live Monitor for iPad / 2nd Screen over LAN / Tailscale."""
+        html = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>AMEZI Lumina Studio — Live Tether Monitor</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; background: #0c0c0e; color: #f4f4f5; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }
+  .wrap { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .top { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: rgba(18,18,22,0.92); border-bottom: 1px solid rgba(255,255,255,0.08); gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 13px; letter-spacing: 0.06em; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #71717a; }
+  .dot.live { background: #34d399; box-shadow: 0 0 10px #34d399; }
+  .dot.paused { background: #fbbf24; }
+  .meta { font-size: 12px; color: #a1a1aa; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .stage { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; background: #09090b; padding: 12px; }
+  .stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 4px; box-shadow: 0 12px 40px rgba(0,0,0,0.65); transition: opacity 0.18s ease; }
+  .empty { text-align: center; color: #71717a; font-size: 14px; line-height: 1.7; }
+  .exif { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); background: rgba(12,12,15,0.82); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(8px); padding: 6px 14px; border-radius: 999px; font-size: 12px; color: #e4e4e7; white-space: nowrap; }
+  .strip { height: 84px; background: #121216; border-top: 1px solid rgba(255,255,255,0.08); display: flex; align-items: center; gap: 8px; padding: 8px 14px; overflow-x: auto; }
+  .thumb { height: 64px; min-width: 64px; border-radius: 5px; overflow: hidden; border: 2px solid transparent; cursor: pointer; opacity: 0.72; transition: all 0.12s; flex-shrink: 0; background: #1e1e24; }
+  .thumb.active { border-color: #38bdf8; opacity: 1; }
+  .thumb img { height: 100%; width: auto; display: block; }
+  .btn { background: rgba(255,255,255,0.08); color: #f4f4f5; border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 5px 10px; font-size: 11px; cursor: pointer; }
+  .btn:hover { background: rgba(255,255,255,0.16); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="brand">
+      <span id="dot" class="dot"></span>
+      <span>AMEZI LIVE TETHER MONITOR</span>
+      <span id="sessionLabel" style="font-weight:500;color:#38bdf8;font-size:12px;"></span>
+    </div>
+    <div class="meta">
+      <span id="statusText">Connecting...</span>
+      <button class="btn" onclick="toggleExif()">EXIF</button>
+      <button class="btn" onclick="toggleFs()">Fullscreen</button>
+    </div>
+  </div>
+  <div class="stage">
+    <div id="empty" class="empty">Waiting for live tethered shots...<br/>Shoot a photo on your camera and it will appear here automatically.</div>
+    <img id="hero" style="display:none;" alt="Live Shot" />
+    <div id="exif" class="exif" style="display:none;"></div>
+  </div>
+  <div id="strip" class="strip"></div>
+</div>
+<script>
+let shots = [];
+let activeId = null;
+let showExif = true;
+const dot = document.getElementById('dot');
+const statusText = document.getElementById('statusText');
+const sessionLabel = document.getElementById('sessionLabel');
+const hero = document.getElementById('hero');
+const empty = document.getElementById('empty');
+const exifEl = document.getElementById('exif');
+const strip = document.getElementById('strip');
+
+function fmtExif(s) {
+  if (!s) return '';
+  const parts = [s.fileName];
+  if (s.focalLength) parts.push(s.focalLength + 'mm');
+  if (s.aperture) parts.push('f/' + s.aperture);
+  if (s.shutter) parts.push(s.shutter + 's');
+  if (s.iso) parts.push('ISO ' + s.iso);
+  if (s.cameraModel) parts.push(s.cameraModel);
+  return parts.filter(Boolean).join(' · ');
+}
+
+function showShot(s) {
+  if (!s || !s.id) return;
+  activeId = s.id;
+  empty.style.display = 'none';
+  hero.style.opacity = '0.45';
+  const nextUrl = '/api/export/preview/' + encodeURIComponent(s.id) + '?maxEdge=1920&t=' + Date.now();
+  const img = new Image();
+  img.onload = () => {
+    hero.src = nextUrl;
+    hero.style.display = 'block';
+    hero.style.opacity = '1';
+  };
+  img.onerror = () => {
+    hero.src = '/api/media/' + encodeURIComponent(s.id) + '/proxy';
+    hero.style.display = 'block';
+    hero.style.opacity = '1';
+  };
+  img.src = nextUrl;
+  const txt = fmtExif(s);
+  exifEl.textContent = txt;
+  exifEl.style.display = (showExif && txt) ? 'block' : 'none';
+  renderStrip();
+}
+
+function renderStrip() {
+  strip.innerHTML = '';
+  shots.forEach((s) => {
+    const d = document.createElement('div');
+    d.className = 'thumb' + (s.id === activeId ? ' active' : '');
+    d.title = s.fileName || '';
+    d.onclick = () => showShot(s);
+    const im = document.createElement('img');
+    im.src = '/api/media/' + encodeURIComponent(s.id) + '/thumb';
+    d.appendChild(im);
+    strip.appendChild(d);
+  });
+}
+
+function applyStatus(st) {
+  if (!st) return;
+  dot.className = 'dot' + (st.active ? (st.paused ? ' paused' : ' live') : '');
+  sessionLabel.textContent = st.sessionName ? ('· ' + st.sessionName) : (st.cameraName ? ('· ' + st.cameraName) : '');
+  statusText.textContent = st.active
+    ? (st.paused ? 'PAUSED' : 'LIVE') + ' · ' + (st.importedCount || 0) + ' shots'
+    : 'Standby';
+  if (Array.isArray(st.recentShots) && st.recentShots.length > 0 && shots.length === 0) {
+    shots = st.recentShots.slice();
+    showShot(shots[0]);
+  }
+}
+
+function toggleExif() {
+  showExif = !showExif;
+  exifEl.style.display = (showExif && exifEl.textContent) ? 'block' : 'none';
+}
+
+function toggleFs() {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+  else document.exitFullscreen?.();
+}
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(proto + '//' + location.host + '/ws/tether');
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.status) applyStatus(msg.status);
+      if (msg.type === 'new_shot' && msg.shot) {
+        shots = [msg.shot, ...shots.filter(x => x.id !== msg.shot.id)].slice(0, 24);
+        showShot(msg.shot);
+      }
+    } catch {}
+  };
+  ws.onclose = () => {
+    dot.className = 'dot';
+    statusText.textContent = 'Reconnecting...';
+    setTimeout(connect, 2000);
+  };
+}
+connect();
+</script>
+</body>
+</html>"""
+        return HTMLResponse(content=html)
 
     @app.websocket("/ws/tether")
     async def ws_tether(ws: WebSocket) -> None:
