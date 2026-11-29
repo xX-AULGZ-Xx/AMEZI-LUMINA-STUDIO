@@ -9,7 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from app.core.raw_loader import compute_file_hash, ensure_proxy_and_thumbnail, extract_exif, is_supported_image
+from app.core.raw_loader import (
+    compute_file_hash,
+    ensure_develop_preview_16bit,
+    ensure_proxy_and_thumbnail,
+    extract_exif,
+    is_supported_image,
+)
 from app.core.recipe import EditRecipe
 
 
@@ -177,6 +183,8 @@ class CatalogDB:
         skip_duplicates: bool = True,
         preset_recipe: EditRecipe | None = None,
         keywords: list[str] | None = None,
+        build_develop_preview: bool = False,
+        preview_max_edge: int = 2048,
     ) -> tuple[dict[str, Any] | None, bool]:
         """
         Import one image file into the catalog.
@@ -201,6 +209,18 @@ class CatalogDB:
 
         # Decode proxy & thumbnail outside DB write lock for parallel throughput
         proxy_path, thumb_path, w, h = ensure_proxy_and_thumbnail(fpath, self.cache_dir, fhash)
+        if build_develop_preview:
+            try:
+                ensure_develop_preview_16bit(
+                    fpath,
+                    self.cache_dir,
+                    fhash,
+                    raw_settings=(preset_recipe.raw if preset_recipe is not None else None),
+                    max_edge=preview_max_edge,
+                )
+            except Exception:
+                # Non-fatal: Develop view will fall back to on-demand decode if preview gen fails
+                pass
         exif = extract_exif(fpath)
         asset_id = str(uuid.uuid4())
         vc_id = str(uuid.uuid4())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import math
 import re
@@ -16,7 +17,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from app.core.raw_loader import is_raw_file, load_image_float32, load_raw_linear_scene
+from app.core.raw_loader import (
+    get_available_ram_gb,
+    is_raw_file,
+    load_image_float32,
+    load_raw_linear_scene,
+    trim_proxy_ram_cache,
+)
 from app.core.recipe import EditRecipe, ExportSettings
 from app.db.catalog import CatalogDB
 from app.pipeline.base import PipelineContext, StageRegistry
@@ -248,16 +255,97 @@ def _encode_with_size_limit(
     return best
 
 
-def export_single_item(
-    item: dict[str, Any],
-    settings: ExportSettings,
-    registry: StageRegistry,
-    seq: int,
-    cache_dir: Path | None = None,
-) -> Path:
-    src_path = Path(item["filePath"])
-    recipe = EditRecipe.model_validate(item["recipe"])
+def _recipe_uses_heavy_ai(recipe: EditRecipe) -> bool:
+    """Return True if the recipe enables any heavy neural/AI stage that allocates large tensors."""
+    return bool(
+        getattr(recipe.aiDenoise, "enabled", False)
+        or getattr(recipe.faceReshape, "enabled", False)
+        or getattr(recipe.bodyReshape, "enabled", False)
+        or getattr(recipe.retouch, "enabled", False)
+        or getattr(recipe.makeup, "enabled", False)
+        or getattr(recipe.backdrop, "enabled", False)
+        or getattr(recipe.sky, "enabled", False)
+        or getattr(recipe.relighting, "enabled", False)
+        or getattr(recipe.lensBlur, "enabled", False)
+    )
 
+
+def _compute_safe_concurrency(
+    recipes: list[ExportSettings],
+    items: list[dict[str, Any]] | None = None,
+    avail_ram_gb: float | None = None,
+) -> int:
+    """
+    Phase 49 Smart Auto-RAM Concurrency:
+    Dynamically caps parallel export workers based on real free system RAM and active AI/2x stages
+    to prevent 4-10 GB RAM spikes during batch export.
+    """
+    requested = max(1, min(4, max((int(getattr(r, "concurrency", 3)) for r in recipes), default=3)))
+    if any(getattr(r, "aiUpscale", "none") == "2x" for r in recipes):
+        return 1
+    if items:
+        for it in items:
+            try:
+                rec = EditRecipe.model_validate(it["recipe"])
+                if _recipe_uses_heavy_ai(rec):
+                    return 1
+            except Exception:
+                pass
+
+    ram_gb = get_available_ram_gb() if avail_ram_gb is None else float(avail_ram_gb)
+    if ram_gb < 4.5:
+        return 1
+    if ram_gb < 9.0:
+        return min(requested, 2)
+    return min(requested, 3)
+
+
+def _compute_decode_max_edge(recipe: EditRecipe, recipes: list[ExportSettings]) -> int | None:
+    """
+    Phase 49 Crop-Aware Early Smart Resize:
+    When ALL export recipes use bounded dimensions (long_edge / short_edge / fit) and none use 2x AI upscale,
+    compute a safe decode max_edge that accounts for the photo's crop factor + 1.25x safety margin (min 2048px).
+    Returns None (100% full-res decode) if any recipe exports full-res, megapixels, 2x upscale, or tight crop.
+    """
+    if not recipes:
+        return None
+
+    max_target = 0
+    for s in recipes:
+        if getattr(s, "aiUpscale", "none") == "2x":
+            return None
+        mode = getattr(s, "resizeMode", "none")
+        if mode == "long_edge":
+            target = int(getattr(s, "resizeLongEdge", 0) or 0)
+        elif mode == "short_edge":
+            # Conservatively cover 3:2 / 16:9 aspect ratios from short edge
+            target = int(math.ceil(int(getattr(s, "resizeShortEdge", 0) or 0) * 1.65))
+        elif mode == "fit":
+            target = max(int(getattr(s, "resizeWidth", 0) or 0), int(getattr(s, "resizeHeight", 0) or 0))
+        else:
+            # "none" (Full-Res) or "megapixels" -> always decode full sensor resolution
+            return None
+        if target <= 0:
+            return None
+        max_target = max(max_target, target)
+
+    crop = getattr(recipe, "crop", None)
+    crop_w = float(getattr(crop, "w", 1.0) or 1.0) if crop is not None else 1.0
+    crop_h = float(getattr(crop, "h", 1.0) or 1.0) if crop is not None else 1.0
+    min_crop = max(0.1, min(1.0, crop_w, crop_h))
+
+    angle = abs(float(getattr(crop, "angle", 0.0) or 0.0)) if crop is not None else 0.0
+    rot_margin = 1.15 if angle > 0.5 else 1.0
+
+    needed = int(math.ceil((max_target / min_crop) * 1.25 * rot_margin))
+    needed = max(2048, needed)
+    if needed >= 5600:
+        return None
+    return needed
+
+
+def _resolve_output_path(item: dict[str, Any], settings: ExportSettings, seq: int) -> tuple[Path, bool]:
+    src_path = Path(item["filePath"])
     out_dir = src_path.parent if getattr(settings, "sameFolderAsOriginal", False) else Path(settings.outputDir)
     if settings.subfolder and settings.subfolder.strip():
         sub = settings.subfolder.strip().replace("{date}", datetime.now().strftime("%Y%m%d"))
@@ -280,10 +368,18 @@ def export_single_item(
         camera=item.get("cameraModel"),
         rating=int(item.get("rating") or 0),
     )
-    out_path, should_skip = _resolve_conflict_path(raw_out_path, settings.conflictMode)
-    if should_skip:
-        return out_path
+    return _resolve_conflict_path(raw_out_path, settings.conflictMode)
 
+
+def _render_developed_image(
+    item: dict[str, Any],
+    recipe: EditRecipe,
+    registry: StageRegistry,
+    cache_dir: Path | None = None,
+    decode_max_edge: int | None = None,
+) -> np.ndarray:
+    """Decode source image once and run full Develop + AI pipeline with immediate memory release."""
+    src_path = Path(item["filePath"])
     if is_raw_file(src_path):
         from app.core.studio_settings import load_studio_settings
 
@@ -292,7 +388,7 @@ def export_single_item(
             if cache_dir is not None
             else True
         )
-        img = load_raw_linear_scene(src_path, max_edge=None, raw_settings=recipe.raw)
+        img = load_raw_linear_scene(src_path, max_edge=decode_max_edge, raw_settings=recipe.raw)
         ctx = PipelineContext(
             image_hash=item["fileHash"],
             metadata={
@@ -307,6 +403,7 @@ def export_single_item(
             },
         )
         out = registry._stages["spot_heal"].run(img, recipe, ctx)
+        del img
         out = registry._stages["geometry"].run(out, recipe, ctx)
         out = registry._stages["color_tone"].run(out, recipe, ctx)
         # ColorToneStage outputs perceptual sRGB [0, 1]; clear is_linear_raw so downstream AI stages match Develop 100% WYSIWYG!
@@ -324,23 +421,43 @@ def export_single_item(
         out = registry._stages["color_transfer"].run(out, recipe, ctx)
         if recipe.masks:
             out = apply_local_masks(out, recipe.masks, ctx.masks)
-    else:
-        img = load_image_float32(src_path, max_edge=None, raw_settings=recipe.raw)
-        ctx = PipelineContext(
-            image_hash=item["fileHash"],
-            metadata={
-                "src_path": str(src_path),
-                "cache_dir": str(cache_dir) if cache_dir else "",
-                "is_linear_raw": False,
-                "lens_model": item.get("lensModel"),
-                "camera_model": item.get("cameraModel"),
-                "focal_length": item.get("focalLength"),
-                "aperture": item.get("aperture"),
-            },
-        )
-        out = registry.run_all(img, recipe, ctx)
-        if recipe.masks:
-            out = apply_local_masks(out, recipe.masks, ctx.masks)
+        ctx.masks.clear()
+        del ctx
+        return out
+
+    img = load_image_float32(src_path, max_edge=decode_max_edge, raw_settings=recipe.raw)
+    ctx = PipelineContext(
+        image_hash=item["fileHash"],
+        metadata={
+            "src_path": str(src_path),
+            "cache_dir": str(cache_dir) if cache_dir else "",
+            "is_linear_raw": False,
+            "lens_model": item.get("lensModel"),
+            "camera_model": item.get("cameraModel"),
+            "focal_length": item.get("focalLength"),
+            "aperture": item.get("aperture"),
+        },
+    )
+    out = registry.run_all(img, recipe, ctx)
+    del img
+    if recipe.masks:
+        out = apply_local_masks(out, recipe.masks, ctx.masks)
+    ctx.masks.clear()
+    del ctx
+    return out
+
+
+def _finalize_and_save_recipe(
+    developed_img: np.ndarray,
+    src_path: Path,
+    out_path: Path,
+    settings: ExportSettings,
+    registry: StageRegistry,
+    *,
+    copy_input: bool = False,
+) -> Path:
+    """Apply recipe-specific 2x Upscale, Resize, Output Sharpen, ColorSpace, Watermark, and Encode/Save."""
+    out = developed_img.copy() if copy_input else developed_img
 
     # 0. Phase 21: AI 2x Super-Resolution Upscale (before resize/sharpening/watermark)
     if settings.aiUpscale == "2x":
@@ -377,11 +494,15 @@ def export_single_item(
     if settings.colorSpace == "AdobeRGB":
         lin = np.power(np.clip(out, 0.0, 1.0), 2.2)
         adobe_lin = np.clip(np.tensordot(lin, SRGB_TO_ADOBERGB.T, axes=1), 0.0, 1.0)
+        del lin
         out = np.power(adobe_lin, 1.0 / 2.2)
+        del adobe_lin
     elif settings.colorSpace == "DisplayP3":
         lin = np.power(np.clip(out, 0.0, 1.0), 2.2)
         p3_lin = np.clip(np.tensordot(lin, SRGB_TO_DISPLAYP3.T, axes=1), 0.0, 1.0)
+        del lin
         out = np.power(p3_lin, 1.0 / 2.2)
+        del p3_lin
 
     # 4. Watermark
     out = _apply_watermark(out, settings)
@@ -392,15 +513,18 @@ def export_single_item(
     if settings.format == "tiff16":
         u16_bgr = cv2.cvtColor(np.clip(out * 65535.0, 0, 65535).astype(np.uint16), cv2.COLOR_RGB2BGR)
         cv2.imwrite(str(out_path), u16_bgr)
+        del u16_bgr
     elif settings.format == "tiff8":
         u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
         save_kw: dict[str, Any] = {"dpi": (settings.dpi, settings.dpi)}
         if exif_bytes:
             save_kw["exif"] = exif_bytes
         Image.fromarray(u8, mode="RGB").save(out_path, format="TIFF", **save_kw)
+        del u8
     elif settings.format == "png":
         u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
         Image.fromarray(u8, mode="RGB").save(out_path, format="PNG", dpi=(settings.dpi, settings.dpi))
+        del u8
     elif settings.format == "webp":
         u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
         raw_bytes = _encode_with_size_limit(
@@ -412,6 +536,7 @@ def export_single_item(
             exif_bytes,
         )
         out_path.write_bytes(raw_bytes)
+        del u8, raw_bytes
     else:
         u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
         raw_bytes = _encode_with_size_limit(
@@ -423,8 +548,45 @@ def export_single_item(
             exif_bytes,
         )
         out_path.write_bytes(raw_bytes)
+        del u8, raw_bytes
 
+    del out
     return out_path
+
+
+def export_single_item(
+    item: dict[str, Any],
+    settings: ExportSettings,
+    registry: StageRegistry,
+    seq: int,
+    cache_dir: Path | None = None,
+) -> Path:
+    out_path, should_skip = _resolve_output_path(item, settings, seq)
+    if should_skip:
+        return out_path
+
+    src_path = Path(item["filePath"])
+    recipe = EditRecipe.model_validate(item["recipe"])
+    decode_max_edge = _compute_decode_max_edge(recipe, [settings])
+    developed = _render_developed_image(
+        item,
+        recipe,
+        registry,
+        cache_dir=cache_dir,
+        decode_max_edge=decode_max_edge,
+    )
+    try:
+        return _finalize_and_save_recipe(
+            developed,
+            src_path,
+            out_path,
+            settings,
+            registry,
+            copy_input=False,
+        )
+    finally:
+        del developed
+        gc.collect()
 
 
 class BatchJobManager:
@@ -487,45 +649,120 @@ class BatchJobManager:
         t0 = time.perf_counter()
         await self._broadcast(dict(state))
 
-        max_workers = max(1, min(4, max(int(getattr(r, "concurrency", 3)) for r in recipes)))
+        avail_ram = get_available_ram_gb()
+        if avail_ram < 6.0:
+            trim_proxy_ram_cache(keep_items=2)
+
+        sample_items: list[dict[str, Any]] = []
+        for vid in vc_ids[:16]:
+            try:
+                sample_items.append(self.catalog.get_virtual_copy(vid))
+            except Exception:
+                pass
+        max_workers = _compute_safe_concurrency(recipes, sample_items, avail_ram_gb=avail_ram)
         sem = asyncio.Semaphore(max_workers)
-        tasks_list: list[tuple[int, str, ExportSettings]] = []
-        for rec in recipes:
-            for idx, vid in enumerate(vc_ids, start=1):
-                tasks_list.append((idx, vid, rec))
-        total_tasks = len(tasks_list)
+
+        total_tasks = len(vc_ids) * len(recipes)
         state["total"] = total_tasks
         completed_cnt = 0
 
-        async def _worker(seq: int, vc_id: str, rec: ExportSettings) -> None:
+        async def _advance_progress() -> None:
             nonlocal completed_cnt
+            completed_cnt += 1
+            state["current"] = completed_cnt
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            per_item = elapsed_ms / max(1, completed_cnt)
+            state["etaMs"] = int(per_item * max(0, total_tasks - completed_cnt))
+            await self._broadcast(dict(state))
+
+        async def _worker_photo(seq: int, vc_id: str) -> None:
             async with sem:
                 if job_id in self._cancel_flags:
                     return
                 try:
                     item = self.catalog.get_virtual_copy(vc_id)
-                    label_prefix = f"[{rec.recipeLabel}] " if getattr(rec, "recipeLabel", None) else ""
-                    state["filename"] = f"{label_prefix}{item['fileName']}"
-                    out_path = await asyncio.to_thread(
-                        export_single_item,
-                        item,
-                        rec,
-                        self.registry,
-                        seq,
-                        self.catalog.cache_dir,
-                    )
-                    state["outputs"].append(str(out_path))
                 except Exception as exc:
-                    state["errors"].append({"id": vc_id, "error": str(exc)})
-                finally:
-                    completed_cnt += 1
-                    state["current"] = completed_cnt
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    per_item = elapsed_ms / max(1, completed_cnt)
-                    state["etaMs"] = int(per_item * max(0, total_tasks - completed_cnt))
-                    await self._broadcast(dict(state))
+                    for _ in recipes:
+                        state["errors"].append({"id": vc_id, "error": str(exc)})
+                        await _advance_progress()
+                    return
 
-        await asyncio.gather(*(_worker(seq, vid, rec) for seq, vid, rec in tasks_list))
+                # Resolve output paths for all recipes first so skipped recipes don't trigger a decode
+                active_targets: list[tuple[ExportSettings, Path]] = []
+                for rec in recipes:
+                    if job_id in self._cancel_flags:
+                        return
+                    try:
+                        out_p, should_skip = _resolve_output_path(item, rec, seq)
+                        if should_skip:
+                            state["outputs"].append(str(out_p))
+                            await _advance_progress()
+                        else:
+                            active_targets.append((rec, out_p))
+                    except Exception as exc:
+                        state["errors"].append({"id": vc_id, "error": str(exc)})
+                        await _advance_progress()
+
+                if not active_targets:
+                    return
+
+                src_path = Path(item["filePath"])
+                recipe_obj = EditRecipe.model_validate(item["recipe"])
+                active_settings = [r for r, _ in active_targets]
+                decode_max_edge = _compute_decode_max_edge(recipe_obj, active_settings)
+
+                first_label = (
+                    f"[{active_targets[0][0].recipeLabel}] "
+                    if getattr(active_targets[0][0], "recipeLabel", None)
+                    else ""
+                )
+                state["filename"] = f"{first_label}{item['fileName']}"
+
+                developed: np.ndarray | None = None
+                try:
+                    # Single-Pass Multi-Recipe: decode + develop ONCE per photo, fan out to all recipes!
+                    developed = await asyncio.to_thread(
+                        _render_developed_image,
+                        item,
+                        recipe_obj,
+                        self.registry,
+                        self.catalog.cache_dir,
+                        decode_max_edge,
+                    )
+                except Exception as exc:
+                    for _ in active_targets:
+                        state["errors"].append({"id": vc_id, "error": str(exc)})
+                        await _advance_progress()
+                    gc.collect()
+                    return
+
+                try:
+                    multi = len(active_targets) > 1
+                    for rec, out_p in active_targets:
+                        if job_id in self._cancel_flags:
+                            break
+                        label_prefix = f"[{rec.recipeLabel}] " if getattr(rec, "recipeLabel", None) else ""
+                        state["filename"] = f"{label_prefix}{item['fileName']}"
+                        try:
+                            saved = await asyncio.to_thread(
+                                _finalize_and_save_recipe,
+                                developed,
+                                src_path,
+                                out_p,
+                                rec,
+                                self.registry,
+                                copy_input=multi,
+                            )
+                            state["outputs"].append(str(saved))
+                        except Exception as exc:
+                            state["errors"].append({"id": vc_id, "error": str(exc)})
+                        finally:
+                            await _advance_progress()
+                finally:
+                    del developed
+                    gc.collect()
+
+        await asyncio.gather(*(_worker_photo(idx, vid) for idx, vid in enumerate(vc_ids, start=1)))
 
         if job_id in self._cancel_flags:
             self._cancel_flags.discard(job_id)

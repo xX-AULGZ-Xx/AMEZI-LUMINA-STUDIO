@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import re
 import shutil
 import uuid
@@ -11,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.core.raw_loader import extract_exif, is_supported_image
+from app.core.raw_loader import extract_exif, get_available_ram_gb, is_raw_file, is_supported_image
 from app.core.recipe import EditRecipe
 from app.db.catalog import CatalogDB
 
@@ -114,12 +115,24 @@ def collect_supported_files(paths: list[Path]) -> list[Path]:
     return files
 
 
+def _compute_import_workers(max_workers: int, avail_ram_gb: float | None = None) -> int:
+    """Phase 49 Smart RAM-Aware Import Worker Cap (1-3 workers for 16-bit preview generation)."""
+    cap = max(1, int(max_workers))
+    ram_gb = get_available_ram_gb() if avail_ram_gb is None else float(avail_ram_gb)
+    if ram_gb < 4.0:
+        return 1
+    if ram_gb < 8.5:
+        return min(cap, 2)
+    return min(cap, 3)
+
+
 class ImportJobManager:
     def __init__(self, catalog: CatalogDB, max_workers: int = 4) -> None:
         self.catalog = catalog
+        self._max_workers = max(1, int(max_workers))
         self.jobs: dict[str, dict[str, Any]] = {}
         self._listeners: set[asyncio.Queue[dict[str, Any]]] = set()
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._executor = ThreadPoolExecutor(max_workers=self._max_workers)
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -178,6 +191,11 @@ class ImportJobManager:
 
         async def _process_one(idx: int, fpath: Path) -> None:
             try:
+                state["currentFile"] = (
+                    f"Generating 16-bit preview: {fpath.name}" if is_raw_file(fpath) else fpath.name
+                )
+                await self._broadcast(dict(state))
+
                 def _do_import() -> tuple[dict[str, Any] | None, bool]:
                     effective_path = prepare_destination_file(
                         fpath,
@@ -195,10 +213,11 @@ class ImportJobManager:
                         skip_duplicates=skip_duplicates,
                         preset_recipe=preset_recipe,
                         keywords=keywords,
+                        build_develop_preview=True,
+                        preview_max_edge=2048,
                     )
 
                 item, skipped = await loop.run_in_executor(self._executor, _do_import)
-                state["currentFile"] = fpath.name
                 if skipped:
                     state["skippedDuplicates"] += 1
                 elif item is not None:
@@ -209,12 +228,13 @@ class ImportJobManager:
                 state["current"] += 1
                 await self._broadcast(dict(state))
 
-        # Process in bounded concurrent batches so UI sees steady progress without flooding SQLite
-        batch_size = 4
+        # Process in RAM-aware bounded concurrent batches (Capture One / Lightroom-style 2048px 16-bit preview gen)
+        batch_size = _compute_import_workers(self._max_workers)
         indexed = list(enumerate(files, start=1))
         for i in range(0, len(indexed), batch_size):
             batch = indexed[i : i + batch_size]
             await asyncio.gather(*(_process_one(idx, f) for idx, f in batch))
+            gc.collect()
 
         state["status"] = "completed" if not state["errors"] else "completed_with_errors"
         state["currentFile"] = ""

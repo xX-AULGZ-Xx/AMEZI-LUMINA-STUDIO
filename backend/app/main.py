@@ -497,7 +497,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if entry["alreadyImported"]:
                 skipped += 1
                 continue
-            item, was_skipped = catalog.import_single_file(Path(entry["path"]), skip_duplicates=True)
+            item, was_skipped = catalog.import_single_file(
+                Path(entry["path"]),
+                skip_duplicates=True,
+                build_develop_preview=True,
+                preview_max_edge=2048,
+            )
             if was_skipped:
                 skipped += 1
             elif item is not None:

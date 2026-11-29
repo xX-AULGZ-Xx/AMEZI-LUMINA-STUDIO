@@ -2988,6 +2988,137 @@ def test_directional_glow_streak_wysiwyg_resolution_parity() -> None:
     assert abs(outs[0] - outs[1]) < 0.05
 
 
+def test_phase49_smart_ram_export_concurrency_and_early_resize() -> None:
+    from app.core.job_queue import _compute_decode_max_edge, _compute_safe_concurrency
+    from app.core.raw_loader import get_available_ram_gb
+    from app.core.recipe import EditRecipe, ExportSettings
+
+    assert get_available_ram_gb() > 0.1
+
+    rec_base = EditRecipe()
+    web_2048 = ExportSettings(outputDir=".", resizeMode="long_edge", resizeLongEdge=2048, concurrency=3)
+    full_res = ExportSettings(outputDir=".", resizeMode="none", concurrency=3)
+    upscale_2x = ExportSettings(outputDir=".", resizeMode="long_edge", resizeLongEdge=2048, aiUpscale="2x", concurrency=3)
+
+    # 1. Early Smart Resize (crop-aware)
+    assert _compute_decode_max_edge(rec_base, [web_2048]) == 2560
+    assert _compute_decode_max_edge(rec_base, [full_res]) is None
+    assert _compute_decode_max_edge(rec_base, [web_2048, full_res]) is None
+    assert _compute_decode_max_edge(rec_base, [upscale_2x]) is None
+
+    rec_crop_half = EditRecipe.model_validate({"crop": {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}})
+    assert _compute_decode_max_edge(rec_crop_half, [web_2048]) == 5120
+
+    # 2. RAM-Aware & AI-Aware Concurrency
+    assert _compute_safe_concurrency([web_2048], avail_ram_gb=3.0) == 1
+    assert _compute_safe_concurrency([web_2048], avail_ram_gb=6.5) == 2
+    assert _compute_safe_concurrency([web_2048], avail_ram_gb=16.0) == 3
+    assert _compute_safe_concurrency([upscale_2x], avail_ram_gb=32.0) == 1
+
+    ai_item = {"recipe": EditRecipe.model_validate({"retouch": {"enabled": True, "skinSmooth": 0.4}}).model_dump()}
+    assert _compute_safe_concurrency([web_2048], items=[ai_item], avail_ram_gb=32.0) == 1
+
+
+def test_phase49_single_pass_multi_recipe_export(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.core import job_queue as jq
+    from app.core.recipe import ExportSettings
+
+    app = create_app(data_dir=tmp_path / "app_data_p49_export")
+    client = TestClient(app)
+
+    arr = np.full((800, 1200, 3), [135, 160, 190], dtype=np.uint8)
+    arr[200:600, 300:900] = [210, 145, 115]
+    src = tmp_path / "studio_sample.jpg"
+    Image.fromarray(arr).save(src, quality=95)
+
+    res = client.post("/api/catalog/import", json={"paths": [str(src)]})
+    assert res.status_code == 200
+    vc_id = res.json()["items"][0]["id"]
+
+    render_calls = {"count": 0}
+    orig_render = jq._render_developed_image
+
+    def _spy_render(*args, **kwargs):
+        render_calls["count"] += 1
+        return orig_render(*args, **kwargs)
+
+    monkeypatch.setattr(jq, "_render_developed_image", _spy_render)
+
+    out_dir = tmp_path / "multi_out"
+    rec1 = ExportSettings(
+        outputDir=str(out_dir),
+        recipeLabel="Web600",
+        format="jpeg",
+        resizeMode="long_edge",
+        resizeLongEdge=600,
+    )
+    rec2 = ExportSettings(
+        outputDir=str(out_dir),
+        recipeLabel="Thumb400",
+        format="webp",
+        resizeMode="long_edge",
+        resizeLongEdge=400,
+    )
+
+    jm = app.state.job_manager
+    state = jm.create_job([vc_id], total_override=2)
+    asyncio.run(jm.run_multi_recipe_job(state["jobId"], [vc_id], [rec1, rec2]))
+
+    assert state["status"] == "completed"
+    assert len(state["outputs"]) == 2
+    assert render_calls["count"] == 1  # Decoded & developed ONCE for both recipes!
+
+    sizes = sorted(Image.open(p).size for p in state["outputs"])
+    assert sizes == [(400, 267), (600, 400)]
+
+
+def test_phase49_import_16bit_preview_generation_and_ram_workers(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.core import raw_loader as rl
+    from app.core.import_queue import ImportJobManager, _compute_import_workers
+
+    # 1. RAM-aware import workers
+    assert _compute_import_workers(4, avail_ram_gb=3.0) == 1
+    assert _compute_import_workers(4, avail_ram_gb=6.0) == 2
+    assert _compute_import_workers(4, avail_ram_gb=16.0) == 3
+
+    # 2. ensure_develop_preview_16bit generates float16 disk cache without bloating RAM LRU
+    fake_raw = tmp_path / "IMG_0001.CR2"
+    fake_raw.write_bytes(b"FAKE_RAW_HEADER")
+    cache_dir = tmp_path / "cache"
+
+    decode_calls = {"count": 0}
+
+    def _fake_linear_decode(path, max_edge=None, raw_settings=None):
+        decode_calls["count"] += 1
+        return np.full((1365, 2048, 3), 0.5, dtype=np.float32)
+
+    monkeypatch.setattr(rl, "load_raw_linear_scene", _fake_linear_decode)
+    rl.trim_proxy_ram_cache(keep_items=0)
+
+    out_npy = rl.ensure_develop_preview_16bit(fake_raw, cache_dir, "hash_p49_raw", max_edge=2048)
+    assert out_npy is not None and out_npy.exists()
+    assert decode_calls["count"] == 1
+    assert rl.get_proxy_cache_stats(cache_dir)["ramItems"] == 0  # RAM LRU stays clean during bulk import!
+
+    # Second call reuses existing disk cache with zero re-decode
+    out_npy2 = rl.ensure_develop_preview_16bit(fake_raw, cache_dir, "hash_p49_raw", max_edge=2048)
+    assert out_npy2 == out_npy
+    assert decode_calls["count"] == 1
+
+    # 3. Async ImportJobManager runs cleanly with build_develop_preview=True
+    app = create_app(data_dir=tmp_path / "app_data_p49_imp")
+    img_path = tmp_path / "imp_test.jpg"
+    Image.fromarray(np.full((320, 480, 3), 140, dtype=np.uint8)).save(img_path, quality=90)
+    imgr = ImportJobManager(app.state.catalog, max_workers=3)
+    st = imgr.create_job(1)
+    asyncio.run(imgr.run_import_job(st["jobId"], [img_path]))
+    assert st["status"] == "completed"
+    assert st["importedCount"] == 1
+
+
+
 
 
 

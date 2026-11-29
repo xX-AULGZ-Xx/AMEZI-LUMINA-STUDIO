@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
+import sys
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -37,6 +39,41 @@ def is_supported_image(path: Path) -> bool:
 
 def is_raw_file(path: Path) -> bool:
     return path.suffix.lower() in RAW_EXTENSIONS
+
+
+def get_available_ram_gb() -> float:
+    """Return currently available physical system RAM in GiB (Windows-native via GlobalMemoryStatusEx)."""
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullAvailPhys) / float(1024 ** 3)
+        except Exception:
+            pass
+    else:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        kb = int(line.split()[1])
+                        return float(kb) / float(1024 ** 2)
+        except Exception:
+            pass
+    return 8.0
 
 
 def compute_file_hash(path: Path) -> str:
@@ -137,18 +174,25 @@ def load_raw_linear_scene(
             gamma=(1.0, 1.0),
         )
     # Restore true linear scene exposure: [0.0 .. 4.0] with +2 stops unclipped highlight headroom!
-    img = (rgb16.astype(np.float32) / 65535.0) * 4.0
+    # In-place scaling + immediate del rgb16 avoids holding 2 full-res arrays simultaneously (~250-500 MB peak savings).
+    img = rgb16.astype(np.float32)
+    del rgb16
+    img *= 4.0 / 65535.0
 
     # Match baseline linear exposure gain to camera's embedded JPEG mid-tone (scalar only — zero clipping!)
+    # Compute on subsampled preview (~512px) instead of full 21-45MP array (~500 MB peak RAM saved + 20x faster!).
     embedded = _extract_embedded_raw_preview(path)
     if embedded is not None:
-        aligned = align_embedded_to_raw(np.clip(img, 0.0, 1.0), embedded)
+        stride = max(1, max(img.shape[0], img.shape[1]) // 512)
+        small_img = img[::stride, ::stride]
+        aligned = align_embedded_to_raw(np.clip(small_img, 0.0, 1.0), embedded)
         ref_lin = np.power(np.clip(aligned, 0.0, 1.0), 2.2)
-        src_med = float(np.median(img))
+        src_med = float(np.median(small_img))
         ref_med = float(np.median(ref_lin))
+        del small_img, aligned, ref_lin, embedded
         if src_med > 1e-3 and ref_med > 1e-3:
             gain = float(np.clip(ref_med / src_med, 0.5, 3.0))
-            img = img * gain
+            img *= gain
 
     if max_edge is not None:
         h, w = img.shape[:2]
@@ -161,7 +205,8 @@ def load_raw_linear_scene(
                 (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
                 interpolation=interp,
             )
-    return np.maximum(img, 0.0)
+    np.maximum(img, 0.0, out=img)
+    return img
 
 
 # Exact 16-bit float32 linear color-space conversion matrices to Linear sRGB (D65)
@@ -304,7 +349,9 @@ def load_image_float32(
                 output_color=rawpy.ColorSpace.sRGB,
                 gamma=(2.222, 4.5),
             )
-        img = rgb16.astype(np.float32) / 65535.0
+        img = rgb16.astype(np.float32)
+        del rgb16
+        img *= 1.0 / 65535.0
     else:
         # Read embedded ICC profile lazily from header (<1ms) so 16-bit TIFF/PNG/JPEG wide-gamut
         # files (ProPhoto RGB, Adobe RGB, Display P3) are accurately color-managed into sRGB!
@@ -324,16 +371,20 @@ def load_image_float32(
                 cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGRA2RGB)
             else:
                 cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-            img = cv_img.astype(np.float32) / 65535.0
+            img = cv_img.astype(np.float32)
+            del cv_img
+            img *= 1.0 / 65535.0
             if icc_bytes:
                 img = convert_icc_to_srgb_float32(img, icc_bytes)
         else:
+            del cv_img
             with Image.open(path) as pil_img:
                 if icc_bytes is None:
                     icc_bytes = pil_img.info.get("icc_profile")
                 pil_img = ImageOps.exif_transpose(pil_img)
                 rgb8 = pil_img.convert("RGB")
-                img = np.asarray(rgb8, dtype=np.float32) / 255.0
+                img = np.array(rgb8, dtype=np.float32)
+                img *= 1.0 / 255.0
             if icc_bytes:
                 img = convert_icc_to_srgb_float32(img, icc_bytes)
 
@@ -345,7 +396,8 @@ def load_image_float32(
             new_w = max(1, int(round(w * scale)))
             new_h = max(1, int(round(h * scale)))
             img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    return np.clip(img, 0.0, 1.0)
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
 
 
 def _save_proxy16_png(arr_f32: np.ndarray, out_path: Path, max_dim: int = 2048) -> tuple[int, int]:
@@ -470,6 +522,54 @@ def get_proxy_cache_stats(cache_dir: Path) -> dict[str, Any]:
         "diskFiles": disk_files,
         "diskMb": round(disk_bytes / (1024 * 1024), 2),
     }
+
+
+def trim_proxy_ram_cache(keep_items: int = 2) -> int:
+    """Evict oldest RAM LRU proxy16 entries to free RAM during heavy batch export (disk cache stays intact)."""
+    keep = max(0, int(keep_items))
+    evicted = 0
+    with _PROXY16_CACHE_LOCK:
+        while len(_PROXY16_RAM_CACHE) > keep:
+            _PROXY16_RAM_CACHE.popitem(last=False)
+            evicted += 1
+    return evicted
+
+
+def ensure_develop_preview_16bit(
+    src_path: Path,
+    cache_dir: Path,
+    file_hash: str,
+    raw_settings: RawSettings | None = None,
+    max_edge: int = 2048,
+) -> Path | None:
+    """
+    Phase 49 (Capture One / Lightroom-style Import Preview Gen):
+    Pre-generate the 2048px 16-bit Scene-Referred Linear RAW Develop cache ({file_hash}_linear16.npy)
+    on disk during import so opening any RAW in Develop is instant (zero decode wait!).
+    Does NOT push into _PROXY16_RAM_CACHE so importing 100+ RAW files stays flat in RAM.
+    """
+    if not is_raw_file(src_path):
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lin_cache = cache_dir / (
+        f"{file_hash}_linear16_{int(max_edge)}.npy" if max_edge > 2048 else f"{file_hash}_linear16.npy"
+    )
+    if lin_cache.exists():
+        try:
+            arr_meta = np.load(lin_cache, mmap_mode="r")
+            if max(arr_meta.shape[:2]) >= int(max_edge) - 8:
+                del arr_meta
+                return lin_cache
+            del arr_meta
+        except Exception:
+            pass
+
+    img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
+    try:
+        np.save(lin_cache, img_f32.astype(np.float16))
+    finally:
+        del img_f32
+    return lin_cache
 
 
 def clear_proxy_cache(cache_dir: Path, *, clear_disk: bool = False) -> dict[str, Any]:
