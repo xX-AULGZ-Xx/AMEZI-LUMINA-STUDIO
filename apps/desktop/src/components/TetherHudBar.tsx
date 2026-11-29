@@ -51,7 +51,9 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
   }, [status.active, status.sourceMode]);
 
   const canRemoteCapture =
-    status.sourceMode === "digicamcontrol" || status.sourceMode === "wifi_ccapi";
+    status.sourceMode === "digicamcontrol" ||
+    status.sourceMode === "wifi_ccapi" ||
+    status.sourceMode === "wifi_ptpip";
 
   // F12 remote capture shortcut when digiCamControl or Canon CCAPI WiFi tether is active
   useEffect(() => {
@@ -133,6 +135,22 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
 
         {status.cameraName && (
           <span style={{ color: "var(--text-1)", fontWeight: 600 }}>{status.cameraName}</span>
+        )}
+        {status.sourceMode === "wifi_ptpip" && status.wifiInfo?.sdioReady && (
+          <span
+            style={{
+              padding: "1px 6px",
+              borderRadius: 4,
+              background: "rgba(52,211,153,0.18)",
+              border: "1px solid rgba(52,211,153,0.45)",
+              color: "#34d399",
+              fontSize: 10,
+              fontWeight: 700,
+            }}
+            title="Sony SDIO PC Remote active (-PC- White)"
+          >
+            PC-REMOTE
+          </span>
         )}
         {status.sessionName && (
           <span style={{ color: "#7dd3fc" }}>· {status.sessionName}</span>

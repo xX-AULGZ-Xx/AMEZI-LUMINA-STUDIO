@@ -2802,6 +2802,113 @@ def test_phase45_wifi_ftp_and_upload_tether(tmp_path: Path) -> None:
     assert len(disc.json()["lanIps"]) >= 1
 
 
+def test_phase47_sony_sdio_persistent_ptpip_handshake_and_ram_download(tmp_path: Path) -> None:
+    import io
+    import socket
+    import struct
+    import threading
+    from app.core.wifi_tether import SonyPTPIPClient, _read_ptpip_packet
+
+    # Prepare a real JPEG payload simulating Sony ZV-E10 RAM buffer (0xFFFFC001)
+    jpeg_buf = io.BytesIO()
+    Image.fromarray(np.full((48, 64, 3), 180, dtype=np.uint8), mode="RGB").save(jpeg_buf, format="JPEG")
+    jpeg_bytes = jpeg_buf.getvalue()
+
+    seen_opcodes: list[tuple[int, list[int]]] = []
+    ram_ready = {"flag": False}
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def _send_ptp_data_and_ok(conn: socket.socket, tx: int, data: bytes) -> None:
+        if data:
+            conn.sendall(struct.pack("<IIIQ", 20, 9, tx, len(data)))
+            conn.sendall(struct.pack("<III", 12 + len(data), 12, tx) + data)
+        conn.sendall(struct.pack("<IIHI", 14, 7, 0x2001, tx))
+
+    def _mock_sony_camera() -> None:
+        try:
+            cmd_c, _ = srv.accept()
+            evt_c: socket.socket | None = None
+            pkt_t, _ = _read_ptpip_packet(cmd_c)
+            assert pkt_t == 1
+            # InitCommandAck: conn_num=1, 16-byte GUID, UTF-16LE "ZV-E10"
+            ack_payload = struct.pack("<I", 1) + b"\x00" * 16 + "ZV-E10\x00".encode("utf-16-le")
+            cmd_c.sendall(struct.pack("<II", 8 + len(ack_payload), 2) + ack_payload)
+
+            evt_c, _ = srv.accept()
+            epkt_t, _ = _read_ptpip_packet(evt_c)
+            assert epkt_t == 3
+            evt_c.sendall(struct.pack("<II", 8, 4))
+
+            while True:
+                pt, pl = _read_ptpip_packet(cmd_c)
+                if pt != 6:
+                    continue
+                data_phase, opcode, tx = struct.unpack("<IHI", pl[:10])
+                params = list(struct.unpack(f"<{ (len(pl) - 10) // 4 }I", pl[10:])) if len(pl) > 10 else []
+                if data_phase == 2:
+                    # Consume StartDataPacket + EndDataPacket
+                    _read_ptpip_packet(cmd_c)
+                    _read_ptpip_packet(cmd_c)
+                seen_opcodes.append((opcode, params))
+                if opcode == 0x1003:  # CloseSession
+                    _send_ptp_data_and_ok(cmd_c, tx, b"")
+                    break
+                elif opcode == 0x1015 and params == [0xD215]:  # ObjectInMemory
+                    val = 0x8001 if ram_ready["flag"] else 0x0000
+                    _send_ptp_data_and_ok(cmd_c, tx, struct.pack("<H", val))
+                elif opcode == 0x1008 and params == [0xFFFFC001]:  # GetObjectInfo
+                    fn_u16 = "DSC00999.JPG\x00".encode("utf-16-le")
+                    info_data = b"\x00" * 52 + bytes([len("DSC00999.JPG") + 1]) + fn_u16
+                    _send_ptp_data_and_ok(cmd_c, tx, info_data)
+                elif opcode == 0x1009 and params == [0xFFFFC001]:  # GetObject
+                    ram_ready["flag"] = False
+                    _send_ptp_data_and_ok(cmd_c, tx, jpeg_bytes)
+                elif opcode == 0x9207 and params == [0xD2C2]:  # Shutter press
+                    ram_ready["flag"] = True
+                    _send_ptp_data_and_ok(cmd_c, tx, b"")
+                else:
+                    _send_ptp_data_and_ok(cmd_c, tx, b"")
+            cmd_c.close()
+            if evt_c:
+                evt_c.close()
+        except Exception:
+            pass
+        finally:
+            srv.close()
+
+    t = threading.Thread(target=_mock_sony_camera, daemon=True)
+    t.start()
+
+    cli = SonyPTPIPClient("127.0.0.1", port=port, timeout=3.0)
+    info = cli.connect(run_sdio_handshake=True)
+    try:
+        assert info["connected"] is True
+        assert info["sdioReady"] is True
+        assert info["model"] == "ZV-E10"
+        # Verify 3-phase SDIO_Connect (0x9201 phases 1,2,3) + SDIO_GetExtDeviceInfo (0x9202) ran!
+        assert (0x9201, [1, 0, 0]) in seen_opcodes
+        assert (0x9201, [2, 0, 0]) in seen_opcodes
+        assert (0x9202, [0x0000012C]) in seen_opcodes
+        assert (0x9201, [3, 0, 0]) in seen_opcodes
+
+        # Trigger Sony WiFi shutter -> mock camera sets ObjectInMemory = 0x8001
+        cap = cli.trigger_sony_shutter()
+        assert cap["ok"] is True
+        assert cli.poll_ram_object_ready() is True
+
+        # Download directly from Sony RAM handle 0xFFFFC001!
+        saved = cli.download_ram_shot(tmp_path / "sony_shots")
+        assert saved is not None and saved.exists() and saved.name == "DSC00999.JPG"
+        assert saved.read_bytes() == jpeg_bytes
+    finally:
+        cli.close()
+        t.join(timeout=2.0)
+
+
 
 
 

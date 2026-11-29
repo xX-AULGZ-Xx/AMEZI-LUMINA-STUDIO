@@ -13,12 +13,11 @@ from app.core.camera_bridge import pull_new_wpd_shots, snapshot_wpd_existing_nam
 from app.core.raw_loader import is_raw_file, is_supported_image
 from app.core.recipe import EditRecipe
 from app.core.wifi_tether import (
+    SonyPTPIPClient,
     StudioFTPServer,
     get_local_lan_ips,
     pull_new_ccapi_shots,
-    pull_new_ptpip_shots,
     snapshot_ccapi_urls,
-    snapshot_ptpip_handles,
 )
 from app.db.catalog import CatalogDB
 
@@ -80,6 +79,7 @@ class TetherManager:
         self._seen_wpd_names: set[str] = set()
         self._seen_ccapi_urls: set[str] = set()
         self._seen_ptpip_handles: set[int] = set()
+        self._ptpip_client: SonyPTPIPClient | None = None
         self._ftp_server: StudioFTPServer | None = None
         self._ftp_port: int = 2121
         self._ftp_user: str | None = None
@@ -145,6 +145,7 @@ class TetherManager:
                 "ccapiPort": self._ccapi_port,
                 "ptpipIp": self._ptpip_ip,
                 "ptpipPort": self._ptpip_port,
+                "sdioReady": bool(self._ptpip_client and self._ptpip_client.sdio_ready),
             },
         }
 
@@ -286,8 +287,18 @@ class TetherManager:
         elif self._source_mode == "wifi_ptpip":
             if not self._ptpip_ip:
                 raise ValueError("Missing Sony / PTP-IP camera IP address")
-            if not self._camera_name:
-                self._camera_name = f"Sony WiFi PTP/IP ({self._ptpip_ip})"
+            # Open persistent Sony SDIO PTP/IP session immediately so `-PC-` turns ORANGE -> WHITE!
+            client = SonyPTPIPClient(self._ptpip_ip, port=self._ptpip_port, timeout=4.0)
+            try:
+                info = client.connect(run_sdio_handshake=True)
+                self._ptpip_client = client
+                if not self._camera_name:
+                    self._camera_name = str(info.get("model") or f"Sony WiFi ({self._ptpip_ip})")
+            except Exception:
+                client.close()
+                self._ptpip_client = None
+                if not self._camera_name:
+                    self._camera_name = f"Sony WiFi PTP/IP ({self._ptpip_ip})"
         self._preset_id = preset_id or None
         if copy_mode in ("none", "preset", "last_shot", "active_photo"):
             self._copy_mode = copy_mode
@@ -326,8 +337,11 @@ class TetherManager:
                 self._seen_wpd_names = snapshot_wpd_existing_names(self._camera_name)
             elif self._source_mode == "wifi_ccapi" and self._ccapi_ip:
                 self._seen_ccapi_urls = snapshot_ccapi_urls(self._ccapi_ip, self._ccapi_port)
-            elif self._source_mode == "wifi_ptpip" and self._ptpip_ip:
-                self._seen_ptpip_handles = snapshot_ptpip_handles(self._ptpip_ip, self._ptpip_port)
+            elif self._source_mode == "wifi_ptpip" and self._ptpip_client is not None:
+                try:
+                    self._seen_ptpip_handles = set(self._ptpip_client.list_object_handles())
+                except Exception:
+                    self._seen_ptpip_handles = set()
 
         self._active = True
         self._stop_evt.clear()
@@ -364,6 +378,11 @@ class TetherManager:
         await self._broadcast({"type": "status", "status": self.status()})
         return self.status()
 
+    def trigger_ptpip_capture(self) -> dict[str, Any]:
+        if self._ptpip_client is None or not self._ptpip_client.is_connected:
+            raise RuntimeError("Sony WiFi PTP/IP camera is not connected")
+        return self._ptpip_client.trigger_sony_shutter()
+
     async def stop(self) -> dict[str, Any]:
         self._active = False
         self._paused = False
@@ -374,6 +393,9 @@ class TetherManager:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
+        if self._ptpip_client is not None:
+            self._ptpip_client.close()
+            self._ptpip_client = None
         await self._broadcast({"type": "status", "status": self.status()})
         return self.status()
 
@@ -406,15 +428,37 @@ class TetherManager:
                             self._seen_ccapi_urls,
                         )
                 elif self._source_mode == "wifi_ptpip" and self._ptpip_ip:
-                    wpd_poll_counter += 1
-                    if wpd_poll_counter >= 4:
-                        wpd_poll_counter = 0
-                        pull_new_ptpip_shots(
-                            self._ptpip_ip,
-                            self._ptpip_port,
-                            self._folder,
-                            self._seen_ptpip_handles,
-                        )
+                    # Persistent Sony SDIO PC Remote session (keeps -PC- WHITE and streams shots from RAM!)
+                    if self._ptpip_client is None or not self._ptpip_client.is_connected:
+                        wpd_poll_counter += 1
+                        if wpd_poll_counter >= 6:
+                            wpd_poll_counter = 0
+                            try:
+                                cli = SonyPTPIPClient(self._ptpip_ip, port=self._ptpip_port, timeout=3.5)
+                                cli.connect(run_sdio_handshake=True)
+                                self._ptpip_client = cli
+                                self._broadcast_threadsafe({"type": "status", "status": self.status()})
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            if self._ptpip_client.poll_ram_object_ready():
+                                self._ptpip_client.download_ram_shot(self._folder)
+                            elif not self._ptpip_client.sdio_ready:
+                                # Fallback to standard PTP object handle polling for non-SDIO cameras
+                                wpd_poll_counter += 1
+                                if wpd_poll_counter >= 4:
+                                    wpd_poll_counter = 0
+                                    for h in self._ptpip_client.list_object_handles():
+                                        if h in self._seen_ptpip_handles:
+                                            continue
+                                        fn = self._ptpip_client.get_object_filename(h)
+                                        self._seen_ptpip_handles.add(h)
+                                        if fn:
+                                            self._ptpip_client.download_object(h, self._folder, fn)
+                        except Exception:
+                            self._ptpip_client.close()
+                            self._ptpip_client = None
 
                 if self._folder.exists():
                     candidates: list[Path] = []

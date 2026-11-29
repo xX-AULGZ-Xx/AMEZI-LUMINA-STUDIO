@@ -480,6 +480,7 @@ _PTPIP_INIT_EVT_REQ = 3
 _PTPIP_INIT_EVT_ACK = 4
 _PTPIP_CMD_REQ = 6
 _PTPIP_CMD_RESP = 7
+_PTPIP_EVENT = 8
 _PTPIP_START_DATA = 9
 _PTPIP_DATA = 10
 _PTPIP_END_DATA = 12
@@ -491,6 +492,16 @@ _PTP_OP_GET_STORAGE_IDS = 0x1004
 _PTP_OP_GET_OBJECT_HANDLES = 0x1007
 _PTP_OP_GET_OBJECT_INFO = 0x1008
 _PTP_OP_GET_OBJECT = 0x1009
+_PTP_OP_GET_DEVICE_PROP_VALUE = 0x1015
+
+# Sony Vendor Extension Opcodes & Properties (SDIO — PC Remote mode)
+_PTP_OP_SONY_SDIO_CONNECT = 0x9201
+_PTP_OP_SONY_SDIO_GET_EXT_DEV_INFO = 0x9202
+_PTP_OP_SONY_SDIO_CONTROL_DEVICE = 0x9207
+_PTP_PROP_SONY_OBJECT_IN_MEMORY = 0xD215
+_PTP_PROP_SONY_AF_HALF_PRESS = 0xD2C1
+_PTP_PROP_SONY_SHUTTER_FULL = 0xD2C2
+_SONY_RAM_OBJECT_HANDLE = 0xFFFFC001
 
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:
@@ -527,8 +538,12 @@ def _parse_ptp_string(data: bytes, offset: int) -> tuple[str, int]:
 
 class SonyPTPIPClient:
     """
-    Pure-Python CIPA DC-005 PTP/IP client (TCP port 15740) compatible with
-    Sony Alpha (A7 IV / A7R V / A7C II / A9 / FX3), Sony ZV-E10, Nikon Z, and Canon WiFi.
+    Persistent, thread-safe CIPA DC-005 PTP/IP + Sony SDIO PC Remote client (TCP 15740)
+    compatible with Sony ZV-E10 Mark 1, Sony Alpha (A7 IV / A7R V / A7C II / A9 / FX3),
+    Nikon Z, and Canon WiFi cameras.
+    Completes Sony's 3-phase SDIO_Connect (0x9201) + SDIO_GetExtDeviceInfo (0x9202)
+    handshake so `-PC-` turns from ORANGE to WHITE, streams captured photos directly
+    from camera RAM (0xFFFFC001), and supports WiFi Remote Shutter (0x9207).
     """
 
     def __init__(self, ip: str, port: int = 15740, host_name: str = "AMEZI Studio", timeout: float = 4.0) -> None:
@@ -536,74 +551,109 @@ class SonyPTPIPClient:
         self.port = int(port)
         self.host_name = host_name
         self.timeout = timeout
+        self._lock = threading.Lock()
         self._cmd_sock: socket.socket | None = None
         self._evt_sock: socket.socket | None = None
         self._tx_id: int = 1
         self._session_open: bool = False
+        self.sdio_ready: bool = False
         self.friendly_name: str = ""
         self.manufacturer: str = ""
         self.model: str = ""
 
-    def connect(self) -> dict[str, Any]:
-        self.close()
-        guid = uuid.uuid5(uuid.NAMESPACE_DNS, "amezi.lumina.studio.tether").bytes
-        name_u16 = (self.host_name + "\x00").encode("utf-16-le")
-        init_payload = guid + name_u16 + struct.pack("<I", 0x00010000)
-        init_pkt = struct.pack("<II", 8 + len(init_payload), _PTPIP_INIT_CMD_REQ) + init_payload
+    @property
+    def is_connected(self) -> bool:
+        return self._cmd_sock is not None and self._session_open
 
-        cmd_sock = socket.create_connection((self.ip, self.port), timeout=self.timeout)
-        cmd_sock.settimeout(self.timeout)
-        self._cmd_sock = cmd_sock
-        cmd_sock.sendall(init_pkt)
+    def connect(self, *, run_sdio_handshake: bool = True) -> dict[str, Any]:
+        with self._lock:
+            self._close_unlocked()
+            guid = uuid.uuid5(uuid.NAMESPACE_DNS, "amezi.lumina.studio.tether").bytes
+            name_u16 = (self.host_name + "\x00").encode("utf-16-le")
+            init_payload = guid + name_u16 + struct.pack("<I", 0x00010000)
+            init_pkt = struct.pack("<II", 8 + len(init_payload), _PTPIP_INIT_CMD_REQ) + init_payload
 
-        pkt_type, ack = _read_ptpip_packet(cmd_sock)
-        if pkt_type != _PTPIP_INIT_CMD_ACK or len(ack) < 20:
-            self.close()
-            raise ConnectionError(f"Camera rejected PTP/IP handshake (type={pkt_type})")
+            cmd_sock = socket.create_connection((self.ip, self.port), timeout=self.timeout)
+            cmd_sock.settimeout(self.timeout)
+            self._cmd_sock = cmd_sock
+            cmd_sock.sendall(init_pkt)
 
-        conn_num = struct.unpack("<I", ack[0:4])[0]
-        # Friendly name starts at byte 20 (after 4-byte conn_num + 16-byte camera GUID)
-        raw_name = ack[20:]
-        if len(raw_name) >= 2:
-            self.friendly_name = raw_name.decode("utf-16-le", errors="ignore").split("\x00", 1)[0].strip()
+            pkt_type, ack = _read_ptpip_packet(cmd_sock)
+            if pkt_type != _PTPIP_INIT_CMD_ACK or len(ack) < 20:
+                self._close_unlocked()
+                raise ConnectionError(f"Camera rejected PTP/IP handshake (type={pkt_type})")
 
-        # Open paired Event channel (required by Sony / Canon / Nikon PTP/IP spec)
-        evt_sock = socket.create_connection((self.ip, self.port), timeout=self.timeout)
-        evt_sock.settimeout(self.timeout)
-        self._evt_sock = evt_sock
-        evt_pkt = struct.pack("<III", 12, _PTPIP_INIT_EVT_REQ, conn_num)
-        evt_sock.sendall(evt_pkt)
-        epkt_type, _ = _read_ptpip_packet(evt_sock)
-        if epkt_type != _PTPIP_INIT_EVT_ACK:
-            self.close()
-            raise ConnectionError(f"Camera rejected PTP/IP event channel (type={epkt_type})")
+            conn_num = struct.unpack("<I", ack[0:4])[0]
+            raw_name = ack[20:]
+            if len(raw_name) >= 2:
+                self.friendly_name = raw_name.decode("utf-16-le", errors="ignore").split("\x00", 1)[0].strip()
 
-        # Open PTP Session #1 & query DeviceInfo
-        self._ptp_command(_PTP_OP_OPEN_SESSION, [1])
-        self._session_open = True
+            # Open paired Event channel (required by Sony / Canon / Nikon PTP/IP spec)
+            evt_sock = socket.create_connection((self.ip, self.port), timeout=self.timeout)
+            evt_sock.settimeout(self.timeout)
+            self._evt_sock = evt_sock
+            evt_pkt = struct.pack("<III", 12, _PTPIP_INIT_EVT_REQ, conn_num)
+            evt_sock.sendall(evt_pkt)
+            epkt_type, _ = _read_ptpip_packet(evt_sock)
+            if epkt_type != _PTPIP_INIT_EVT_ACK:
+                self._close_unlocked()
+                raise ConnectionError(f"Camera rejected PTP/IP event channel (type={epkt_type})")
+            # Switch event channel to non-blocking / short timeout for async event peeking
+            evt_sock.settimeout(0.02)
+
+            # Open PTP Session #1 & query DeviceInfo
+            self._ptp_command_unlocked(_PTP_OP_OPEN_SESSION, [1])
+            self._session_open = True
+            try:
+                _, dev_data = self._ptp_command_unlocked(_PTP_OP_GET_DEVICE_INFO, [])
+                self._parse_device_info(dev_data)
+            except Exception:
+                pass
+
+            if run_sdio_handshake:
+                self._complete_sony_sdio_handshake_unlocked()
+
+            return {
+                "connected": True,
+                "sdioReady": self.sdio_ready,
+                "ip": self.ip,
+                "port": self.port,
+                "model": self.model or self.friendly_name or f"WiFi Camera ({self.ip})",
+                "manufacturer": self.manufacturer or "Sony / PTP-IP",
+                "friendlyName": self.friendly_name,
+            }
+
+    def _complete_sony_sdio_handshake_unlocked(self) -> bool:
+        """
+        Execute Sony's 3-phase SDIO PC Remote handshake (0x9201 phase 1, 2 -> 0x9202 -> 0x9201 phase 3).
+        This transitions the `-PC-` indicator on Sony ZV-E10 / Alpha LCD from ORANGE to WHITE!
+        """
         try:
-            _, dev_data = self._ptp_command(_PTP_OP_GET_DEVICE_INFO, [])
-            self._parse_device_info(dev_data)
+            r1, _ = self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONNECT, [1, 0, 0])
+            if r1 != 0x2001:
+                self.sdio_ready = False
+                return False
+            r2, _ = self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONNECT, [2, 0, 0])
+            if r2 != 0x2001:
+                self.sdio_ready = False
+                return False
+            # Query Sony Extended Device Info (try protocol v300=0x12C, fallback v200=0xC8)
+            r_ext, _ = self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_GET_EXT_DEV_INFO, [0x0000012C])
+            if r_ext != 0x2001:
+                self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_GET_EXT_DEV_INFO, [0x000000C8])
+            r3, _ = self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONNECT, [3, 0, 0])
+            self.sdio_ready = r3 == 0x2001
+            return self.sdio_ready
         except Exception:
-            pass
-
-        return {
-            "connected": True,
-            "ip": self.ip,
-            "port": self.port,
-            "model": self.model or self.friendly_name or f"WiFi Camera ({self.ip})",
-            "manufacturer": self.manufacturer or "Sony / PTP-IP",
-            "friendlyName": self.friendly_name,
-        }
+            self.sdio_ready = False
+            return False
 
     def _parse_device_info(self, data: bytes) -> None:
         if len(data) < 12:
             return
-        # StandardVersion(2) + VendorExtID(4) + VendorExtVer(2) + VendorExtDesc(str) + FunctionalMode(2)
-        # + 4x uint16-arrays + Manufacturer(str) + Model(str)
         off = 8
         _, off = _parse_ptp_string(data, off)
-        off += 2  # functional mode
+        off += 2
         for _ in range(4):
             if off + 4 > len(data):
                 return
@@ -612,17 +662,30 @@ class SonyPTPIPClient:
         self.manufacturer, off = _parse_ptp_string(data, off)
         self.model, _ = _parse_ptp_string(data, off)
 
-    def _ptp_command(self, opcode: int, params: list[int], read_timeout: float | None = None) -> tuple[int, bytes]:
+    def _ptp_command_unlocked(
+        self,
+        opcode: int,
+        params: list[int],
+        read_timeout: float | None = None,
+        data_out: bytes | None = None,
+    ) -> tuple[int, bytes]:
         if self._cmd_sock is None:
             raise ConnectionError("PTP/IP not connected")
         if read_timeout is not None:
             self._cmd_sock.settimeout(read_timeout)
         tx = self._tx_id
         self._tx_id += 1
-        # DataPhaseInfo(4)=1 (no data out), OpCode(2), TransactionID(4), Params(4*N)
-        body = struct.pack("<IHI", 1, opcode, tx) + b"".join(struct.pack("<I", p) for p in params)
+        data_phase = 2 if data_out is not None else 1
+        body = struct.pack("<IHI", data_phase, opcode, tx) + b"".join(struct.pack("<I", p) for p in params)
         pkt = struct.pack("<II", 8 + len(body), _PTPIP_CMD_REQ) + body
         self._cmd_sock.sendall(pkt)
+
+        if data_out is not None:
+            # StartDataPacket: len(4), type=9(4), tx(4), total_len(8)
+            start_pkt = struct.pack("<IIIQ", 20, _PTPIP_START_DATA, tx, len(data_out))
+            # EndDataPacket: len(4), type=12(4), tx(4), data(...)
+            end_pkt = struct.pack("<III", 12 + len(data_out), _PTPIP_END_DATA, tx) + data_out
+            self._cmd_sock.sendall(start_pkt + end_pkt)
 
         data_buf = bytearray()
         while True:
@@ -638,54 +701,156 @@ class SonyPTPIPClient:
                 if read_timeout is not None:
                     self._cmd_sock.settimeout(self.timeout)
                 return resp_code, bytes(data_buf)
-            # Ignore unexpected keepalive/other packets
+
+    def _drain_event_channel_unlocked(self) -> list[int]:
+        """Non-blocking peek of Sony/PTP-IP Event packets on the Event channel."""
+        events: list[int] = []
+        if self._evt_sock is None:
+            return events
+        for _ in range(8):
+            try:
+                pkt_type, payload = _read_ptpip_packet(self._evt_sock)
+                if pkt_type == _PTPIP_EVENT and len(payload) >= 2:
+                    ev_code = struct.unpack("<H", payload[0:2])[0]
+                    events.append(ev_code)
+            except socket.timeout:
+                break
+            except Exception:
+                break
+        return events
+
+    def poll_ram_object_ready(self) -> bool:
+        """
+        Check whether a newly captured photo is waiting in Sony camera RAM (0xFFFFC001)
+        by inspecting both the Event channel and Sony property 0xD215 (ObjectInMemory >= 0x8000).
+        """
+        with self._lock:
+            if not self.is_connected:
+                return False
+            events = self._drain_event_channel_unlocked()
+            # Sony 0xC201 = ObjectAdded, 0x4002 = standard ObjectAdded
+            if 0xC201 in events or 0x4002 in events:
+                return True
+            if self.sdio_ready:
+                try:
+                    resp, data = self._ptp_command_unlocked(
+                        _PTP_OP_GET_DEVICE_PROP_VALUE, [_PTP_PROP_SONY_OBJECT_IN_MEMORY]
+                    )
+                    if resp == 0x2001 and len(data) >= 2:
+                        val = struct.unpack("<H", data[0:2])[0]
+                        if val >= 0x8000:
+                            return True
+                except Exception:
+                    pass
+            return False
+
+    def download_ram_shot(self, dest_folder: Path) -> Path | None:
+        """Download the pending shot from Sony camera RAM (handle 0xFFFFC001) atomically."""
+        with self._lock:
+            if not self.is_connected:
+                return None
+            resp_info, info_data = self._ptp_command_unlocked(_PTP_OP_GET_OBJECT_INFO, [_SONY_RAM_OBJECT_HANDLE])
+            fname = None
+            if resp_info == 0x2001 and len(info_data) >= 53:
+                fname, _ = _parse_ptp_string(info_data, 52)
+            if not fname:
+                fname = f"SONY_{uuid.uuid4().hex[:6]}.jpg"
+            safe = _sanitize_rel_filename(fname)
+            dest_folder.mkdir(parents=True, exist_ok=True)
+            part_path = dest_folder / f".{safe}.part"
+            final_path = dest_folder / safe
+            if final_path.exists():
+                stem, suf = final_path.stem, final_path.suffix
+                idx = 1
+                while (dest_folder / f"{stem}_{idx}{suf}").exists():
+                    idx += 1
+                final_path = dest_folder / f"{stem}_{idx}{suf}"
+            resp_obj, obj_data = self._ptp_command_unlocked(
+                _PTP_OP_GET_OBJECT, [_SONY_RAM_OBJECT_HANDLE], read_timeout=30.0
+            )
+            if resp_obj != 0x2001 or not obj_data:
+                return None
+            part_path.write_bytes(obj_data)
+            os.replace(part_path, final_path)
+            return final_path
+
+    def trigger_sony_shutter(self) -> dict[str, Any]:
+        """Trigger remote WiFi autofocus + shutter release on Sony ZV-E10 / Alpha via SDIO_ControlDevice."""
+        import time
+
+        with self._lock:
+            if not self.is_connected:
+                raise ConnectionError("Sony WiFi PTP/IP session is not connected")
+            if not self.sdio_ready:
+                self._complete_sony_sdio_handshake_unlocked()
+            # Half-press AF (0xD2C1 = 2) -> Full-press Shutter (0xD2C2 = 2) -> Release both (= 1)
+            self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONTROL_DEVICE, [_PTP_PROP_SONY_AF_HALF_PRESS], data_out=struct.pack("<H", 2))
+            time.sleep(0.22)
+            r_shutter, _ = self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONTROL_DEVICE, [_PTP_PROP_SONY_SHUTTER_FULL], data_out=struct.pack("<H", 2))
+            time.sleep(0.12)
+            self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONTROL_DEVICE, [_PTP_PROP_SONY_SHUTTER_FULL], data_out=struct.pack("<H", 1))
+            self._ptp_command_unlocked(_PTP_OP_SONY_SDIO_CONTROL_DEVICE, [_PTP_PROP_SONY_AF_HALF_PRESS], data_out=struct.pack("<H", 1))
+            return {
+                "ok": r_shutter == 0x2001,
+                "engine": "Sony SDIO WiFi PTP/IP",
+                "output": f"response=0x{r_shutter:04X}",
+            }
 
     def list_object_handles(self) -> list[int]:
         """List all object handles across camera storages."""
-        resp, data = self._ptp_command(_PTP_OP_GET_OBJECT_HANDLES, [0xFFFFFFFF, 0x00000000, 0x00000000])
-        if resp != 0x2001 or len(data) < 4:
-            return []
-        cnt = struct.unpack("<I", data[0:4])[0]
-        handles: list[int] = []
-        for i in range(cnt):
-            off = 4 + i * 4
-            if off + 4 <= len(data):
-                handles.append(struct.unpack("<I", data[off : off + 4])[0])
-        return handles
+        with self._lock:
+            if not self.is_connected:
+                return []
+            resp, data = self._ptp_command_unlocked(_PTP_OP_GET_OBJECT_HANDLES, [0xFFFFFFFF, 0x00000000, 0x00000000])
+            if resp != 0x2001 or len(data) < 4:
+                return []
+            cnt = struct.unpack("<I", data[0:4])[0]
+            handles: list[int] = []
+            for i in range(cnt):
+                off = 4 + i * 4
+                if off + 4 <= len(data):
+                    handles.append(struct.unpack("<I", data[off : off + 4])[0])
+            return handles
 
     def get_object_filename(self, handle: int) -> str | None:
-        resp, data = self._ptp_command(_PTP_OP_GET_OBJECT_INFO, [handle])
-        if resp != 0x2001 or len(data) < 53:
-            return None
-        # ObjectInfo fixed header is 52 bytes before Filename PTP string
-        fname, _ = _parse_ptp_string(data, 52)
-        return fname or None
+        with self._lock:
+            if not self.is_connected:
+                return None
+            resp, data = self._ptp_command_unlocked(_PTP_OP_GET_OBJECT_INFO, [handle])
+            if resp != 0x2001 or len(data) < 53:
+                return None
+            fname, _ = _parse_ptp_string(data, 52)
+            return fname or None
 
     def download_object(self, handle: int, dest_folder: Path, filename: str) -> Path | None:
-        safe = _sanitize_rel_filename(filename)
-        part_path = dest_folder / f".{safe}.part"
-        final_path = dest_folder / safe
-        if final_path.exists():
-            stem, suf = final_path.stem, final_path.suffix
-            idx = 1
-            while (dest_folder / f"{stem}_{idx}{suf}").exists():
-                idx += 1
-            final_path = dest_folder / f"{stem}_{idx}{suf}"
-        resp, data = self._ptp_command(_PTP_OP_GET_OBJECT, [handle], read_timeout=25.0)
-        if resp != 0x2001 or not data:
-            return None
-        dest_folder.mkdir(parents=True, exist_ok=True)
-        part_path.write_bytes(data)
-        os.replace(part_path, final_path)
-        return final_path
+        with self._lock:
+            if not self.is_connected:
+                return None
+            safe = _sanitize_rel_filename(filename)
+            part_path = dest_folder / f".{safe}.part"
+            final_path = dest_folder / safe
+            if final_path.exists():
+                stem, suf = final_path.stem, final_path.suffix
+                idx = 1
+                while (dest_folder / f"{stem}_{idx}{suf}").exists():
+                    idx += 1
+                final_path = dest_folder / f"{stem}_{idx}{suf}"
+            resp, data = self._ptp_command_unlocked(_PTP_OP_GET_OBJECT, [handle], read_timeout=25.0)
+            if resp != 0x2001 or not data:
+                return None
+            dest_folder.mkdir(parents=True, exist_ok=True)
+            part_path.write_bytes(data)
+            os.replace(part_path, final_path)
+            return final_path
 
-    def close(self) -> None:
+    def _close_unlocked(self) -> None:
         if self._session_open and self._cmd_sock is not None:
             try:
-                self._ptp_command(_PTP_OP_CLOSE_SESSION, [])
+                self._ptp_command_unlocked(_PTP_OP_CLOSE_SESSION, [])
             except Exception:
                 pass
         self._session_open = False
+        self.sdio_ready = False
         for s in (self._cmd_sock, self._evt_sock):
             if s is not None:
                 try:
@@ -694,6 +859,10 @@ class SonyPTPIPClient:
                     pass
         self._cmd_sock = None
         self._evt_sock = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_unlocked()
 
 
 def probe_ptpip_camera(ip: str, port: int = 15740) -> dict[str, Any]:

@@ -2033,6 +2033,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         from app.core.wifi_tether import trigger_ccapi_capture
 
         st = tether_manager.status()
+        if st.get("sourceMode") == "wifi_ptpip":
+            try:
+                return tether_manager.trigger_ptpip_capture()
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
         if st.get("sourceMode") == "wifi_ccapi":
             wifi = st.get("wifiInfo") or {}
             ccapi_ip = wifi.get("ccapiIp")

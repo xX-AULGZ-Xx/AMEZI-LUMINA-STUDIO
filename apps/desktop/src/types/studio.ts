@@ -565,6 +565,7 @@ export interface TetherWifiInfo {
   ccapiPort: number;
   ptpipIp?: string | null;
   ptpipPort?: number;
+  sdioReady?: boolean;
 }
 
 export interface ConnectedCamera {
@@ -637,6 +638,7 @@ export interface TetherStartOptions {
   ccapiPort?: number;
   ptpipIp?: string | null;
   ptpipPort?: number;
+  sdioReady?: boolean;
 }
 
 export interface TetherConfigPatch {
