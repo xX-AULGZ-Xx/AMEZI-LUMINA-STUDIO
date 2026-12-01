@@ -299,6 +299,38 @@ vec2 transformGeoUv(vec2 uvIn) {
   return uv;
 }
 
+// Phase 60: Fast 8-tap radial bilateral illumination sampler (~1.2% radius, sigmaRange=0.14)
+// Preserves crisp edges & local micro-contrast during Capture One Highlights/Shadows recovery.
+float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, vec3 wbExpMult) {
+  float sumW = 1.0;
+  float sumP = centerPLuma;
+  const float inv2Sigma2 = 1.0 / (2.0 * 0.14 * 0.14);
+  const float r1 = 0.008;
+  const float r2 = 0.016;
+  vec2 offsets[8];
+  offsets[0] = vec2( r1, 0.0);
+  offsets[1] = vec2(-r1, 0.0);
+  offsets[2] = vec2(0.0,  r1);
+  offsets[3] = vec2(0.0, -r1);
+  offsets[4] = vec2( r2 * 0.7071,  r2 * 0.7071);
+  offsets[5] = vec2(-r2 * 0.7071,  r2 * 0.7071);
+  offsets[6] = vec2( r2 * 0.7071, -r2 * 0.7071);
+  offsets[7] = vec2(-r2 * 0.7071, -r2 * 0.7071);
+  for (int i = 0; i < 8; i++) {
+    vec2 suv = clamp(uv + offsets[i], vec2(0.001), vec2(0.999));
+    vec3 sOrig = texture(u_tex, suv).rgb;
+    vec3 sLin = ((u_isLinear == 1) ? max(sOrig, vec3(0.0)) : pow(clamp(sOrig, 0.0, 1.0), vec3(2.2))) * wbExpMult;
+    float sY = max(dot(sLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float sP = sY / (sY + 0.5);
+    float diff = sP - centerPLuma;
+    float spatialW = (i < 4) ? 0.85 : 0.55;
+    float w = spatialW * exp(-(diff * diff) * inv2Sigma2);
+    sumP += sP * w;
+    sumW += w;
+  }
+  return sumP / max(sumW, 1e-4);
+}
+
 void main() {
   vec2 geoUv = transformGeoUv(v_uv);
 
@@ -323,41 +355,92 @@ void main() {
 
   float t = u_temp / 100.0;
   float ti = u_tint / 100.0;
-  lin *= vec3(
+  vec3 wbMult = vec3(
     pow(2.0, t * 0.45 + ti * 0.16),
     pow(2.0, -ti * 0.28),
     pow(2.0, -t * 0.45 + ti * 0.16)
   );
+  vec3 wbExpMult = wbMult * pow(2.0, u_exposure);
+  lin *= wbExpMult;
 
-  lin *= pow(2.0, u_exposure);
+  // Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
+  if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001 || abs(u_whites) > 0.001 || abs(u_blacks) > 0.001) {
+    float linLuma = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float pLuma = linLuma / (linLuma + 0.5);
+    float pBase = pLuma;
+    if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001) {
+      pBase = sampleEdgeAwareBaseLuma(geoUv, pLuma, wbExpMult);
+    }
+    float pGuide = mix(pLuma, pBase, 0.72);
+    float detail = pLuma - pBase;
 
-  // Phase 33 + Phase 54: Capture One Pro 4-Zone HDR + Low-Light Filmic Shadow Recovery
-  float linLuma = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-  float pLuma = linLuma / (linLuma + 0.5);
-  float hiW = smoothstep(0.32, 0.68, pLuma);
-  float blackAnchor = (u_shadows > 0.0)
-    ? (0.04 + 0.96 * smoothstep(0.0015, 0.022, pLuma))
-    : (0.15 + 0.85 * smoothstep(0.0005, 0.008, pLuma));
-  float shW = (1.0 - smoothstep(0.04, 0.36, pLuma)) * blackAnchor;
-  float whW = smoothstep(0.46, 0.72, pLuma);
-  float blW = 1.0 - smoothstep(0.0, 0.14, pLuma);
-  float evDelta =
-    (u_highlights / 100.0) * 1.55 * hiW +
-    (u_shadows / 100.0) * 1.65 * shW +
-    (u_whites / 100.0) * 1.10 * whW +
-    (u_blacks / 100.0) * 1.15 * blW;
-  lin *= pow(2.0, evDelta);
-  if (u_highlights < -10.0) {
-    float recStr = min(1.0, (-u_highlights - 10.0) / 90.0);
-    float hiChW = smoothstep(0.42, 0.72, pLuma);
-    float linY2 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-    lin = mix(lin, vec3(linY2), 0.14 * recStr * hiChW);
-  }
-  if (u_shadows > 15.0) {
-    float shStr = min(1.0, (u_shadows - 15.0) / 85.0);
-    float shChW = 1.0 - smoothstep(0.003, 0.045, pLuma);
-    float linYs = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-    lin = mix(lin, vec3(linYs), 0.16 * shStr * shChW);
+    float evDelta = 0.0;
+
+    // Zone 1: Highlights (-100..+100) with Peak Specular Guard & Local Contrast Preservation
+    if (abs(u_highlights) > 0.001) {
+      float hiW = smoothstep(0.32, 0.66, pGuide);
+      if (u_highlights < 0.0) {
+        float specGuard = 1.0 - 0.22 * smoothstep(0.76, 0.94, pLuma);
+        evDelta += (u_highlights / 100.0) * 2.15 * hiW * specGuard;
+        evDelta += (-u_highlights / 100.0) * 0.45 * hiW * clamp(detail, -0.25, 0.25);
+      } else {
+        evDelta += (u_highlights / 100.0) * 1.45 * hiW;
+      }
+    }
+
+    // Zone 2: Whites (-100..+100) — Strict Upper-Quarter White Point
+    if (abs(u_whites) > 0.001) {
+      float whW = smoothstep(0.46, 0.70, pLuma);
+      float whGain = (u_whites > 0.0) ? 1.40 : 1.35;
+      evDelta += (u_whites / 100.0) * whGain * whW;
+    }
+
+    // Zone 3: Shadows (-100..+100) — Filmic Black-Toe Anchored + Local Contrast
+    if (abs(u_shadows) > 0.001) {
+      float blackAnchor = (u_shadows > 0.0)
+        ? (0.03 + 0.97 * smoothstep(0.002, 0.025, pLuma))
+        : (0.14 + 0.86 * smoothstep(0.0005, 0.008, pLuma));
+      float shW = (1.0 - smoothstep(0.05, 0.38, pGuide)) * blackAnchor;
+      float shGain = (u_shadows > 0.0) ? 1.95 : 1.45;
+      evDelta += (u_shadows / 100.0) * shGain * shW;
+      if (u_shadows > 0.0) {
+        evDelta += (u_shadows / 100.0) * 0.35 * shW * clamp(detail, -0.20, 0.20);
+      }
+    }
+
+    // Zone 4: Blacks (-100..+100) — Toe EV + True Linear Black-Point Pivot
+    if (abs(u_blacks) > 0.001) {
+      float blW = 1.0 - smoothstep(0.0, 0.14, pLuma);
+      evDelta += (u_blacks / 100.0) * 1.35 * blW;
+    }
+
+    lin *= pow(2.0, evDelta);
+
+    if (abs(u_blacks) > 0.001) {
+      if (u_blacks < 0.0) {
+        float toeCut = (-u_blacks / 100.0) * 0.018 * (1.0 - smoothstep(0.0, 0.24, pLuma));
+        lin = max(lin - vec3(toeCut), vec3(0.0));
+      } else {
+        float toeLift = (u_blacks / 100.0) * 0.014 * (1.0 - smoothstep(0.0, 0.22, pLuma));
+        lin += vec3(toeLift);
+      }
+    }
+
+    // Hue-locked soft chroma roll-off for extreme Highlight recovery
+    if (u_highlights < -10.0) {
+      float recStr = min(1.0, (-u_highlights - 10.0) / 90.0);
+      float hiChW = smoothstep(0.48, 0.82, pLuma);
+      float linY2 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+      lin = mix(lin, vec3(linY2), 0.12 * recStr * hiChW);
+    }
+
+    // Deep-shadow chroma stabilization when lifting strong +Shadows
+    if (u_shadows > 15.0) {
+      float shStr = min(1.0, (u_shadows - 15.0) / 85.0);
+      float shChW = 1.0 - smoothstep(0.003, 0.045, pLuma);
+      float linYs = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+      lin = mix(lin, vec3(linYs), 0.14 * shStr * shChW);
+    }
   }
 
   // Filmic highlight shoulder + sRGB OETF
@@ -660,14 +743,42 @@ void main() {
         );
         mlin *= pow(2.0, adjA.x);
         if (abs(adjA.z) > 0.0005 || abs(adjA.w) > 0.0005 || abs(adjC.x) > 0.0005 || abs(adjC.y) > 0.0005) {
+          // Phase 60: Capture One Pro 4-Zone HDR in Local Masks (100% parity with local_masks.py)
           float ml = max(dot(mlin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
           float mp = ml / (ml + 0.5);
-          float mev =
-            (adjA.z / 100.0) * 1.25 * smoothstep(0.38, 0.86, mp) +
-            (adjA.w / 100.0) * 1.25 * (1.0 - smoothstep(0.02, 0.42, mp)) +
-            (adjC.x / 100.0) * 1.15 * smoothstep(0.68, 0.96, mp) +
-            (adjC.y / 100.0) * 1.15 * (1.0 - smoothstep(0.0, 0.22, mp));
+          float mev = 0.0;
+          if (abs(adjA.z) > 0.0005) {
+            float mHiW = smoothstep(0.32, 0.66, mp);
+            if (adjA.z < 0.0) {
+              float mSpecGuard = 1.0 - 0.22 * smoothstep(0.76, 0.94, mp);
+              mev += (adjA.z / 100.0) * 1.65 * mHiW * mSpecGuard;
+            } else {
+              mev += (adjA.z / 100.0) * 1.30 * mHiW;
+            }
+          }
+          if (abs(adjA.w) > 0.0005) {
+            float mAnchor = (adjA.w > 0.0)
+              ? (0.04 + 0.96 * smoothstep(0.002, 0.025, mp))
+              : (0.14 + 0.86 * smoothstep(0.0005, 0.008, mp));
+            float mShW = (1.0 - smoothstep(0.05, 0.38, mp)) * mAnchor;
+            mev += (adjA.w / 100.0) * ((adjA.w > 0.0) ? 1.55 : 1.25) * mShW;
+          }
+          if (abs(adjC.x) > 0.0005) {
+            mev += (adjC.x / 100.0) * 1.25 * smoothstep(0.46, 0.70, mp);
+          }
+          if (abs(adjC.y) > 0.0005) {
+            mev += (adjC.y / 100.0) * 1.20 * (1.0 - smoothstep(0.0, 0.14, mp));
+          }
           mlin *= pow(2.0, mev);
+          if (abs(adjC.y) > 0.0005) {
+            if (adjC.y < 0.0) {
+              float mToeCut = (-adjC.y / 100.0) * 0.016 * (1.0 - smoothstep(0.0, 0.24, mp));
+              mlin = max(mlin - vec3(mToeCut), vec3(0.0));
+            } else {
+              float mToeLift = (adjC.y / 100.0) * 0.012 * (1.0 - smoothstep(0.0, 0.22, mp));
+              mlin += vec3(mToeLift);
+            }
+          }
         }
         float mknee = 0.82;
         vec3 mover = max(mlin - vec3(mknee), vec3(0.0));
@@ -2173,5 +2284,11 @@ export class WebGLDevelopEngine {
     );
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /** Return GPU's safe max texture edge for 1:1 progressive zoom (clamped 2048..8192). */
+  getMaxTextureSize(): number {
+    const raw = Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) || 4096);
+    return Math.max(2048, Math.min(8192, raw));
   }
 }

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
+  Crop,
   Folder,
   FolderPlus,
   Grid2X2,
@@ -33,6 +34,7 @@ import { useZoomPan } from "../hooks/useZoomPan";
 import { useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore, type CatalogSortBy } from "../stores/studioStore";
 import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
+import { getRecipeEditStatus } from "../utils/recipeBadges";
 
 const COLOR_LABEL_HEX: Record<string, string> = {
   red: "#ef4444",
@@ -272,7 +274,57 @@ export const LibraryView: React.FC = () => {
   // Reset Loupe zoom/pan when switching photo
   useEffect(() => {
     zoomPan.resetToFit();
+    setLoupeFullSrc(null);
+    setLoupeHdStatus("idle");
   }, [activeId, zoomPan.resetToFit]);
+
+  // Phase 64: Lightroom Classic 1:1 Progressive Zoom in Library Loupe
+  const [loupeFullSrc, setLoupeFullSrc] = useState<string | null>(null);
+  const [loupeHdStatus, setLoupeHdStatus] = useState<"idle" | "loading" | "ready">("idle");
+
+  useEffect(() => {
+    if (viewMode !== "loupe" || !activeItem) return;
+    if (zoomPan.zoom === "fit" || zoomPan.effectiveScale < 0.75) return;
+    if (loupeFullSrc) return;
+    const curLong = Math.max(loupeImgSize.width, loupeImgSize.height);
+    const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
+    if (curLong >= 5800 || (origLong > 0 && origLong <= curLong + 64)) {
+      setLoupeHdStatus("ready");
+      return;
+    }
+
+    let cancelled = false;
+    const url = studioApi.fullPreviewUrl(activeItem.id, 6144);
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      setLoupeHdStatus("loading");
+      const preload = new Image();
+      preload.onload = () => {
+        if (cancelled) return;
+        setLoupeFullSrc(url);
+        setLoupeHdStatus("ready");
+      };
+      preload.onerror = () => {
+        if (!cancelled) setLoupeHdStatus("idle");
+      };
+      preload.src = url;
+    }, 160);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    viewMode,
+    activeItem?.id,
+    activeItem?.width,
+    activeItem?.height,
+    zoomPan.zoom,
+    zoomPan.effectiveScale,
+    loupeImgSize.width,
+    loupeImgSize.height,
+    loupeFullSrc,
+  ]);
 
   // Phase 56: Lightroom Classic Library shortcuts (100% EN + TH layout via e.code)
   useEffect(() => {
@@ -448,20 +500,6 @@ export const LibraryView: React.FC = () => {
       {/* Left Sidebar: Catalog & Collections */}
       {leftOpen && (
         <aside className="sidebar-left" style={{ width: leftWidth }}>
-        <div className="panel-section">
-          <div className="panel-title">Import Media</div>
-          <button
-            className="btn btn-primary"
-            style={{ width: "100%", justifyContent: "center" }}
-            onClick={() => setImportModalOpen(true)}
-          >
-            <FolderPlus size={14} /> Import Photos / Folder...
-          </button>
-          <div style={{ marginTop: 6, fontSize: 11, color: "var(--text-2)" }}>
-            Or drag &amp; drop JPG, PNG, CR3, ARW, NEF, DNG anywhere here.
-          </div>
-        </div>
-
         <div className="panel-section">
           <div className="panel-title">Catalog</div>
           <div
@@ -887,7 +925,7 @@ export const LibraryView: React.FC = () => {
               )}
             </div>
           )}
-          {selectedIds.length > 0 && (
+          {selectedIds.length === 1 && (
             <button
               className="btn"
               style={{ padding: "3px 7px", fontSize: 11, color: "#f87171" }}
@@ -895,9 +933,9 @@ export const LibraryView: React.FC = () => {
                 setDeleteFromDisk(false);
                 setDeleteDialog({ mode: "selected", count: selectedIds.length });
               }}
-              title="Remove selected photo(s) from catalog"
+              title="Remove selected photo from catalog"
             >
-              <Trash2 size={12} /> ({selectedIds.length})
+              <Trash2 size={12} />
             </button>
           )}
 
@@ -1145,6 +1183,49 @@ export const LibraryView: React.FC = () => {
                           title={`Color Label: ${item.colorLabel}`}
                         />
                       )}
+                      {/* Phase 62: Lightroom Classic Edit Status Badges (± Develop, Crop, Mask/AI) */}
+                      {(() => {
+                        const editBadge = getRecipeEditStatus(item.recipe);
+                        if (!editBadge.anyEdited) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveId(item.id);
+                              setMode("develop");
+                            }}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            title={`${editBadge.summary} — Click to open in Develop`}
+                            style={{
+                              position: "absolute",
+                              bottom: 26,
+                              right: 6,
+                              zIndex: 4,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                              padding: "1px 5px",
+                              borderRadius: 4,
+                              border: "1px solid rgba(255,255,255,0.22)",
+                              background: "rgba(15, 23, 42, 0.78)",
+                              backdropFilter: "blur(4px)",
+                              color: "#e2e8f0",
+                              fontSize: 10,
+                              fontWeight: 700,
+                              lineHeight: 1.2,
+                              cursor: "pointer",
+                              boxShadow: "0 1px 4px rgba(0,0,0,0.5)",
+                            }}
+                          >
+                            {editBadge.hasDevelop && (
+                              <span style={{ fontSize: 11, fontWeight: 800, color: "#f8fafc" }}>±</span>
+                            )}
+                            {editBadge.hasCrop && <Crop size={10} color="#7dd3fc" />}
+                            {editBadge.hasMaskOrAi && <Sparkles size={10} color="#fbbf24" />}
+                          </button>
+                        );
+                      })()}
                       {/* Hover Quick-Cull Action Bar */}
                       <div
                         className="photo-card-actions"
@@ -1508,7 +1589,7 @@ export const LibraryView: React.FC = () => {
             {activeItem ? (
               <>
                 <img
-                  src={studioApi.proxyUrl(activeItem.id)}
+                  src={loupeFullSrc ?? studioApi.proxyUrl(activeItem.id)}
                   alt={activeItem.fileName}
                   draggable={false}
                   onLoad={(e) => {
@@ -1524,6 +1605,46 @@ export const LibraryView: React.FC = () => {
                     willChange: "transform",
                   }}
                 />
+
+                {/* Phase 64: Lightroom Classic 1:1 Loupe Zoom HUD Badge */}
+                {(loupeHdStatus === "loading" ||
+                  (loupeHdStatus === "ready" && zoomPan.zoom !== "fit")) && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      bottom: 54,
+                      left: 14,
+                      zIndex: 20,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "3px 8px",
+                      borderRadius: 999,
+                      background: "rgba(15, 23, 42, 0.84)",
+                      backdropFilter: "blur(6px)",
+                      border:
+                        loupeHdStatus === "loading"
+                          ? "1px solid rgba(56, 189, 248, 0.6)"
+                          : "1px solid rgba(52, 211, 153, 0.55)",
+                      color: loupeHdStatus === "loading" ? "#7dd3fc" : "#6ee7b7",
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      pointerEvents: "none",
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: "50%",
+                        background: loupeHdStatus === "loading" ? "#38bdf8" : "#34d399",
+                      }}
+                    />
+                    {loupeHdStatus === "loading"
+                      ? "Loading 1:1..."
+                      : `1:1 HD · ${loupeImgSize.width}×${loupeImgSize.height}`}
+                  </div>
+                )}
 
                 {/* Lightroom Classic 3-State Loupe Info Overlay (I Key) */}
                 <LoupeInfoOverlay

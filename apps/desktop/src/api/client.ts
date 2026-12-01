@@ -62,6 +62,8 @@ export const studioApi = {
   thumbUrl: (vcId: string, bust?: number) =>
     `${API_BASE}/api/media/${vcId}/thumb${bust ? `?v=${bust}` : ""}`,
   proxyUrl: (vcId: string) => `${API_BASE}/api/media/${vcId}/proxy`,
+  fullPreviewUrl: (vcId: string, maxEdge = 6144) =>
+    `${API_BASE}/api/media/${vcId}/full-preview?maxEdge=${maxEdge}`,
   cameraLcdUrl: (vcId: string) => `${API_BASE}/api/media/${vcId}/camera-lcd`,
 
   refreshCameraThumbs: () =>
@@ -98,10 +100,14 @@ export const studioApi = {
       const isLinear = (res.headers.get("X-Color-Encoding") ?? "srgb") === "linear";
       const buf = await res.arrayBuffer();
       const result: Proxy16Result = { width, height, data: new Uint16Array(buf), isLinear };
-      _proxy16Cache.set(key, result);
-      while (_proxy16Cache.size > _PROXY16_MAX_ENTRIES) {
-        const oldest = _proxy16Cache.keys().next().value;
-        if (oldest !== undefined) _proxy16Cache.delete(oldest);
+      // Only cache standard browsing proxies (<=3200px) in multi-photo JS LRU;
+      // huge >3200px 1:1 buffers are cached safely in Backend's 2-slot _FULL16_RAM_CACHE.
+      if (maxEdge <= 3200) {
+        _proxy16Cache.set(key, result);
+        while (_proxy16Cache.size > _PROXY16_MAX_ENTRIES) {
+          const oldest = _proxy16Cache.keys().next().value;
+          if (oldest !== undefined) _proxy16Cache.delete(oldest);
+        }
       }
       return result;
     })().finally(() => {

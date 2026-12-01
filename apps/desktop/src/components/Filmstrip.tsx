@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from "react";
-import { ChevronLeft, ChevronRight, Star } from "lucide-react";
+import { ChevronLeft, ChevronRight, Crop, Sparkles, Star } from "lucide-react";
 import { studioApi } from "../api/client";
 import type { CatalogItem } from "../types/studio";
+import { getRecipeEditStatus } from "../utils/recipeBadges";
 
 interface FilmstripProps {
   items: CatalogItem[];
@@ -108,6 +109,7 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
         {items.map((item) => {
           const isActive = item.id === activeId;
           const isSel = selectedIds.includes(item.id);
+          const editBadge = getRecipeEditStatus(item.recipe);
           return (
             <div
               key={item.id}
@@ -128,7 +130,9 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
                 e.stopPropagation();
                 onContextMenu(e, item);
               }}
-              title={`${item.fileName} (${item.copyName}) — Ctrl+Click toggle • Shift+Click range select`}
+              title={`${item.fileName} (${item.copyName})${
+                editBadge.anyEdited ? ` • ${editBadge.summary}` : ""
+              } — Ctrl+Click toggle • Shift+Click range select`}
             >
               <img
                 src={studioApi.thumbUrl(item.id)}
@@ -146,6 +150,32 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
                 <span className="filmstrip-stars">
                   <Star size={9} fill="currentColor" />
                   {item.rating}
+                </span>
+              )}
+              {editBadge.anyEdited && (
+                <span
+                  title={editBadge.summary}
+                  style={{
+                    position: "absolute",
+                    bottom: 3,
+                    right: 3,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 2,
+                    padding: "0px 3px",
+                    borderRadius: 3,
+                    background: "rgba(15, 23, 42, 0.82)",
+                    border: "1px solid rgba(255,255,255,0.22)",
+                    color: "#f8fafc",
+                    fontSize: 9,
+                    fontWeight: 800,
+                    lineHeight: "13px",
+                    pointerEvents: "none",
+                  }}
+                >
+                  {editBadge.hasDevelop && <span>±</span>}
+                  {editBadge.hasCrop && <Crop size={8} color="#7dd3fc" />}
+                  {editBadge.hasMaskOrAi && <Sparkles size={8} color="#fbbf24" />}
                 </span>
               )}
             </div>

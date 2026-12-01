@@ -276,18 +276,37 @@ def apply_local_masks(
             if abs(adj.exposure) > 1e-4:
                 lin *= float(2.0 ** adj.exposure)
             if any(abs(v) > 1e-4 for v in (adj.highlights, adj.shadows, whites, blacks)):
+                # Phase 60: Capture One Pro 4-Zone HDR in Local Masks (matching WebGL2)
                 luma = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
                 p_luma = luma / (luma + 0.5)
                 ev = np.zeros_like(p_luma)
                 if abs(adj.highlights) > 1e-4:
-                    ev += (adj.highlights / 100.0) * 1.25 * _smoothstep(0.38, 0.86, p_luma)
+                    hi_w = _smoothstep(0.32, 0.66, p_luma)
+                    if adj.highlights < 0.0:
+                        spec_guard = 1.0 - 0.22 * _smoothstep(0.76, 0.94, p_luma)
+                        ev += (adj.highlights / 100.0) * 1.65 * hi_w * spec_guard
+                    else:
+                        ev += (adj.highlights / 100.0) * 1.30 * hi_w
                 if abs(adj.shadows) > 1e-4:
-                    ev += (adj.shadows / 100.0) * 1.25 * (1.0 - _smoothstep(0.02, 0.42, p_luma))
+                    black_anchor = (
+                        0.04 + 0.96 * _smoothstep(0.002, 0.025, p_luma)
+                        if adj.shadows > 0.0
+                        else 0.14 + 0.86 * _smoothstep(0.0005, 0.008, p_luma)
+                    )
+                    sh_w = (1.0 - _smoothstep(0.05, 0.38, p_luma)) * black_anchor
+                    ev += (adj.shadows / 100.0) * (1.55 if adj.shadows > 0.0 else 1.25) * sh_w
                 if abs(whites) > 1e-4:
-                    ev += (whites / 100.0) * 1.15 * _smoothstep(0.68, 0.96, p_luma)
+                    ev += (whites / 100.0) * 1.25 * _smoothstep(0.46, 0.70, p_luma)
                 if abs(blacks) > 1e-4:
-                    ev += (blacks / 100.0) * 1.15 * (1.0 - _smoothstep(0.0, 0.22, p_luma))
+                    ev += (blacks / 100.0) * 1.20 * (1.0 - _smoothstep(0.0, 0.14, p_luma))
                 lin *= np.power(2.0, ev)[..., None]
+                if abs(blacks) > 1e-4:
+                    if blacks < 0.0:
+                        toe_cut = (-blacks / 100.0) * 0.016 * (1.0 - _smoothstep(0.0, 0.24, p_luma))
+                        lin = np.maximum(lin - toe_cut[..., None], 0.0)
+                    else:
+                        toe_lift = (blacks / 100.0) * 0.012 * (1.0 - _smoothstep(0.0, 0.22, p_luma))
+                        lin = lin + toe_lift[..., None]
             # Soft filmic highlight knee so local +Exposure/+Whites never clips harshly
             knee = 0.82
             over = np.maximum(lin - knee, 0.0)

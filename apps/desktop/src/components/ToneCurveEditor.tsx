@@ -63,6 +63,15 @@ const QUICK_PRESETS: { label: string; pts: [number, number][] }[] = [
   },
 ];
 
+// Square padded SVG coordinate space so corner points (0,0) and (1,1) are never clipped
+// and cursor -> SVG coordinate mapping is pixel-exact via getScreenCTM().inverse().
+const VB_SIZE = 200;
+const PAD = 10;
+const PLOT = VB_SIZE - PAD * 2; // 180
+
+const normToSvgX = (nx: number) => PAD + nx * PLOT;
+const normToSvgY = (ny: number) => PAD + (1 - ny) * PLOT;
+
 function isCurveModified(pts: [number, number][] | undefined): boolean {
   if (!pts || pts.length === 0) return false;
   if (pts.length !== 2) return true;
@@ -76,10 +85,10 @@ function isCurveModified(pts: [number, number][] | undefined): boolean {
 
 function buildCurvePath(pts: [number, number][]): string {
   const evalSpline = buildMonotoneSplineEvaluator(pts);
-  return Array.from({ length: 65 }, (_, i) => {
-    const x = i / 64;
+  return Array.from({ length: 81 }, (_, i) => {
+    const x = i / 80;
     const y = evalSpline(x);
-    return `${i === 0 ? "M" : "L"} ${(x * 200).toFixed(1)} ${((1 - y) * 140).toFixed(1)}`;
+    return `${i === 0 ? "M" : "L"} ${normToSvgX(x).toFixed(2)} ${normToSvgY(y).toFixed(2)}`;
   }).join(" ");
 }
 
@@ -90,15 +99,30 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
 }) => {
   const [channel, setChannel] = useState<Channel>("luma");
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const pts = [...(value[channel] ?? [[0, 0], [1, 1]])].sort((a, b) => a[0] - b[0]);
 
-  const toNorm = (e: React.MouseEvent<SVGSVGElement>): [number, number] => {
-    const rect = svgRef.current!.getBoundingClientRect();
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / rect.height));
-    return [Number(x.toFixed(3)), Number(y.toFixed(3))];
+  /** Pixel-exact client -> normalized [0..1, 0..1] using SVG CTM inverse (handles any width/DPI). */
+  const clientToNorm = (clientX: number, clientY: number): [number, number] => {
+    const svg = svgRef.current;
+    if (!svg) return [0.5, 0.5];
+    let sx = 0;
+    let sy = 0;
+    const ctm = svg.getScreenCTM();
+    if (ctm) {
+      const inv = ctm.inverse();
+      sx = inv.a * clientX + inv.c * clientY + inv.e;
+      sy = inv.b * clientX + inv.d * clientY + inv.f;
+    } else {
+      const rect = svg.getBoundingClientRect();
+      sx = ((clientX - rect.left) / Math.max(1, rect.width)) * VB_SIZE;
+      sy = ((clientY - rect.top) / Math.max(1, rect.height)) * VB_SIZE;
+    }
+    const nx = Math.max(0, Math.min(1, (sx - PAD) / PLOT));
+    const ny = Math.max(0, Math.min(1, 1 - (sy - PAD) / PLOT));
+    return [Number(nx.toFixed(4)), Number(ny.toFixed(4))];
   };
 
   const updatePoints = (nextPts: [number, number][]) => {
@@ -106,47 +130,99 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
     onChange({ ...value, [channel]: sorted });
   };
 
-  const handleSvgMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
-    const [nx, ny] = toNorm(e);
-    const hitIdx = pts.findIndex(
-      ([px, py]) => Math.hypot(px - nx, py - ny) < 0.065
-    );
+  const findNearestPoint = (nx: number, ny: number, threshold = 0.065): number => {
+    let bestIdx = -1;
+    let bestDist = threshold;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.hypot(pts[i][0] - nx, pts[i][1] - ny);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
+  const removePoint = (idx: number) => {
+    if (idx <= 0 || idx >= pts.length - 1 || pts.length <= 2) return;
+    setDragIdx(null);
+    setHoverIdx(null);
+    updatePoints(pts.filter((_, i) => i !== idx));
+    onCommit();
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.button === 2) return; // Right-click handled by onContextMenu
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const [nx, ny] = clientToNorm(e.clientX, e.clientY);
+    const hitIdx = findNearestPoint(nx, ny, 0.065);
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+
     if (hitIdx >= 0) {
       setDragIdx(hitIdx);
       return;
     }
-    const next = [...pts, [nx, ny] as [number, number]].sort((a, b) => a[0] - b[0]);
-    const newIdx = next.findIndex(([px, py]) => px === nx && py === ny);
+
+    // Add new point right under cursor (respecting minimum horizontal spacing from neighbors)
+    const clampedX = Math.max(0.015, Math.min(0.985, nx));
+    const next = [...pts, [clampedX, ny] as [number, number]].sort((a, b) => a[0] - b[0]);
+    const newIdx = next.findIndex(([px, py]) => px === clampedX && py === ny);
     updatePoints(next);
-    setDragIdx(newIdx);
+    setDragIdx(newIdx >= 0 ? newIdx : null);
   };
 
-  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (dragIdx === null) return;
-    const [nx, ny] = toNorm(e);
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const [nx, ny] = clientToNorm(e.clientX, e.clientY);
+    if (dragIdx === null) {
+      const near = findNearestPoint(nx, ny, 0.065);
+      if (near !== hoverIdx) setHoverIdx(near >= 0 ? near : null);
+      return;
+    }
+
+    const minGap = 0.015;
     const next = pts.map((p, idx) => {
       if (idx !== dragIdx) return p;
-      // Lock endpoints horizontally to 0 or 1, allow vertical lift/crush
-      if (idx === 0) return [0, ny] as [number, number];
-      if (idx === pts.length - 1) return [1, ny] as [number, number];
-      return [Math.max(0.02, Math.min(0.98, nx)), ny] as [number, number];
+      if (idx === 0) {
+        // Left endpoint: allow both vertical fade lift AND horizontal black-point clip
+        const maxX = pts.length > 1 ? Math.max(0, pts[1][0] - minGap) : 0.95;
+        return [Math.max(0, Math.min(maxX, nx)), ny] as [number, number];
+      }
+      if (idx === pts.length - 1) {
+        // Right endpoint: allow both vertical white crush AND horizontal white-point clip
+        const minX = pts.length > 1 ? Math.min(1, pts[pts.length - 2][0] + minGap) : 0.05;
+        return [Math.max(minX, Math.min(1, nx)), ny] as [number, number];
+      }
+      // Interior point: clamp cleanly between neighbors so points never jump/swap
+      const lo = pts[idx - 1][0] + minGap;
+      const hi = pts[idx + 1][0] - minGap;
+      return [Math.max(lo, Math.min(hi, nx)), ny] as [number, number];
     });
     updatePoints(next);
   };
 
-  const handleSvgMouseUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     if (dragIdx !== null) {
       setDragIdx(null);
       onCommit();
     }
   };
 
-  const removePoint = (idx: number) => {
-    if (idx === 0 || idx === pts.length - 1 || pts.length <= 2) return;
-    updatePoints(pts.filter((_, i) => i !== idx));
-    onCommit();
+  const handleContextMenu = (e: React.MouseEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    const [nx, ny] = clientToNorm(e.clientX, e.clientY);
+    const hitIdx = findNearestPoint(nx, ny, 0.075);
+    if (hitIdx > 0 && hitIdx < pts.length - 1) {
+      removePoint(hitIdx);
+    }
   };
 
+  const activePointIdx = dragIdx ?? hoverIdx;
+  const activePoint = activePointIdx !== null ? pts[activePointIdx] ?? null : null;
   const pathD = buildCurvePath(pts);
 
   return (
@@ -205,65 +281,168 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
         </button>
       </div>
 
-      <svg
-        ref={svgRef}
-        viewBox="0 0 200 140"
-        style={{
-          width: "100%",
-          height: 140,
-          background: "#0e1014",
-          border: "1px solid var(--border)",
-          borderRadius: 4,
-          cursor: "crosshair",
-          display: "block",
-        }}
-        onMouseDown={handleSvgMouseDown}
-        onMouseMove={handleSvgMouseMove}
-        onMouseUp={handleSvgMouseUp}
-        onMouseLeave={handleSvgMouseUp}
-      >
-        {/* 4x4 Grid */}
-        {[1, 2, 3].map((i) => (
-          <React.Fragment key={i}>
-            <line x1={i * 50} y1={0} x2={i * 50} y2={140} stroke="#1f242d" strokeWidth={1} />
-            <line x1={0} y1={i * 35} x2={200} y2={i * 35} stroke="#1f242d" strokeWidth={1} />
-          </React.Fragment>
-        ))}
-        {/* Reference diagonal */}
-        <line x1={0} y1={140} x2={200} y2={0} stroke="#2e3440" strokeDasharray="3 3" strokeWidth={1} />
-        {/* Ghost Curves of inactive modified channels */}
-        {CHANNELS.filter((c) => c.key !== channel && isCurveModified(value[c.key])).map((c) => {
-          const gPts = [...(value[c.key] ?? [[0, 0], [1, 1]])].sort((a, b) => a[0] - b[0]);
-          return (
-            <path
-              key={c.key}
-              d={buildCurvePath(gPts)}
-              fill="none"
-              stroke={c.color}
-              strokeWidth={1.25}
-              opacity={0.3}
-            />
-          );
-        })}
-        {/* Active Curve */}
-        <path d={pathD} fill="none" stroke={CHANNEL_COLOR[channel]} strokeWidth={2} />
-        {/* Control Points */}
-        {pts.map(([x, y], idx) => (
-          <circle
-            key={idx}
-            cx={x * 200}
-            cy={(1 - y) * 140}
-            r={4.5}
-            fill="#111317"
-            stroke={CHANNEL_COLOR[channel]}
-            strokeWidth={2}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              removePoint(idx);
-            }}
+      <div style={{ position: "relative" }}>
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${VB_SIZE} ${VB_SIZE}`}
+          preserveAspectRatio="none"
+          style={{
+            width: "100%",
+            aspectRatio: "1 / 1",
+            maxHeight: 220,
+            background: "#0e1014",
+            border: "1px solid var(--border)",
+            borderRadius: 4,
+            cursor: dragIdx !== null ? "grabbing" : hoverIdx !== null ? "grab" : "crosshair",
+            display: "block",
+            touchAction: "none",
+            userSelect: "none",
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={() => {
+            if (dragIdx === null) setHoverIdx(null);
+          }}
+          onContextMenu={handleContextMenu}
+        >
+          {/* Plot Frame */}
+          <rect
+            x={PAD}
+            y={PAD}
+            width={PLOT}
+            height={PLOT}
+            fill="none"
+            stroke="#242934"
+            strokeWidth={1}
           />
-        ))}
-      </svg>
+          {/* 4x4 Grid */}
+          {[1, 2, 3].map((i) => (
+            <React.Fragment key={i}>
+              <line
+                x1={PAD + (i * PLOT) / 4}
+                y1={PAD}
+                x2={PAD + (i * PLOT) / 4}
+                y2={PAD + PLOT}
+                stroke="#1f242d"
+                strokeWidth={1}
+              />
+              <line
+                x1={PAD}
+                y1={PAD + (i * PLOT) / 4}
+                x2={PAD + PLOT}
+                y2={PAD + (i * PLOT) / 4}
+                stroke="#1f242d"
+                strokeWidth={1}
+              />
+            </React.Fragment>
+          ))}
+          {/* Reference diagonal */}
+          <line
+            x1={PAD}
+            y1={PAD + PLOT}
+            x2={PAD + PLOT}
+            y2={PAD}
+            stroke="#2e3440"
+            strokeDasharray="3 3"
+            strokeWidth={1}
+          />
+          {/* Active Drag Crosshair Guides */}
+          {dragIdx !== null && activePoint && (
+            <>
+              <line
+                x1={normToSvgX(activePoint[0])}
+                y1={PAD}
+                x2={normToSvgX(activePoint[0])}
+                y2={PAD + PLOT}
+                stroke={CHANNEL_COLOR[channel]}
+                strokeWidth={0.8}
+                strokeDasharray="2 2"
+                opacity={0.45}
+              />
+              <line
+                x1={PAD}
+                y1={normToSvgY(activePoint[1])}
+                x2={PAD + PLOT}
+                y2={normToSvgY(activePoint[1])}
+                stroke={CHANNEL_COLOR[channel]}
+                strokeWidth={0.8}
+                strokeDasharray="2 2"
+                opacity={0.45}
+              />
+            </>
+          )}
+          {/* Ghost Curves of inactive modified channels */}
+          {CHANNELS.filter((c) => c.key !== channel && isCurveModified(value[c.key])).map((c) => {
+            const gPts = [...(value[c.key] ?? [[0, 0], [1, 1]])].sort((a, b) => a[0] - b[0]);
+            return (
+              <path
+                key={c.key}
+                d={buildCurvePath(gPts)}
+                fill="none"
+                stroke={c.color}
+                strokeWidth={1.25}
+                opacity={0.3}
+              />
+            );
+          })}
+          {/* Active Curve */}
+          <path d={pathD} fill="none" stroke={CHANNEL_COLOR[channel]} strokeWidth={2} />
+          {/* Control Points */}
+          {pts.map(([x, y], idx) => {
+            const isDragging = idx === dragIdx;
+            const isHovering = idx === hoverIdx;
+            return (
+              <g key={idx}>
+                {(isDragging || isHovering) && (
+                  <circle
+                    cx={normToSvgX(x)}
+                    cy={normToSvgY(y)}
+                    r={8}
+                    fill={CHANNEL_COLOR[channel]}
+                    opacity={0.22}
+                    pointerEvents="none"
+                  />
+                )}
+                <circle
+                  cx={normToSvgX(x)}
+                  cy={normToSvgY(y)}
+                  r={isDragging ? 5.2 : 4.5}
+                  fill={isDragging ? CHANNEL_COLOR[channel] : "#111317"}
+                  stroke={CHANNEL_COLOR[channel]}
+                  strokeWidth={2}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    removePoint(idx);
+                  }}
+                />
+              </g>
+            );
+          })}
+        </svg>
+
+        {/* Live In / Out (0-255) HUD Readout */}
+        {activePoint && (
+          <div
+            style={{
+              position: "absolute",
+              top: 6,
+              left: 8,
+              padding: "2px 6px",
+              borderRadius: 4,
+              background: "rgba(15, 23, 42, 0.86)",
+              border: "1px solid rgba(255,255,255,0.12)",
+              fontSize: 10,
+              fontFamily: "monospace",
+              color: "#e2e8f0",
+              pointerEvents: "none",
+            }}
+          >
+            In {Math.round(activePoint[0] * 255)} · Out {Math.round(activePoint[1] * 255)}
+          </div>
+        )}
+      </div>
 
       {/* Quick Curve Presets */}
       <div style={{ display: "flex", gap: 4, marginTop: 6 }}>
@@ -284,8 +463,8 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
 
       <div style={{ fontSize: 10, color: "var(--text-2)", marginTop: 4 }}>
         {channel === "luma"
-          ? "Luma: Chroma-preserving contrast (no skin saturation shift) · Double-click point to remove."
-          : "Click to add point · Drag to shape · Double-click point to remove."}
+          ? "Luma: Chroma-preserving contrast · Double-click or Right-click point to remove."
+          : "Click to add · Drag smoothly to edges · Double-click or Right-click point to remove."}
       </div>
     </div>
   );

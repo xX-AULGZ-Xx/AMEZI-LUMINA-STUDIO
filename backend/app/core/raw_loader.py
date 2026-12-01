@@ -614,14 +614,20 @@ def ensure_proxy_and_thumbnail(
 _PROXY16_CACHE_LOCK = threading.Lock()
 _PROXY16_MAX_ITEMS = 12
 _PROXY16_RAM_CACHE: OrderedDict[tuple[str, int, str], tuple[int, int, bytes, str]] = OrderedDict()
+# Phase 64: Separate 2-item RAM LRU for >3200px 1:1 Zoom buffers so 120-190MB buffers never evict
+# the fast 2048px Filmstrip browsing cache or bloat disk with 150MB .npy files.
+_FULL16_MAX_ITEMS = 2
+_FULL16_RAM_CACHE: OrderedDict[tuple[str, int, str], tuple[int, int, bytes, str]] = OrderedDict()
 _PROXY16_STATS = {"hits": 0, "misses": 0}
 
 
 def get_proxy_cache_stats(cache_dir: Path) -> dict[str, Any]:
     """Return live RAM LRU & disk proxy cache statistics."""
     with _PROXY16_CACHE_LOCK:
-        ram_items = len(_PROXY16_RAM_CACHE)
-        ram_bytes = sum(len(v[2]) for v in _PROXY16_RAM_CACHE.values())
+        ram_items = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE)
+        ram_bytes = sum(len(v[2]) for v in _PROXY16_RAM_CACHE.values()) + sum(
+            len(v[2]) for v in _FULL16_RAM_CACHE.values()
+        )
         hits = int(_PROXY16_STATS["hits"])
         misses = int(_PROXY16_STATS["misses"])
 
@@ -658,6 +664,8 @@ def trim_proxy_ram_cache(keep_items: int = 2) -> int:
         while len(_PROXY16_RAM_CACHE) > keep:
             _PROXY16_RAM_CACHE.popitem(last=False)
             evicted += 1
+        evicted += len(_FULL16_RAM_CACHE)
+        _FULL16_RAM_CACHE.clear()
     return evicted
 
 
@@ -742,29 +750,35 @@ def load_proxy16_rgba_float16(
         else "default"
     )
     cache_key = (file_hash, int(max_edge), profile_key)
+    is_full_zoom = int(max_edge) > 3200
+    target_cache = _FULL16_RAM_CACHE if is_full_zoom else _PROXY16_RAM_CACHE
+    target_limit = _FULL16_MAX_ITEMS if is_full_zoom else _PROXY16_MAX_ITEMS
 
     if not force_redecode:
         with _PROXY16_CACHE_LOCK:
-            cached = _PROXY16_RAM_CACHE.get(cache_key)
+            cached = target_cache.get(cache_key)
             if cached is not None:
-                _PROXY16_RAM_CACHE.move_to_end(cache_key)
+                target_cache.move_to_end(cache_key)
                 _PROXY16_STATS["hits"] += 1
                 return cached
             _PROXY16_STATS["misses"] += 1
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     if is_raw_file(src_path):
-        # Phase 34: Separate disk cache for HD zoom (>2048px) vs standard Fit proxy so 100% zoom is razor-sharp!
-        lin_cache = cache_dir / (f"{file_hash}_linear16_{int(max_edge)}.npy" if max_edge > 2048 else f"{file_hash}_linear16.npy")
+        # Phase 34 + Phase 64: Disk cache up to 3200px; >3200px 1:1 full-res stays RAM-only (zero 150MB disk bloat)
+        lin_cache = cache_dir / (
+            f"{file_hash}_linear16_{int(max_edge)}.npy" if max_edge > 2048 else f"{file_hash}_linear16.npy"
+        )
         img_f32: np.ndarray | None = None
-        if not force_redecode and lin_cache.exists():
+        if not is_full_zoom and not force_redecode and lin_cache.exists():
             loaded = np.load(lin_cache).astype(np.float32)
             # Only reuse cached array if it meets requested resolution (prevents old 1600px cache from softening 2048px!)
             if max(loaded.shape[:2]) >= int(max_edge) - 8:
                 img_f32 = loaded
         if img_f32 is None:
             img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
-            np.save(lin_cache, img_f32.astype(np.float16))
+            if not is_full_zoom:
+                np.save(lin_cache, img_f32.astype(np.float16))
         h, w = img_f32.shape[:2]
         if max(h, w) > max_edge:
             scale = max_edge / float(max(h, w))
@@ -791,9 +805,9 @@ def load_proxy16_rgba_float16(
         result = (w, h, rgba.tobytes(), "srgb")
 
     with _PROXY16_CACHE_LOCK:
-        _PROXY16_RAM_CACHE[cache_key] = result
-        _PROXY16_RAM_CACHE.move_to_end(cache_key)
-        while len(_PROXY16_RAM_CACHE) > _PROXY16_MAX_ITEMS:
-            _PROXY16_RAM_CACHE.popitem(last=False)
+        target_cache[cache_key] = result
+        target_cache.move_to_end(cache_key)
+        while len(target_cache) > target_limit:
+            target_cache.popitem(last=False)
 
     return result

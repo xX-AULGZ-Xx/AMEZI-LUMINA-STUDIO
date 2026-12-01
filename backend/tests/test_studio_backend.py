@@ -3562,3 +3562,101 @@ def test_phase54_lowlight_raw_exposure_gain_iso_chroma_nr_and_shadow_recovery() 
 
 
 
+def test_phase60_capture_one_4zone_hdr_separation_local_contrast_and_black_pivot() -> None:
+    """Verify Capture One Pro 4-Zone HDR: clean Whites/Midtones separation, highlight detail recovery,
+    black-toe anchored Shadows, and true linear Black-Point toe pivot."""
+    from app.core.recipe import BasicSettings, EditRecipe
+    from app.pipeline.base import PipelineContext
+    from app.pipeline.color_tone import ColorToneStage
+
+    stage = ColorToneStage()
+    # Build a synthetic linear 16-bit HDR test chart (128x128) with 4 distinct luminance bands:
+    # Band 0 (rows 0..31): Pure/near-zero black (0.0005)
+    # Band 1 (rows 32..63): Deep shadow (0.04)
+    # Band 2 (rows 64..95): Portrait skin midtone (0.28)
+    # Band 3 (rows 96..127): Overexposed highlight with subtle cloud texture (1.6 +/- 0.35)
+    lin = np.zeros((128, 128, 3), dtype=np.float32)
+    lin[0:32, :, :] = 0.0005
+    lin[32:64, :, :] = 0.04
+    lin[64:96, :, :] = 0.28
+    xx = np.linspace(0, 8 * np.pi, 128, dtype=np.float32)
+    tex = 1.6 + 0.35 * np.sin(xx)[None, :]
+    lin[96:128, :, :] = tex[:, :, None]
+
+    base_out = stage.run(lin.copy(), EditRecipe(), PipelineContext(metadata={"is_linear_raw": True}))
+
+    # 1. Whites (+80) shifts extreme highlights strongly while leaving skin midtones (< 2% shift)
+    wh_out = stage.run(
+        lin.copy(),
+        EditRecipe(basic=BasicSettings(whites=80.0)),
+        PipelineContext(metadata={"is_linear_raw": True}),
+    )
+    mid_delta = abs(float(wh_out[72:88, 64, 0].mean() - base_out[72:88, 64, 0].mean()))
+    assert mid_delta < 0.02, f"Whites +80 bled into skin midtones: delta={mid_delta:.4f}"
+
+    # 2. Highlights (-100) recovers overexposed band while preserving local texture contrast
+    hi_out = stage.run(
+        lin.copy(),
+        EditRecipe(basic=BasicSettings(highlights=-100.0)),
+        PipelineContext(metadata={"is_linear_raw": True}),
+    )
+    assert float(hi_out[104:120, :, 0].mean()) < float(base_out[104:120, :, 0].mean()) - 0.08
+    # Texture std in recovered highlight band must remain crisp (not flattened to zero)
+    assert float(hi_out[104:120, :, 0].std()) > 0.025
+
+    # 3. Shadows (+100) lifts Band 1 strongly while anchoring Band 0 (near-zero black) tightly
+    sh_out = stage.run(
+        lin.copy(),
+        EditRecipe(basic=BasicSettings(shadows=100.0)),
+        PipelineContext(metadata={"is_linear_raw": True}),
+    )
+    band1_lift = float(sh_out[40:56, 64, 0].mean() - base_out[40:56, 64, 0].mean())
+    band0_lift = float(sh_out[8:24, 64, 0].mean() - base_out[8:24, 64, 0].mean())
+    assert band1_lift > 0.10, f"Expected strong shadow lift, got {band1_lift:.4f}"
+    assert band0_lift < 0.03, f"Black toe lifted too much (milky haze): {band0_lift:.4f}"
+
+    # 4. Blacks (+80 / -80) genuinely lifts pure black and crushes deep blacks via linear toe pivot
+    bl_up = stage.run(
+        lin.copy(),
+        EditRecipe(basic=BasicSettings(blacks=80.0)),
+        PipelineContext(metadata={"is_linear_raw": True}),
+    )
+    bl_dn = stage.run(
+        lin.copy(),
+        EditRecipe(basic=BasicSettings(blacks=-80.0)),
+        PipelineContext(metadata={"is_linear_raw": True}),
+    )
+    assert float(bl_up[8:24, 64, 0].mean()) > float(base_out[8:24, 64, 0].mean()) + 0.06
+    assert float(bl_dn[40:56, 64, 0].mean()) < float(base_out[40:56, 64, 0].mean()) - 0.05
+
+
+def test_phase64_1to1_full_preview_and_highres_proxy16(tmp_path: Path) -> None:
+    """Verify /api/media/{id}/full-preview and /api/media/{id}/proxy16?maxEdge=6144 return full 1:1 resolution."""
+    from PIL import Image
+
+    src_img = tmp_path / "hi_res_sample.jpg"
+    arr = np.full((2400, 3600, 3), 140, dtype=np.uint8)
+    arr[600:1800, 900:2700, 0] = 220
+    Image.fromarray(arr).save(src_img, quality=92)
+
+    app = create_app(data_dir=tmp_path / "data_p64")
+    client = TestClient(app)
+    imp = client.post("/api/catalog/import", json={"paths": [str(src_img)]})
+    assert imp.status_code == 200
+    items = client.get("/api/catalog/items").json()["items"]
+    assert len(items) == 1
+    vc_id = items[0]["id"]
+
+    # 1. Full 1:1 JPEG preview for Library Loupe returns native 3600x2400
+    full_res = client.get(f"/api/media/{vc_id}/full-preview?maxEdge=6144")
+    assert full_res.status_code == 200
+    assert full_res.headers["content-type"] == "image/jpeg"
+    assert int(full_res.headers["x-image-width"]) == 3600
+    assert int(full_res.headers["x-image-height"]) == 2400
+
+    # 2. High-res 16-bit proxy16 (>3200px) returns native 3600x2400 via RAM-safe 1:1 cache
+    p16_res = client.get(f"/api/media/{vc_id}/proxy16?maxEdge=6144")
+    assert p16_res.status_code == 200
+    assert int(p16_res.headers["x-image-width"]) == 3600
+    assert int(p16_res.headers["x-image-height"]) == 2400
+    assert len(p16_res.content) == 3600 * 2400 * 4 * 2

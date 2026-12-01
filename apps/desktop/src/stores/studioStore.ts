@@ -463,19 +463,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setSelectedIds: (ids, activeOverride) =>
     set((s) => {
       const unique = Array.from(new Set(ids));
+      // Lightroom Classic / Capture One behavior:
+      // Preserve the current Primary ("Most Selected") photo if it is part of the new selection
+      // (e.g. Ctrl+A, Select All, or Marquee), otherwise focus the first selected photo.
       const nextActive =
         activeOverride !== undefined
           ? activeOverride
-          : unique.length > 0
-            ? unique[unique.length - 1]
-            : s.activeId;
-      if (nextActive) {
+          : s.activeId && unique.includes(s.activeId)
+            ? s.activeId
+            : unique.length > 0
+              ? unique[0]
+              : s.activeId;
+      if (nextActive && nextActive !== s.activeId) {
         saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: nextActive } });
       }
       return {
         selectedIds: unique,
         activeId: nextActive,
-        selectionAnchorId: unique[0] ?? nextActive,
+        selectionAnchorId: nextActive ?? unique[0] ?? null,
       };
     }),
   stepSelection: (delta, extendRange = false) => {

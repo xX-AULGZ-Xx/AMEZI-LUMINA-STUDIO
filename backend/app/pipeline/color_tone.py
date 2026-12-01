@@ -40,6 +40,27 @@ def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
 
+def _compute_edge_aware_base_luma(p_luma: np.ndarray) -> np.ndarray:
+    """Fast halo-free edge-preserving base illumination map (~1.2% relative radius, sigmaColor=0.14).
+
+    Matches WebGL2's 8-tap radial bilateral sampler so Highlights/Shadows preserve
+    local micro-contrast and texture without flat grey compression or edge halos.
+    """
+    h, w = p_luma.shape[:2]
+    src = np.ascontiguousarray(p_luma, dtype=np.float32)
+    max_dim = max(h, w)
+    if max_dim > 512:
+        scale = 512.0 / float(max_dim)
+        sw = max(16, int(round(w * scale)))
+        sh = max(16, int(round(h * scale)))
+        small = cv2.resize(src, (sw, sh), interpolation=cv2.INTER_AREA)
+        sigma_s = max(2.0, 0.012 * max(sw, sh))
+        base_small = cv2.bilateralFilter(small, d=9, sigmaColor=0.14, sigmaSpace=sigma_s)
+        return cv2.resize(base_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    sigma_s = max(1.5, 0.012 * max_dim)
+    return cv2.bilateralFilter(src, d=9, sigmaColor=0.14, sigmaSpace=sigma_s).astype(np.float32)
+
+
 def _pivoted_power_scurve(x: np.ndarray, pivot: float, k: float) -> np.ndarray:
     xc = np.clip(x, 0.0, 1.0)
     lo = pivot * np.power(np.maximum(xc / pivot, 0.0), k)
@@ -260,44 +281,78 @@ class ColorToneStage(PipelineStage):
                 lin *= float(2.0 ** b.exposure)
 
             if any(abs(v) > 1e-4 for v in (b.highlights, b.shadows, b.whites, b.blacks)):
-                # Phase 33: Capture One Pro 4-Zone High Dynamic Range (clean zone separation + black-toe anchoring)
+                # Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
+                # Edge-aware illumination-guided Highlights/Shadows + clean 4-zone separation
+                # + Peak Specular Guard + True Linear Black-Point Toe Pivot.
                 lin_luma = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
                 p_luma = lin_luma / (lin_luma + 0.5)
+                if abs(b.highlights) > 1e-4 or abs(b.shadows) > 1e-4:
+                    p_base = _compute_edge_aware_base_luma(p_luma)
+                    p_guide = p_luma * 0.28 + p_base * 0.72
+                    detail = p_luma - p_base
+                else:
+                    p_guide = p_luma
+                    detail = None
+
                 ev = np.zeros_like(p_luma)
+
+                # Zone 1: Highlights (-100..+100) — Upper-Midtones to Highlights with Peak Specular Guard
                 if abs(b.highlights) > 1e-4:
-                    hi_w = _smoothstep(0.32, 0.68, p_luma)
-                    ev += (b.highlights / 100.0) * 1.55 * hi_w
-                if abs(b.shadows) > 1e-4:
-                    # Phase 54 Low-Light Filmic Shadow Recovery:
-                    # For positive +Shadows, pin pitch-black night backgrounds tightly (0.04..1.0) so lifting
-                    # shadows keeps rich deep blacks without turning into muddy grey haze!
-                    if b.shadows > 0.0:
-                        black_anchor = 0.04 + 0.96 * _smoothstep(0.0015, 0.022, p_luma)
+                    hi_w = _smoothstep(0.32, 0.66, p_guide)
+                    if b.highlights < 0.0:
+                        spec_guard = 1.0 - 0.22 * _smoothstep(0.76, 0.94, p_luma)
+                        ev += (b.highlights / 100.0) * 2.15 * hi_w * spec_guard
+                        if detail is not None:
+                            ev += (-b.highlights / 100.0) * 0.45 * hi_w * np.clip(detail, -0.25, 0.25)
                     else:
-                        black_anchor = 0.15 + 0.85 * _smoothstep(0.0005, 0.008, p_luma)
-                    sh_w = (1.0 - _smoothstep(0.04, 0.36, p_luma)) * black_anchor
-                    ev += (b.shadows / 100.0) * 1.65 * sh_w
+                        ev += (b.highlights / 100.0) * 1.45 * hi_w
+
+                # Zone 2: Whites (-100..+100) — Strict Upper-Quarter White Point (0.0 on skin midtones, full on sRGB 0.85..RAW+)
                 if abs(b.whites) > 1e-4:
-                    wh_w = _smoothstep(0.46, 0.72, p_luma)
-                    ev += (b.whites / 100.0) * 1.10 * wh_w
+                    wh_w = _smoothstep(0.46, 0.70, p_luma)
+                    wh_gain = 1.40 if b.whites > 0.0 else 1.35
+                    ev += (b.whites / 100.0) * wh_gain * wh_w
+
+                # Zone 3: Shadows (-100..+100) — Filmic Black-Toe Anchored Shadow Lift + Local Contrast
+                if abs(b.shadows) > 1e-4:
+                    if b.shadows > 0.0:
+                        black_anchor = 0.03 + 0.97 * _smoothstep(0.002, 0.025, p_luma)
+                    else:
+                        black_anchor = 0.14 + 0.86 * _smoothstep(0.0005, 0.008, p_luma)
+                    sh_w = (1.0 - _smoothstep(0.05, 0.38, p_guide)) * black_anchor
+                    sh_gain = 1.95 if b.shadows > 0.0 else 1.45
+                    ev += (b.shadows / 100.0) * sh_gain * sh_w
+                    if b.shadows > 0.0 and detail is not None:
+                        ev += (b.shadows / 100.0) * 0.35 * sh_w * np.clip(detail, -0.20, 0.20)
+
+                # Zone 4: Blacks (-100..+100) — Deepest Toe Compression/Lift + True Linear Black-Point Pivot
                 if abs(b.blacks) > 1e-4:
                     bl_w = 1.0 - _smoothstep(0.0, 0.14, p_luma)
-                    ev += (b.blacks / 100.0) * 1.15 * bl_w
+                    ev += (b.blacks / 100.0) * 1.35 * bl_w
+
                 lin *= np.power(2.0, ev)[..., None]
 
-                # Chroma-safe highlight roll-off when recovering strong negative Highlights
+                if abs(b.blacks) > 1e-4:
+                    if b.blacks < 0.0:
+                        toe_cut = (-b.blacks / 100.0) * 0.018 * (1.0 - _smoothstep(0.0, 0.24, p_luma))
+                        lin = np.maximum(lin - toe_cut[..., None], 0.0)
+                    else:
+                        toe_lift = (b.blacks / 100.0) * 0.014 * (1.0 - _smoothstep(0.0, 0.22, p_luma))
+                        lin = lin + toe_lift[..., None]
+
+                # Hue-locked soft chroma roll-off for extreme Highlight recovery
                 if b.highlights < -10.0:
                     rec_str = min(1.0, (-b.highlights - 10.0) / 90.0)
-                    hi_ch_w = _smoothstep(0.42, 0.72, p_luma)[..., None]
+                    hi_ch_w = _smoothstep(0.48, 0.82, p_luma)[..., None]
                     lin_y2 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
-                    lin = lin * (1.0 - 0.14 * rec_str * hi_ch_w) + lin_y2 * (0.14 * rec_str * hi_ch_w)
+                    lin = lin * (1.0 - 0.12 * rec_str * hi_ch_w) + lin_y2 * (0.12 * rec_str * hi_ch_w)
 
-                # Phase 54: Deep-shadow chroma stabilization when lifting strong +Shadows on low-light RAWs
+                # Deep-shadow chroma stabilization when lifting strong +Shadows
                 if b.shadows > 15.0:
                     sh_str = min(1.0, (b.shadows - 15.0) / 85.0)
                     sh_ch_w = (1.0 - _smoothstep(0.003, 0.045, p_luma))[..., None]
                     lin_ys = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
-                    lin = lin * (1.0 - 0.16 * sh_str * sh_ch_w) + lin_ys * (0.16 * sh_str * sh_ch_w)
+                    lin = lin * (1.0 - 0.14 * sh_str * sh_ch_w) + lin_ys * (0.14 * sh_str * sh_ch_w)
 
             # Filmic highlight shoulder mapping unclipped [0.0 .. 4.0+] gracefully into [0.0 .. 1.0]
             knee = 0.78

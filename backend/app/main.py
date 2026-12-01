@@ -980,7 +980,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/media/{vc_id}/proxy16")
     def get_proxy16(
         vc_id: str,
-        maxEdge: int = Query(default=2048, ge=256, le=4096),
+        maxEdge: int = Query(default=2048, ge=256, le=8192),
         profile: str | None = Query(default=None),
         amount: float | None = Query(default=None, ge=0.0, le=1.5),
     ) -> Response:
@@ -1012,6 +1012,69 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "X-Image-Height": str(h),
                 "X-Bit-Depth": "16",
                 "X-Color-Encoding": encoding,
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    @app.get("/api/media/{vc_id}/full-preview")
+    def get_full_preview(
+        vc_id: str,
+        maxEdge: int = Query(default=6144, ge=1024, le=8192),
+    ) -> Response:
+        """Phase 64: Fast 1:1 Full-Resolution JPEG for Lightroom-style Library Loupe zoom focus inspection."""
+        import cv2 as _cv2
+
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        src_path = Path(item["filePath"])
+        if not src_path.exists():
+            proxy_p = Path(item["proxyPath"])
+            if proxy_p.exists():
+                return FileResponse(proxy_p, media_type="image/jpeg")
+            raise HTTPException(status_code=404, detail="Source media not found")
+
+        orig_long = max(int(item.get("width") or 0), int(item.get("height") or 0))
+        if is_raw_file(src_path):
+            # Fast path (~30ms): use camera's full-res embedded JPEG if it meets 1:1 target
+            embedded = _extract_embedded_raw_preview(src_path)
+            if embedded is not None and max(embedded.shape[:2]) >= min(max(orig_long - 64, 3200), maxEdge):
+                img_rgb = embedded
+                h, w = img_rgb.shape[:2]
+                if max(h, w) > maxEdge:
+                    sc = maxEdge / float(max(h, w))
+                    img_rgb = _cv2.resize(
+                        img_rgb,
+                        (max(1, int(round(w * sc))), max(1, int(round(h * sc)))),
+                        interpolation=_cv2.INTER_AREA,
+                    )
+                u8 = (np.clip(img_rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+            else:
+                # Full-res 16-bit RAW decode fallback
+                recipe = EditRecipe.model_validate(item["recipe"])
+                lin = load_raw_linear_scene(src_path, max_edge=maxEdge, raw_settings=recipe.raw)
+                knee = 0.78
+                over = np.maximum(lin - knee, 0.0)
+                lin = np.where(lin > knee, knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee))), lin)
+                srgb = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
+                u8 = (srgb * 255.0 + 0.5).astype(np.uint8)
+        else:
+            img_f32 = load_image_float32(src_path, max_edge=maxEdge)
+            u8 = (np.clip(img_f32, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+
+        bgr = _cv2.cvtColor(u8, _cv2.COLOR_RGB2BGR)
+        ok, enc = _cv2.imencode(".jpg", bgr, [int(_cv2.IMWRITE_JPEG_QUALITY), 93])
+        if not ok:
+            raise HTTPException(status_code=500, detail="Failed to encode 1:1 preview")
+        h, w = u8.shape[:2]
+        return Response(
+            content=enc.tobytes(),
+            media_type="image/jpeg",
+            headers={
+                "X-Image-Width": str(w),
+                "X-Image-Height": str(h),
                 "Cache-Control": "public, max-age=3600",
             },
         )

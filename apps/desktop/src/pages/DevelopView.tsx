@@ -549,6 +549,7 @@ export const DevelopView: React.FC = () => {
   const precacheRadius = studioSettings.precacheRadius ?? 2;
   const autoRawCaptureSharpening = studioSettings.autoRawCaptureSharpening ?? true;
   const hdZoomLoadedRef = useRef<string | null>(null);
+  const [hdZoomStatus, setHdZoomStatus] = useState<"idle" | "loading" | "ready">("idle");
 
   useEffect(() => {
     engineRef.current?.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
@@ -1350,6 +1351,7 @@ export const DevelopView: React.FC = () => {
 
     // Phase 31 & 34: Progressive 2-Stage RAW Display (default 2048px crisp Fit preview)
     hdZoomLoadedRef.current = null;
+    setHdZoomStatus("idle");
     const targetEdge = previewMaxEdge || 2048;
     const alreadyInRam = studioApi.hasCachedProxy16(
       activeItem.id,
@@ -1394,36 +1396,65 @@ export const DevelopView: React.FC = () => {
     };
   }, [activeItem?.id, rawDecodeRev, previewMaxEdge]);
 
-  // Phase 34: Smart 2-Tier HD Zoom Upgrade — when zooming >= 100%, upgrade to razor-sharp 3200px buffer
+  // Phase 64: Lightroom Classic 1:1 Progressive Zoom — when zooming in (>= 75% of proxy),
+  // seamlessly upgrade to Full-Sensor 1:1 16-bit texture (capped safely by GPU MAX_TEXTURE_SIZE & 6144px)
+  // with zero visual jump and "Loading 1:1..." -> "1:1 HD" HUD badge.
   useEffect(() => {
     if (!activeItem || !is16BitActive || aiBuffer16) return;
-    if (zoomPan.zoom === "fit" || zoomPan.zoom < 0.99) return;
+    if (zoomPan.zoom === "fit" || zoomPan.effectiveScale < 0.75) return;
     const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
     const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
-    if (curLong >= 3000 || (origLong > 0 && origLong <= curLong + 32)) return;
-    const zoomKey = `${activeItem.id}:${rawDecodeRev}`;
+    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 6144;
+    const target1to1 = Math.min(origLong > 0 ? origLong : 6144, gpuCap, 6144);
+    if (curLong >= target1to1 - 32) {
+      if (hdZoomStatus !== "ready") setHdZoomStatus("ready");
+      return;
+    }
+    const zoomKey = `${activeItem.id}:${rawDecodeRev}:${target1to1}`;
     if (hdZoomLoadedRef.current === zoomKey) return;
-    hdZoomLoadedRef.current = zoomKey;
 
     let cancelled = false;
-    const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
-    studioApi
-      .fetchProxy16(activeItem.id, 3200, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
-      .then(({ width, height, data, isLinear }) => {
-        if (cancelled || !canvasRef.current || !engineRef.current) return;
-        sourceSizeRef.current = { width, height };
-        canvasRef.current.width = width;
-        canvasRef.current.height = height;
-        setContentSize({ width, height });
-        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
-        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true);
-        renderViewport(getLatestRecipe());
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      hdZoomLoadedRef.current = zoomKey;
+      setHdZoomStatus("loading");
+      const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
+      studioApi
+        .fetchProxy16(activeItem.id, target1to1, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
+        .then(({ width, height, data, isLinear }) => {
+          if (cancelled || !canvasRef.current || !engineRef.current) return;
+          sourceSizeRef.current = { width, height };
+          canvasRef.current.width = width;
+          canvasRef.current.height = height;
+          setContentSize({ width, height });
+          engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+          engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true);
+          renderViewport(getLatestRecipe());
+          setHdZoomStatus("ready");
+        })
+        .catch(() => {
+          if (!cancelled) {
+            hdZoomLoadedRef.current = null;
+            setHdZoomStatus("idle");
+          }
+        });
+    }, 160);
+
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [activeItem?.id, zoomPan.zoom, is16BitActive, aiBuffer16, rawDecodeRev, autoRawCaptureSharpening]);
+  }, [
+    activeItem?.id,
+    activeItem?.width,
+    activeItem?.height,
+    zoomPan.zoom,
+    zoomPan.effectiveScale,
+    is16BitActive,
+    aiBuffer16,
+    rawDecodeRev,
+    autoRawCaptureSharpening,
+  ]);
 
   // Phase 31: Smart ±2 Filmstrip Pre-Cache (warms JS RAM LRU & browser cache for instant ←/→ browsing)
   useEffect(() => {
@@ -3125,91 +3156,6 @@ export const DevelopView: React.FC = () => {
             >
               <Copy size={12} /> V-Copy
             </button>
-            <div
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                borderRadius: 5,
-                border: autoSyncEnabled
-                  ? "1px solid rgba(251, 191, 36, 0.7)"
-                  : "1px solid var(--border)",
-                background: autoSyncEnabled ? "rgba(251, 191, 36, 0.14)" : "transparent",
-                overflow: "hidden",
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => toggleAutoSync()}
-                title="Toggle Auto Sync ON / OFF (Ctrl+Alt+Shift+A): Sync slider/preset changes live to all selected photos"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  padding: "3px 6px",
-                  border: "none",
-                  borderRight: "1px solid rgba(255,255,255,0.1)",
-                  background: "transparent",
-                  color: autoSyncEnabled ? "#fbbf24" : "var(--text-2)",
-                  cursor: "pointer",
-                  fontSize: 10,
-                  fontWeight: 700,
-                }}
-              >
-                <span
-                  style={{
-                    width: 22,
-                    height: 12,
-                    borderRadius: 999,
-                    background: autoSyncEnabled ? "#f59e0b" : "rgba(255,255,255,0.18)",
-                    position: "relative",
-                    display: "inline-block",
-                    transition: "background 0.15s",
-                  }}
-                >
-                  <span
-                    style={{
-                      position: "absolute",
-                      top: 1.5,
-                      left: autoSyncEnabled ? 11.5 : 1.5,
-                      width: 9,
-                      height: 9,
-                      borderRadius: "50%",
-                      background: "#fff",
-                      transition: "left 0.15s",
-                    }}
-                  />
-                </span>
-                {autoSyncEnabled ? "ON" : "OFF"}
-              </button>
-              <button
-                className="btn"
-                style={{
-                  padding: "3px 7px",
-                  fontSize: 10.5,
-                  border: "none",
-                  borderRadius: 0,
-                  background: "transparent",
-                  color: autoSyncEnabled ? "#fde68a" : "var(--text-0)",
-                  fontWeight: autoSyncEnabled ? 700 : 500,
-                }}
-                onClick={(e) => {
-                  if (autoSyncEnabled && !e.altKey) {
-                    toggleAutoSync();
-                  } else {
-                    handleSync();
-                  }
-                }}
-                disabled={!activeItem}
-                title={
-                  autoSyncEnabled
-                    ? "Auto Sync is ON (Click to turn OFF · Alt+Click or Ctrl+Shift+S for Sync Dialog)"
-                    : "Synchronize Settings... (Ctrl+Shift+S)"
-                }
-              >
-                <RefreshCw size={11} />{" "}
-                {autoSyncEnabled ? `Auto Sync (${selectedIds.length})` : `Sync... (${selectedIds.length})`}
-              </button>
-            </div>
             <button
               className="btn"
               style={{ padding: "3px 6px", fontSize: 10.5 }}
@@ -3267,14 +3213,6 @@ export const DevelopView: React.FC = () => {
                 <option value="4">400%</option>
                 <option value="8">800%</option>
               </select>
-              <button
-                className="btn"
-                style={{ padding: "3px 7px", fontSize: 10.5 }}
-                onClick={handleResetAll}
-                title="Reset all Color, AI, Masks, Heal & Effects"
-              >
-                Reset
-              </button>
             </div>
           </div>
 
@@ -3331,6 +3269,45 @@ export const DevelopView: React.FC = () => {
               zoomPan.handleDoubleClick(e.clientX, e.clientY, anchorRect);
             }}
           >
+            {/* Phase 64: Lightroom Classic 1:1 Progressive Zoom HUD Badge */}
+            {(hdZoomStatus === "loading" ||
+              (hdZoomStatus === "ready" && zoomPan.zoom !== "fit")) && (
+              <div
+                style={{
+                  position: "absolute",
+                  bottom: 12,
+                  left: 12,
+                  zIndex: 30,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "3px 8px",
+                  borderRadius: 999,
+                  background: "rgba(15, 23, 42, 0.84)",
+                  backdropFilter: "blur(6px)",
+                  border:
+                    hdZoomStatus === "loading"
+                      ? "1px solid rgba(56, 189, 248, 0.6)"
+                      : "1px solid rgba(52, 211, 153, 0.55)",
+                  color: hdZoomStatus === "loading" ? "#7dd3fc" : "#6ee7b7",
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  pointerEvents: "none",
+                }}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: "50%",
+                    background: hdZoomStatus === "loading" ? "#38bdf8" : "#34d399",
+                  }}
+                />
+                {hdZoomStatus === "loading"
+                  ? "Loading 1:1..."
+                  : `1:1 HD · ${contentSize.width}×${contentSize.height}`}
+              </div>
+            )}
             {/* Phase 58: Auto Sync Active Safety Banner */}
             {autoSyncEnabled && selectedIds.length > 1 && (
               <div
