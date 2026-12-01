@@ -526,18 +526,55 @@ def fit_camera_match_curve256(
     kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
     lut256 = np.zeros((256, 3), dtype=np.float32)
 
+    # Phase 54 Low-Light Guard: when >50% of the frame is dark (night portraits/events),
+    # augment global quantiles with illuminated-subject quantiles so midtones & skin tones
+    # are never starved by pitch-black background pixels!
+    src_y = 0.2126 * src_s[..., 0] + 0.7152 * src_s[..., 1] + 0.0722 * src_s[..., 2]
+    ref_y = 0.2126 * ref_s[..., 0] + 0.7152 * ref_s[..., 1] + 0.0722 * ref_s[..., 2]
+    is_lowlight = float(np.median(src_y)) < 0.14
+    lit_mask = (src_y > 0.025) & (ref_y > 0.025)
+    use_lit = is_lowlight and int(lit_mask.sum()) >= 256
+
     for c in range(3):
-        sq = np.quantile(src_s[..., c], qs).astype(np.float32)
-        rq = np.quantile(ref_s[..., c], qs).astype(np.float32)
+        if use_lit:
+            q_dark = np.linspace(0.0, 0.40, 17, dtype=np.float32)
+            q_lit = np.linspace(0.02, 0.995, 48, dtype=np.float32)
+            sq = np.concatenate(
+                [
+                    np.quantile(src_s[..., c], q_dark).astype(np.float32),
+                    np.quantile(src_s[..., c][lit_mask], q_lit).astype(np.float32),
+                ]
+            )
+            rq = np.concatenate(
+                [
+                    np.quantile(ref_s[..., c], q_dark).astype(np.float32),
+                    np.quantile(ref_s[..., c][lit_mask], q_lit).astype(np.float32),
+                ]
+            )
+            order = np.argsort(sq)
+            sq = sq[order]
+            rq = rq[order]
+        else:
+            sq = np.quantile(src_s[..., c], qs).astype(np.float32)
+            rq = np.quantile(ref_s[..., c], qs).astype(np.float32)
+
         for _ in range(2):
             rq_pad = np.pad(rq, (1, 1), mode="edge")
             rq = np.convolve(rq_pad, kernel, mode="valid").astype(np.float32)
         sq = np.maximum.accumulate(sq)
         rq = np.maximum.accumulate(np.clip(rq, 0.0, 1.0))
         sq[0], sq[-1] = 0.0, 1.0
-        rq[0] = min(rq[0], 0.02)
+        rq[0] = min(rq[0], 0.015)
         rq[-1] = max(rq[-1], 0.98)
         lut256[:, c] = np.clip(np.interp(grid, sq, rq), 0.0, 1.0).astype(np.float32)
+
+    # Neutralize deep-shadow toe (grid < 0.14) toward the luminance curve so high-ISO night photos
+    # never develop purple/green/red shadow color casts when lifting Shadows or Exposure!
+    luma_curve = (0.2126 * lut256[:, 0] + 0.7152 * lut256[:, 1] + 0.0722 * lut256[:, 2]).astype(np.float32)
+    t_toe = np.clip((grid - 0.01) / 0.13, 0.0, 1.0)
+    toe_neutral_w = (1.0 - (t_toe * t_toe * (3.0 - 2.0 * t_toe))) * (0.85 if is_lowlight else 0.45)
+    for c in range(3):
+        lut256[:, c] = np.clip(lut256[:, c] * (1.0 - toe_neutral_w) + luma_curve * toe_neutral_w, 0.0, 1.0)
 
     if cache_path is not None:
         try:

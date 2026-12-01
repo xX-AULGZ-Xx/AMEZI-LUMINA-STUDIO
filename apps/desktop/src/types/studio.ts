@@ -463,10 +463,15 @@ export interface LocalMaskAdjustments {
   brightness?: number;
   highlights: number;
   shadows: number;
+  whites?: number;
+  blacks?: number;
   temperature: number;
   tint: number;
   saturation: number;
   dehaze: number;
+  clarity?: number;
+  texture?: number;
+  sharpness?: number;
 }
 
 export interface LocalMaskBrushStroke {
@@ -474,7 +479,32 @@ export interface LocalMaskBrushStroke {
   radius: number;
   feather: number;
   erase: boolean;
+  flow?: number;
+  density?: number;
+  autoMask?: boolean;
 }
+
+export interface LocalMaskRangeSettings {
+  mode: "off" | "luminance" | "color";
+  lumaMin: number;
+  lumaMax: number;
+  lumaSmooth: number;
+  colorHue: number;
+  colorSat: number;
+  colorTolerance: number;
+  colorSmooth: number;
+}
+
+export const defaultMaskRange = (): LocalMaskRangeSettings => ({
+  mode: "off",
+  lumaMin: 0.0,
+  lumaMax: 1.0,
+  lumaSmooth: 0.15,
+  colorHue: 30.0,
+  colorSat: 0.5,
+  colorTolerance: 0.35,
+  colorSmooth: 0.2,
+});
 
 export interface LocalMaskLayer {
   id: string;
@@ -495,6 +525,7 @@ export interface LocalMaskLayer {
   radial: { cx: number; cy: number; rx: number; ry: number; angleDeg: number };
   linear: { x0: number; y0: number; x1: number; y1: number };
   strokes: LocalMaskBrushStroke[];
+  rangeMask?: LocalMaskRangeSettings;
   adjustments: LocalMaskAdjustments;
 }
 
@@ -503,10 +534,15 @@ export const defaultMaskAdjustments = (): LocalMaskAdjustments => ({
   contrast: 0,
   highlights: 0,
   shadows: 0,
+  whites: 0,
+  blacks: 0,
   temperature: 0,
   tint: 0,
   saturation: 0,
   dehaze: 0,
+  clarity: 0,
+  texture: 0,
+  sharpness: 0,
 });
 
 export interface CatalogItem {

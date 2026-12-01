@@ -268,8 +268,13 @@ class ColorToneStage(PipelineStage):
                     hi_w = _smoothstep(0.32, 0.68, p_luma)
                     ev += (b.highlights / 100.0) * 1.55 * hi_w
                 if abs(b.shadows) > 1e-4:
-                    # Anchor true deep black (sRGB <= 0.04 -> p_luma <= 0.002) while giving full recovery to real shadows!
-                    black_anchor = 0.15 + 0.85 * _smoothstep(0.0005, 0.008, p_luma)
+                    # Phase 54 Low-Light Filmic Shadow Recovery:
+                    # For positive +Shadows, pin pitch-black night backgrounds tightly (0.04..1.0) so lifting
+                    # shadows keeps rich deep blacks without turning into muddy grey haze!
+                    if b.shadows > 0.0:
+                        black_anchor = 0.04 + 0.96 * _smoothstep(0.0015, 0.022, p_luma)
+                    else:
+                        black_anchor = 0.15 + 0.85 * _smoothstep(0.0005, 0.008, p_luma)
                     sh_w = (1.0 - _smoothstep(0.04, 0.36, p_luma)) * black_anchor
                     ev += (b.shadows / 100.0) * 1.65 * sh_w
                 if abs(b.whites) > 1e-4:
@@ -286,6 +291,13 @@ class ColorToneStage(PipelineStage):
                     hi_ch_w = _smoothstep(0.42, 0.72, p_luma)[..., None]
                     lin_y2 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
                     lin = lin * (1.0 - 0.14 * rec_str * hi_ch_w) + lin_y2 * (0.14 * rec_str * hi_ch_w)
+
+                # Phase 54: Deep-shadow chroma stabilization when lifting strong +Shadows on low-light RAWs
+                if b.shadows > 15.0:
+                    sh_str = min(1.0, (b.shadows - 15.0) / 85.0)
+                    sh_ch_w = (1.0 - _smoothstep(0.003, 0.045, p_luma))[..., None]
+                    lin_ys = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
+                    lin = lin * (1.0 - 0.16 * sh_str * sh_ch_w) + lin_ys * (0.16 * sh_str * sh_ch_w)
 
             # Filmic highlight shoulder mapping unclipped [0.0 .. 4.0+] gracefully into [0.0 .. 1.0]
             knee = 0.78

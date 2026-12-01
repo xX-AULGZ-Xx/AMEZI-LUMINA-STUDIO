@@ -7,6 +7,11 @@ interface MaskCanvasOverlayProps {
   uiScale: number;
   brushRadius: number;
   brushMode: "off" | "add" | "subtract";
+  brushFlow?: number;
+  brushDensity?: number;
+  brushAutoMask?: boolean;
+  colorPicking?: boolean;
+  onPickColorRange?: (nx: number, ny: number) => void;
   onBrushStrokeStart?: () => void;
   onBrushRadiusChange?: (r: number) => void;
   onUpdateMask: (next: LocalMaskLayer, commit: boolean) => void;
@@ -15,15 +20,22 @@ interface MaskCanvasOverlayProps {
 /**
  * Interactive Canvas Overlay for Local Masking (M key):
  * - Universal Add / Subtract Brush on ANY mask (AI Subject/Bg/Skin/Hair/Cloth, Radial, Linear, or Brush)
+ * - Lightroom Dual-Ring Brush Cursor (Inner Hard Core + Outer Feather Ring) + AUTO badge
+ * - Flow / Density Dodge & Burn buildup + Edge-Aware Auto-Mask + Shift+Click Straight Line
  * - Photoshop-style Alt + Right-Click Drag (Left/Right = Size, Up/Down = Feather)
- * - Radial Gradient: draggable center pin + 4 edge handles to resize rx/ry
- * - Linear Gradient: draggable Start & End pins + live direction line
+ * - Color Range Eyedropper click-to-sample
+ * - Radial Gradient & Linear Gradient draggable pins
  */
 export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
   activeMask,
   uiScale,
   brushRadius,
   brushMode,
+  brushFlow = 1.0,
+  brushDensity = 1.0,
+  brushAutoMask = false,
+  colorPicking = false,
+  onPickColorRange,
   onBrushStrokeStart,
   onBrushRadiusChange,
   onUpdateMask,
@@ -68,6 +80,28 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
     activeMask.type === "brush" || brushMode === "add" || brushMode === "subtract";
   const isErase = brushMode === "subtract";
 
+  // --- COLOR RANGE EYEDROPPER MODE ---
+  if (colorPicking) {
+    return (
+      <div
+        ref={boxRef}
+        style={{
+          position: "absolute",
+          inset: 0,
+          zIndex: 10,
+          cursor: "crosshair",
+          pointerEvents: "auto",
+        }}
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          const pt = getNormPos(e.clientX, e.clientY);
+          if (pt) onPickColorRange?.(pt[0], pt[1]);
+        }}
+      />
+    );
+  }
+
   // --- UNIVERSAL BRUSH INTERACTION (Pure Brush OR Add/Subtract Refinement on AI/Radial/Linear) ---
   if (isBrushActive) {
     const handleMouseDown = (e: React.MouseEvent) => {
@@ -79,13 +113,25 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
       if (!pt) return;
       onBrushStrokeStart?.();
       drawingRef.current = true;
-      strokePointsRef.current = [pt];
       const useErase = e.altKey ? !isErase : isErase;
+
+      // Shift+Click draws a straight line from the previous stroke's endpoint (Lightroom / Photoshop style)
+      let initialPts: [number, number][] = [pt];
+      if (e.shiftKey && activeMask.strokes.length > 0) {
+        const prevStroke = activeMask.strokes[activeMask.strokes.length - 1];
+        if (prevStroke.points.length > 0) {
+          initialPts = [prevStroke.points[prevStroke.points.length - 1], pt];
+        }
+      }
+      strokePointsRef.current = [...initialPts];
       const newStroke = {
-        points: [pt],
+        points: initialPts,
         radius: brushRadius,
         feather: activeMask.feather,
         erase: useErase,
+        flow: brushFlow,
+        density: brushDensity,
+        autoMask: brushAutoMask,
       };
       onUpdateMask({ ...activeMask, strokes: [...activeMask.strokes, newStroke] }, false);
     };
@@ -122,8 +168,10 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
       ? Math.min(boxEl.offsetWidth || 500, boxEl.offsetHeight || 500)
       : 500;
     const brushDiamPx = Math.max(6, brushRadius * 2 * minUnscaled);
+    const innerDiamPx = Math.max(2, brushDiamPx * Math.max(0.05, 1 - activeMask.feather));
     const activeCenter = psResize.resizing && psResize.anchor ? psResize.anchor : cursorPos;
     const hardStopPct = Math.round(Math.max(0, 1 - activeMask.feather) * 100);
+    const ringColor = psResize.resizing ? "#f87171" : isErase ? "#f87171" : "#4ade80";
 
     return (
       <div
@@ -157,18 +205,48 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
               background: psResize.resizing
                 ? `radial-gradient(circle, rgba(239,68,68,0.68) 0%, rgba(239,68,68,0.52) ${hardStopPct}%, rgba(239,68,68,0.0) 100%)`
                 : "transparent",
-              border: `${strokeW}px solid ${psResize.resizing ? "#f87171" : isErase ? "#f87171" : "#4ade80"}`,
-              boxShadow: "0 0 0 1px rgba(0,0,0,0.65)",
+              border: `${strokeW}px ${activeMask.feather > 0.08 && !psResize.resizing ? "dashed" : "solid"} ${ringColor}`,
+              boxShadow: "0 0 0 1px rgba(0,0,0,0.6)",
               pointerEvents: "none",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              color: isErase ? "#f87171" : "#4ade80",
+              color: ringColor,
               fontSize: 12 * invScale,
               fontWeight: 700,
             }}
           >
+            {/* Inner Hard-Core Ring (Lightroom Dual-Ring Cursor) */}
+            {!psResize.resizing && activeMask.feather > 0.08 && (
+              <div
+                style={{
+                  position: "absolute",
+                  width: innerDiamPx,
+                  height: innerDiamPx,
+                  borderRadius: "50%",
+                  border: `${Math.max(1, strokeW * 0.85)}px solid ${ringColor}`,
+                  opacity: 0.9,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
             {!psResize.resizing && (isErase ? "−" : "+")}
+            {!psResize.resizing && brushAutoMask && (
+              <span
+                style={{
+                  position: "absolute",
+                  bottom: -14 * invScale,
+                  fontSize: 8 * invScale,
+                  background: "rgba(15,23,42,0.85)",
+                  color: "#38bdf8",
+                  padding: `${1 * invScale}px ${4 * invScale}px`,
+                  borderRadius: 3 * invScale,
+                  letterSpacing: 0.4,
+                }}
+              >
+                AUTO
+              </span>
+            )}
           </div>
         )}
         {psResize.resizing && psResize.anchor && (

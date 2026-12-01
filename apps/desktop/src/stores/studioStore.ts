@@ -1,6 +1,10 @@
 import { create } from "zustand";
 import { studioApi } from "../api/client";
-import { mergeCopiedRecipe, type CopySettingsMask } from "../engine/recipeClipboard";
+import {
+  applyRecipeDiff,
+  mergeCopiedRecipe,
+  type CopySettingsMask,
+} from "../engine/recipeClipboard";
 import { loadStudioSession, saveStudioSessionPatch } from "../utils/sessionStorage";
 import { useHistoryStore } from "./historyStore";
 import {
@@ -14,7 +18,7 @@ import {
   type PresetItem,
 } from "../types/studio";
 
-export type StudioMode = "library" | "develop" | "print";
+export type StudioMode = "library" | "develop" | "print" | "backdrop";
 export type CatalogSortBy = "added" | "filename" | "rating" | "captured";
 export type CatalogSortDir = "asc" | "desc";
 
@@ -89,6 +93,7 @@ interface StudioState {
   presets: PresetItem[];
   selectedIds: string[];
   activeId: string | null;
+  selectionAnchorId: string | null;
   activeCollectionId: string | null;
   activeFolder: string | null;
   filterRating: number;
@@ -103,6 +108,8 @@ interface StudioState {
   importModalOpen: boolean;
   importInitialPath: string | null;
   copyModalOpen: boolean;
+  syncModalOpen: boolean;
+  autoSyncEnabled: boolean;
   studioSettings: StudioSettingsState;
   copiedSettings: {
     sourceName: string;
@@ -120,13 +127,23 @@ interface StudioState {
   setExportModalOpen: (open: boolean) => void;
   setImportModalOpen: (open: boolean, initialPath?: string | null) => void;
   setCopyModalOpen: (open: boolean) => void;
+  setSyncModalOpen: (open: boolean) => void;
+  setAutoSyncEnabled: (enabled: boolean) => void;
+  toggleAutoSync: () => void;
   copySettingsFromActive: (mask: CopySettingsMask) => void;
   pasteSettingsToSelection: () => Promise<number>;
+  syncSelectedWithMask: (mask: CopySettingsMask) => Promise<number>;
   setImportJob: (job: ImportJobState | null) => void;
   startPathImport: (paths: string[], options: ImportOptions) => Promise<void>;
   startFileUploadImport: (files: File[], options: ImportOptions) => Promise<void>;
   setActiveId: (id: string | null) => void;
-  toggleSelectId: (id: string, multi: boolean) => void;
+  toggleSelectId: (id: string, multi: boolean, range?: boolean) => void;
+  setSelectedIds: (ids: string[], activeOverride?: string | null) => void;
+  stepSelection: (delta: -1 | 1, extendRange?: boolean) => void;
+  batchUpdateCulling: (
+    ids: string[],
+    patch: { rating?: number; colorLabel?: string; pickFlag?: "pick" | "reject" | "unflagged" }
+  ) => Promise<void>;
   setFilter: (patch: {
     rating?: number;
     flag?: string;
@@ -167,6 +184,26 @@ interface StudioState {
 
 const _initSession = loadStudioSession();
 const _initActiveId = _initSession.lastActiveByCatalog[_initSession.activeCatalog] ?? null;
+const AUTO_SYNC_STORAGE_KEY = "amezi_auto_sync";
+
+function loadAutoSyncPref(): boolean {
+  try {
+    return localStorage.getItem(AUTO_SYNC_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Captures the primary photo's recipe at the start of a continuous slider drag (persist=false)
+// so releasing the slider (persist=true) diffs cleanly from baseline -> finalRecipe.
+let _autoSyncBaseline: { activeId: string; recipe: EditRecipe } | null = null;
+
+async function persistRecipesInBatches(entries: [string, EditRecipe][], batchSize = 8): Promise<void> {
+  for (let i = 0; i < entries.length; i += batchSize) {
+    const chunk = entries.slice(i, i + batchSize);
+    await Promise.all(chunk.map(([vid, rec]) => studioApi.updateRecipe(vid, rec).catch(() => {})));
+  }
+}
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   mode: _initSession.mode,
@@ -180,6 +217,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   presets: [],
   selectedIds: _initActiveId ? [_initActiveId] : [],
   activeId: _initActiveId,
+  selectionAnchorId: _initActiveId,
   activeCollectionId: _initSession.activeCollectionId,
   activeFolder: _initSession.activeFolder,
   filterRating: _initSession.filterRating,
@@ -194,6 +232,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   importModalOpen: false,
   importInitialPath: null,
   copyModalOpen: false,
+  syncModalOpen: false,
+  autoSyncEnabled: loadAutoSyncPref(),
   studioSettings: DEFAULT_STUDIO_SETTINGS,
   copiedSettings: null,
   pendingRefPhotoId: null,
@@ -275,6 +315,48 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setImportModalOpen: (open, initialPath = null) =>
     set({ importModalOpen: open, importInitialPath: open ? (initialPath ?? null) : null }),
   setCopyModalOpen: (open) => set({ copyModalOpen: open }),
+  setSyncModalOpen: (open) => set({ syncModalOpen: open }),
+  setAutoSyncEnabled: (enabled) => {
+    _autoSyncBaseline = null;
+    try {
+      localStorage.setItem(AUTO_SYNC_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+    set({ autoSyncEnabled: enabled });
+  },
+  toggleAutoSync: () => {
+    get().setAutoSyncEnabled(!get().autoSyncEnabled);
+  },
+  syncSelectedWithMask: async (mask) => {
+    const { activeId, selectedIds, items } = get();
+    if (!activeId) return 0;
+    const source = items.find((it) => it.id === activeId);
+    if (!source) return 0;
+    const targets = selectedIds.filter((id) => id !== activeId);
+    if (targets.length === 0) return 0;
+
+    const updatedMap = new Map<string, EditRecipe>();
+    for (const id of targets) {
+      const target = items.find((it) => it.id === id);
+      if (!target) continue;
+      updatedMap.set(id, mergeCopiedRecipe(target.recipe, source.recipe, mask));
+    }
+    if (updatedMap.size === 0) return 0;
+
+    set((s) => ({
+      items: s.items.map((it) => {
+        const nextRec = updatedMap.get(it.id);
+        return nextRec ? { ...it, recipe: nextRec } : it;
+      }),
+    }));
+    const history = useHistoryStore.getState();
+    for (const [vid, rec] of updatedMap.entries()) {
+      history.pushStep(vid, rec, "Synchronize Settings");
+    }
+    await persistRecipesInBatches([...updatedMap.entries()]);
+    return updatedMap.size;
+  },
   copySettingsFromActive: (mask) => {
     const { items, activeId } = get();
     const active = items.find((it) => it.id === activeId);
@@ -331,20 +413,100 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ importJob: job });
   },
   setActiveId: (id) => {
-    const cat = get().activeCatalog;
-    if (id) {
-      saveStudioSessionPatch({ lastActiveByCatalog: { [cat]: id } });
+    const s = get();
+    if (s.activeId !== id) {
+      _autoSyncBaseline = null;
     }
-    set({ activeId: id, selectedIds: id ? [id] : [] });
+    if (id) {
+      saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: id } });
+    }
+    // Lightroom Classic / Capture One behavior:
+    // If multiple photos are selected and we navigate to a photo already in the selection,
+    // switch the Primary ("Most Selected") photo without deselecting the group.
+    if (id && s.selectedIds.length > 1 && s.selectedIds.includes(id)) {
+      set({ activeId: id });
+      return;
+    }
+    set({ activeId: id, selectedIds: id ? [id] : [], selectionAnchorId: id });
   },
-  toggleSelectId: (id, multi) =>
+  toggleSelectId: (id, multi, range = false) =>
     set((s) => {
       saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: id } });
-      if (!multi) return { activeId: id, selectedIds: [id] };
+      if (range && s.items.length > 0) {
+        const anchor = s.selectionAnchorId ?? s.activeId ?? id;
+        const idxA = s.items.findIndex((it) => it.id === anchor);
+        const idxB = s.items.findIndex((it) => it.id === id);
+        if (idxA >= 0 && idxB >= 0) {
+          const lo = Math.min(idxA, idxB);
+          const hi = Math.max(idxA, idxB);
+          const rangeIds = s.items.slice(lo, hi + 1).map((it) => it.id);
+          const merged = multi
+            ? Array.from(new Set([...s.selectedIds, ...rangeIds]))
+            : rangeIds;
+          return { selectedIds: merged, activeId: id, selectionAnchorId: anchor };
+        }
+      }
+      if (!multi) {
+        // Lightroom Classic / Capture One behavior:
+        // Clicking a photo that is already part of a multi-selection makes it the
+        // Primary ("Most Selected") photo without clearing the multi-selection.
+        if (s.selectedIds.length > 1 && s.selectedIds.includes(id)) {
+          return { activeId: id, selectionAnchorId: id };
+        }
+        return { activeId: id, selectedIds: [id], selectionAnchorId: id };
+      }
       const exists = s.selectedIds.includes(id);
       const next = exists ? s.selectedIds.filter((x) => x !== id) : [...s.selectedIds, id];
-      return { selectedIds: next, activeId: id };
+      const nextActive = exists ? (next[next.length - 1] ?? id) : id;
+      return { selectedIds: next, activeId: nextActive, selectionAnchorId: id };
     }),
+  setSelectedIds: (ids, activeOverride) =>
+    set((s) => {
+      const unique = Array.from(new Set(ids));
+      const nextActive =
+        activeOverride !== undefined
+          ? activeOverride
+          : unique.length > 0
+            ? unique[unique.length - 1]
+            : s.activeId;
+      if (nextActive) {
+        saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: nextActive } });
+      }
+      return {
+        selectedIds: unique,
+        activeId: nextActive,
+        selectionAnchorId: unique[0] ?? nextActive,
+      };
+    }),
+  stepSelection: (delta, extendRange = false) => {
+    const s = get();
+    if (s.items.length === 0) return;
+    const curIdx = s.items.findIndex((it) => it.id === s.activeId);
+    const nextIdx =
+      delta > 0
+        ? curIdx < 0
+          ? 0
+          : Math.min(s.items.length - 1, curIdx + 1)
+        : curIdx <= 0
+          ? 0
+          : curIdx - 1;
+    const nextId = s.items[nextIdx].id;
+    if (extendRange) {
+      get().toggleSelectId(nextId, false, true);
+    } else {
+      get().setActiveId(nextId);
+    }
+  },
+  batchUpdateCulling: async (ids, patch) => {
+    const unique = Array.from(new Set(ids)).filter(Boolean);
+    if (unique.length === 0) return;
+    const idSet = new Set(unique);
+    // Optimistic UI update across all selected photos instantly
+    set((s) => ({
+      items: s.items.map((it) => (idSet.has(it.id) ? { ...it, ...patch } : it)),
+    }));
+    await Promise.all(unique.map((vid) => studioApi.updateCulling(vid, patch).catch(() => {})));
+  },
   setFilter: (patch) => {
     set((s) => {
       const next = {
@@ -530,17 +692,68 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   updateActiveRecipe: async (recipe, persist = true, historyLabel) => {
-    const id = get().activeId;
+    const state = get();
+    const id = state.activeId;
     if (!id) return;
-    set((s) => ({
-      items: s.items.map((it) => (it.id === id ? { ...it, recipe } : it)),
-    }));
-    if (persist) {
-      if (historyLabel !== false) {
-        useHistoryStore.getState().pushStep(id, recipe, typeof historyLabel === "string" ? historyLabel : undefined);
+
+    const prevItem = state.items.find((it) => it.id === id);
+    const prevRecipe = prevItem?.recipe ?? null;
+    const isMultiAutoSync = state.autoSyncEnabled && state.selectedIds.length > 1;
+
+    // During continuous slider drag (persist=false), record baseline once for Auto Sync
+    // and keep 60fps preview fast on activeId only.
+    if (!persist) {
+      if (isMultiAutoSync && prevRecipe && _autoSyncBaseline?.activeId !== id) {
+        _autoSyncBaseline = {
+          activeId: id,
+          recipe: JSON.parse(JSON.stringify(prevRecipe)) as EditRecipe,
+        };
       }
-      await studioApi.updateRecipe(id, recipe);
+      set((s) => ({
+        items: s.items.map((it) => (it.id === id ? { ...it, recipe } : it)),
+      }));
+      return;
     }
+
+    // Commit path (persist=true): slider release, preset click, Auto Tone, Reset, Undo/Redo
+    const baseline =
+      _autoSyncBaseline?.activeId === id ? _autoSyncBaseline.recipe : prevRecipe;
+    _autoSyncBaseline = null;
+
+    const syncedTargets = new Map<string, EditRecipe>();
+    if (isMultiAutoSync && baseline) {
+      const targetIds = state.selectedIds.filter((tid) => tid !== id);
+      for (const tid of targetIds) {
+        const target = state.items.find((it) => it.id === tid);
+        if (!target) continue;
+        const patched = applyRecipeDiff(target.recipe, baseline, recipe, {
+          excludeLocal: true,
+        });
+        if (patched) {
+          syncedTargets.set(tid, patched);
+        }
+      }
+    }
+
+    set((s) => ({
+      items: s.items.map((it) => {
+        if (it.id === id) return { ...it, recipe };
+        const synced = syncedTargets.get(it.id);
+        return synced ? { ...it, recipe: synced } : it;
+      }),
+    }));
+
+    const history = useHistoryStore.getState();
+    if (historyLabel !== false) {
+      const label = typeof historyLabel === "string" ? historyLabel : undefined;
+      history.pushStep(id, recipe, label);
+      for (const [tid, trec] of syncedTargets.entries()) {
+        history.pushStep(tid, trec, label ? `Auto Sync: ${label}` : "Auto Sync");
+      }
+    }
+
+    const toPersist: [string, EditRecipe][] = [[id, recipe], ...syncedTargets.entries()];
+    await persistRecipesInBatches(toPersist);
   },
 
   createVirtualCopy: async (vcId) => {

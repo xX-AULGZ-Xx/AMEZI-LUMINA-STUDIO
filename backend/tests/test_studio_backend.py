@@ -3175,6 +3175,355 @@ def test_phase50_instant_add_import_and_background_preview_queue(tmp_path: Path,
     asyncio.run(_run_bg_test())
 
 
+def test_phase51_backdrop_mode_overlays_print_hotfolder_reprint_and_immich(tmp_path: Path, monkeypatch) -> None:
+    import io
+    from app.core import backdrop_studio as bs
+
+    app = create_app(data_dir=tmp_path / "app_data_p51")
+    client = TestClient(app)
+
+    # 1. Import a landscape photo (600x400) and a portrait photo (400x600)
+    land_path = tmp_path / "bride_land.jpg"
+    port_path = tmp_path / "bride_port.jpg"
+    Image.fromarray(np.full((400, 600, 3), [120, 140, 160], dtype=np.uint8)).save(land_path, quality=92)
+    Image.fromarray(np.full((600, 400, 3), [160, 130, 110], dtype=np.uint8)).save(port_path, quality=92)
+
+    imp = client.post("/api/catalog/import", json={"paths": [str(land_path), str(port_path)]})
+    assert imp.status_code == 200
+    items = imp.json()["items"]
+    land_id = next(it["id"] for it in items if it["fileName"] == "bride_land.jpg")
+    port_id = next(it["id"] for it in items if it["fileName"] == "bride_port.jpg")
+
+    # 2. Upload separate Landscape (red border) & Portrait (green border) PNG overlays
+    ov_land = Image.new("RGBA", (600, 400), (0, 0, 0, 0))
+    for x in range(600):
+        for y in range(20):
+            ov_land.putpixel((x, y), (255, 0, 0, 255))
+    buf_l = io.BytesIO()
+    ov_land.save(buf_l, format="PNG")
+    r_ul = client.post(
+        "/api/backdrop/overlays/upload",
+        files={"file": ("wedding_land.png", buf_l.getvalue(), "image/png")},
+    )
+    assert r_ul.status_code == 200
+    assert r_ul.json()["overlay"]["orientation"] == "landscape"
+
+    ov_port = Image.new("RGBA", (400, 600), (0, 0, 0, 0))
+    for x in range(400):
+        for y in range(20):
+            ov_port.putpixel((x, y), (0, 255, 0, 255))
+    buf_p = io.BytesIO()
+    ov_port.save(buf_p, format="PNG")
+    r_up = client.post(
+        "/api/backdrop/overlays/upload",
+        files={"file": ("wedding_port.png", buf_p.getvalue(), "image/png")},
+    )
+    assert r_up.status_code == 200
+    assert r_up.json()["overlay"]["orientation"] == "portrait"
+
+    # 3. Save Backdrop config with Auto Landscape/Portrait Overlay + Hot Folder + Mock Immich
+    hot_dir = tmp_path / "dnp_hot_folder"
+    exp_dir = tmp_path / "event_exports"
+    cfg_res = client.get("/api/backdrop/config").json()["config"]
+    cfg_res["paperSize"] = "4x6"
+    cfg_res["dpi"] = 300
+    cfg_res["landscapeOverlay"] = "wedding_land.png"
+    cfg_res["portraitOverlay"] = "wedding_port.png"
+    cfg_res["printMode"] = "both"
+    cfg_res["printerName"] = "DNP DS-RX1"
+    cfg_res["copies"] = 2
+    cfg_res["hotFolderDir"] = str(hot_dir)
+    cfg_res["exportDir"] = str(exp_dir)
+    cfg_res["immich"] = {
+        "enabled": True,
+        "serverUrl": "https://immich.example.com",
+        "apiKey": "secret_key",
+        "albumId": "alb_123",
+        "albumName": "Wedding Night",
+        "shareUrl": "https://immich.example.com/share/abc",
+    }
+    put_res = client.put("/api/backdrop/config", json=cfg_res)
+    assert put_res.status_code == 200
+    assert client.get("/api/backdrop/config").json()["config"]["landscapeOverlay"] == "wedding_land.png"
+
+    # 4. Preview endpoint returns auto-oriented 4x6 composited JPEGs with matching overlay color!
+    pv_l = client.post("/api/backdrop/preview", json={"vcId": land_id, "maxEdge": 600})
+    assert pv_l.status_code == 200
+    im_l = Image.open(io.BytesIO(pv_l.content))
+    assert im_l.size == (600, 400)
+    r0, g0, b0 = im_l.getpixel((300, 5))
+    assert r0 > 200 and g0 < 60  # Red landscape overlay applied!
+
+    pv_p = client.post("/api/backdrop/preview", json={"vcId": port_id, "maxEdge": 600})
+    assert pv_p.status_code == 200
+    im_p = Image.open(io.BytesIO(pv_p.content))
+    assert im_p.size == (400, 600)
+    r1, g1, b1 = im_p.getpixel((200, 5))
+    assert g1 > 200 and r1 < 60  # Green portrait overlay applied!
+
+    # 5. Process photo (Direct Print mocked + Hot Folder x2 + Export + Immich Upload mocked)
+    printed_calls: list[tuple[str, int]] = []
+    immich_calls: list[str] = []
+
+    monkeypatch.setattr(
+        bs,
+        "print_image_windows",
+        lambda path, pname, psz, copies=1: (printed_calls.append((pname, copies)) or True, "OK:Mock"),
+    )
+    monkeypatch.setattr(
+        bs,
+        "upload_photo_to_immich_album",
+        lambda url, key, alb, path: (immich_calls.append(f"{alb}:{path.name}") or {"ok": True, "assetId": "a1"}),
+    )
+
+    proc = client.post(
+        "/api/backdrop/process",
+        json={"vcId": land_id, "doExport": True, "doPrint": True, "doImmich": True, "copies": 2},
+    )
+    assert proc.status_code == 200
+    job = proc.json()["job"]
+    assert job["printed"] is True
+    assert job["copies"] == 2
+    assert job["immichUploaded"] is True
+    assert len(job["errors"]) == 0
+    assert printed_calls == [("DNP DS-RX1", 2)]
+    assert len(immich_calls) == 1
+    assert len(list(hot_dir.glob("*.jpg"))) == 2
+    assert len(list(exp_dir.glob("*.jpg"))) == 1
+    # Verify rendered 4x6 @ 300 DPI exact dimensions (1800x1200)
+    assert Image.open(job["renderedPath"]).size == (1800, 1200)
+
+    # 6. History & Reprint
+    hist = client.get("/api/backdrop/history").json()["history"]
+    assert len(hist) == 1
+    rep = client.post(f"/api/backdrop/reprint/{job['id']}", json={"copies": 1})
+    assert rep.status_code == 200
+    assert rep.json()["job"]["printed"] is True
+    assert printed_calls[-1] == ("DNP DS-RX1", 1)
+
+    # 7. Delete overlay works cleanly
+    assert client.delete("/api/backdrop/overlays/wedding_port.png").status_code == 200
+
+
+def test_phase52_sikram_events_photolab_fastsync_beauty_and_display(tmp_path: Path) -> None:
+    import time
+
+    app = create_app(data_dir=tmp_path / "app_data_p52")
+    client = TestClient(app)
+
+    # 1. Multi-Event Profiles (Create, Switch, Persist, Delete)
+    ev0 = client.get("/api/backdrop/events").json()
+    assert len(ev0["events"]) == 1
+    default_id = ev0["activeEventId"]
+
+    cr = client.post("/api/backdrop/events", json={"eventName": "Wedding A & B", "eventDate": "2026-11-30"})
+    assert cr.status_code == 200
+    wedding_id = cr.json()["config"]["eventId"]
+    assert cr.json()["activeEventId"] == wedding_id
+
+    # Configure Wedding event with Manual Photo Lab + Beauty AI + Immich Share URL
+    w_cfg = cr.json()["config"]
+    w_cfg["moderationMode"] = "manual"
+    w_cfg["beautyEnabled"] = True
+    w_cfg["beautySkinSmooth"] = 0.45
+    w_cfg["beautyBrighten"] = 0.2
+    w_cfg["immich"]["shareUrl"] = "https://immich.example.com/share/wedding_ab"
+    assert client.put("/api/backdrop/config", json=w_cfg).status_code == 200
+
+    # Switch back to default and confirm configs are isolated
+    assert client.post(f"/api/backdrop/events/{default_id}/activate").status_code == 200
+    assert client.get("/api/backdrop/config").json()["config"]["moderationMode"] == "auto"
+    assert client.post(f"/api/backdrop/events/{wedding_id}/activate").status_code == 200
+    assert client.get("/api/backdrop/config").json()["config"]["moderationMode"] == "manual"
+
+    # 2. Fast Sync Watched Folder -> auto-ingests into Photo Lab Pending Queue
+    watch_dir = tmp_path / "fast_sync_in"
+    watch_dir.mkdir()
+    st_start = client.post("/api/backdrop/fast-sync/start", json={"folderPath": str(watch_dir)})
+    assert st_start.status_code == 200
+    assert st_start.json()["active"] is True
+
+    # Drop 2 new photos into watched folder
+    for name, col in (("guest_01.jpg", [180, 145, 130]), ("guest_02.jpg", [150, 165, 190])):
+        Image.fromarray(np.full((400, 600, 3), col, dtype=np.uint8)).save(watch_dir / name, quality=92)
+
+    # Wait up to 4s for Fast Sync daemon to pick up both photos into Pending Queue
+    pending: list[dict] = []
+    for _ in range(20):
+        pending = client.get("/api/backdrop/queue?status=pending").json()["queue"]
+        if len(pending) >= 2:
+            break
+        time.sleep(0.2)
+    assert client.post("/api/backdrop/fast-sync/stop").status_code == 200
+    assert len(pending) == 2
+
+    # 3. Photo Lab Moderation: Reject 1, Approve 1 (renders with Beauty AI + pushes to Live Slideshow!)
+    q_reject, q_approve = pending[0], pending[1]
+    assert client.post(f"/api/backdrop/queue/{q_reject['id']}/reject").status_code == 200
+    ap = client.post(
+        f"/api/backdrop/queue/{q_approve['id']}/approve",
+        json={"doExport": False, "doPrint": False, "doImmich": False},
+    )
+    assert ap.status_code == 200
+    assert len(client.get("/api/backdrop/queue?status=pending").json()["queue"]) == 0
+
+    # 4. Live Slideshow Feed + Render Image + /backdrop-display HTML
+    feed = client.get("/api/backdrop/slideshow/feed").json()
+    assert feed["eventName"] == "Wedding A & B"
+    assert feed["shareUrl"] == "https://immich.example.com/share/wedding_ab"
+    assert feed["total"] == 1
+    img_resp = client.get(feed["photos"][0]["imageUrl"])
+    assert img_resp.status_code == 200
+    assert img_resp.headers["content-type"].startswith("image/jpeg")
+
+    disp = client.get("/backdrop-display")
+    assert disp.status_code == 200
+    assert "text/html" in disp.headers.get("content-type", "")
+
+    # 5. Delete event works cleanly
+    assert client.delete(f"/api/backdrop/events/{wedding_id}").status_code == 200
+
+
+def test_phase53_pro_brush_flow_density_automask_range_and_local_sliders() -> None:
+    from app.core.recipe import LocalMaskLayer, MaskAdjustments, MaskBrushStroke, MaskRangeSettings
+    from app.pipeline.local_masks import apply_local_masks, rasterize_mask_layer
+
+    h, w = 200, 300
+
+    # 1. Flow & Density Dodge & Burn buildup
+    s_single = LocalMaskLayer(
+        id="m1",
+        type="brush",
+        strokes=[MaskBrushStroke(points=[[0.5, 0.5]], radius=0.15, feather=0.0, flow=0.3, density=0.65)],
+    )
+    s_triple = LocalMaskLayer(
+        id="m2",
+        type="brush",
+        strokes=[
+            MaskBrushStroke(points=[[0.5, 0.5]], radius=0.15, feather=0.0, flow=0.3, density=0.65),
+            MaskBrushStroke(points=[[0.5, 0.5]], radius=0.15, feather=0.0, flow=0.3, density=0.65),
+            MaskBrushStroke(points=[[0.5, 0.5]], radius=0.15, feather=0.0, flow=0.3, density=0.65),
+        ],
+    )
+    m1 = rasterize_mask_layer(s_single, h, w)
+    m3 = rasterize_mask_layer(s_triple, h, w)
+    assert 0.25 < float(m1[100, 150]) < 0.35
+    assert float(m3[100, 150]) > float(m1[100, 150]) + 0.15
+    assert float(m3[100, 150]) <= 0.66  # Respects Density cap!
+
+    # 2. Edge-Aware Auto-Mask stops at high-contrast boundary (left half white, right half black)
+    split_img = np.zeros((h, w, 3), dtype=np.float32)
+    split_img[:, :150] = 0.92
+    split_img[:, 150:] = 0.08
+    auto_layer = LocalMaskLayer(
+        id="m_auto",
+        type="brush",
+        strokes=[
+            MaskBrushStroke(
+                points=[[0.42, 0.5], [0.58, 0.5]],
+                radius=0.15,
+                feather=0.1,
+                flow=1.0,
+                density=1.0,
+                autoMask=True,
+            )
+        ],
+    )
+    m_auto = rasterize_mask_layer(auto_layer, h, w, guide_rgb=split_img)
+    assert float(m_auto[100, 130]) > 0.85  # White side fully painted
+    assert float(m_auto[100, 170]) < 0.05  # Black side cleanly protected!
+
+    # 3. Intersect Luminance Range Mask (only affects highlights > 0.7)
+    luma_layer = LocalMaskLayer(
+        id="m_luma",
+        type="radial",
+        radial={"cx": 0.5, "cy": 0.5, "rx": 1.0, "ry": 1.0, "angleDeg": 0.0},
+        rangeMask=MaskRangeSettings(mode="luminance", lumaMin=0.7, lumaMax=1.0, lumaSmooth=0.08),
+        adjustments=MaskAdjustments(exposure=-1.5),
+    )
+    out_luma = apply_local_masks(split_img, [luma_layer])
+    assert float(out_luma[100, 50].mean()) < 0.72  # Bright left side darkened
+    assert abs(float(out_luma[100, 250].mean()) - 0.08) < 0.01  # Dark right side untouched
+
+    # 4. Intersect Color Range Mask (red vs blue) + new Whites/Blacks/Clarity/Texture/Sharpness sliders
+    color_img = np.zeros((h, w, 3), dtype=np.float32)
+    color_img[:, :150] = [0.85, 0.12, 0.12]  # Red left
+    color_img[:, 150:] = [0.12, 0.25, 0.85]  # Blue right
+    color_layer = LocalMaskLayer(
+        id="m_col",
+        type="radial",
+        radial={"cx": 0.5, "cy": 0.5, "rx": 1.0, "ry": 1.0, "angleDeg": 0.0},
+        rangeMask=MaskRangeSettings(mode="color", colorHue=0.0, colorSat=0.85, colorTolerance=0.35, colorSmooth=0.15),
+        adjustments=MaskAdjustments(saturation=-80.0, whites=20.0, blacks=-10.0, clarity=25.0, texture=20.0, sharpness=30.0),
+    )
+    out_col = apply_local_masks(color_img, [color_layer])
+    # Red left half should be strongly desaturated while Blue right half remains vivid blue!
+    red_chroma = float(out_col[100, 50, 0] - out_col[100, 50, 1])
+    blue_chroma = float(out_col[100, 250, 2] - out_col[100, 250, 0])
+    assert red_chroma < 0.25
+    assert blue_chroma > 0.65
+
+
+def test_phase54_lowlight_raw_exposure_gain_iso_chroma_nr_and_shadow_recovery() -> None:
+    from app.core.camera_profiles import fit_camera_match_curve256
+    from app.core.raw_loader import _apply_iso_chroma_nr, _compute_lowlight_safe_exposure_gain
+    from app.core.recipe import EditRecipe
+    from app.pipeline.base import PipelineContext
+    from app.pipeline.color_tone import ColorToneStage
+
+    # 1. Low-light night portrait (75% pitch-black background + 25% illuminated subject 2x brighter in JPEG)
+    h, w = 200, 200
+    small_raw = np.full((h, w, 3), 0.002, dtype=np.float32)  # noisy dark background
+    ref_lin = np.full((h, w, 3), 0.0005, dtype=np.float32)  # crushed black JPEG background
+    small_raw[60:160, 60:160] = 0.12  # illuminated subject
+    ref_lin[60:160, 60:160] = 0.24  # camera JPEG is 2x brighter on subject!
+    gain = _compute_lowlight_safe_exposure_gain(small_raw, ref_lin)
+    assert 1.85 < gain < 2.15  # Matches subject 2x gain instead of failing on black background!
+
+    # 2. Lightroom-Style Natural Auto ISO Chroma NR (ISO 6400 suppresses shadow chroma blotches, keeps Y & HDR)
+    rng = np.random.default_rng(42)
+    noisy = np.full((128, 128, 3), 0.04, dtype=np.float32)
+    noisy[20:40, 20:40] = 2.2  # HDR highlight headroom > 1.0
+    # Inject magenta/green chroma noise in dark area while keeping luminance nearly flat
+    ch_noise = rng.normal(0.0, 0.015, size=(128, 128)).astype(np.float32)
+    noisy[..., 0] = np.clip(noisy[..., 0] + ch_noise, 0.0, 4.0)
+    noisy[..., 2] = np.clip(noisy[..., 2] - ch_noise, 0.0, 4.0)
+
+    # ISO 200 must be a no-op
+    out_200 = _apply_iso_chroma_nr(noisy, 200)
+    assert np.allclose(out_200, noisy)
+
+    out_6400 = _apply_iso_chroma_nr(noisy, 6400)
+    before_rb_std = float((noisy[60:, 60:, 0] - noisy[60:, 60:, 2]).std())
+    after_rb_std = float((out_6400[60:, 60:, 0] - out_6400[60:, 60:, 2]).std())
+    assert after_rb_std < before_rb_std * 0.45  # Strong shadow chroma noise suppression!
+    assert float(out_6400[30, 30].mean()) > 2.0  # Unclipped HDR highlight headroom preserved!
+
+    # 3. Low-light Camera Match Curve keeps deep shadow toe color-neutral (no green/purple cast)
+    src_night = np.full((128, 128, 3), [0.02, 0.025, 0.015], dtype=np.float32)
+    ref_night = np.full((128, 128, 3), [0.01, 0.03, 0.025], dtype=np.float32)
+    src_night[40:90, 40:90] = [0.30, 0.28, 0.26]
+    ref_night[40:90, 40:90] = [0.46, 0.43, 0.40]
+    lut = fit_camera_match_curve256(src_night, ref_night)
+    assert lut.shape == (256, 3)
+    # Deep toe (index 5 = ~0.02) stays neutral across R/G/B
+    assert float(np.max(lut[5]) - np.min(lut[5])) < 0.025
+
+    # 4. Filmic Low-Light Shadow Recovery anchors pitch-black background while lifting real shadows
+    stage = ColorToneStage()
+    scene = np.zeros((64, 64, 3), dtype=np.float32)
+    scene[:, :32] = 0.0004  # pitch-black night background
+    scene[:, 32:] = 0.035   # dark subject shadow
+    rec = EditRecipe.model_validate({"basic": {"shadows": 80.0}})
+    out_sh = stage.run(scene, rec, PipelineContext(image_hash="p54", metadata={"is_linear_raw": True}))
+    assert float(out_sh[32, 10].mean()) < 0.04  # Pitch-black background stays velvety black!
+    assert float(out_sh[32, 48].mean()) > 0.30  # Subject shadow lifts cleanly!
+
+
+
+
+
+
 
 
 

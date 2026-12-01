@@ -4,7 +4,9 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  Download,
   HardDrive,
+  RefreshCw,
   RotateCcw,
   Save,
   Settings,
@@ -13,12 +15,18 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { studioApi } from "../api/client";
+import { studioApi, type UpdateCheckResult } from "../api/client";
 import { useStudioStore } from "../stores/studioStore";
 
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  updateInfo?: UpdateCheckResult | null;
+  updateChecking?: boolean;
+  autoCheckUpdates?: boolean;
+  onToggleAutoCheckUpdates?: (enabled: boolean) => void;
+  onCheckForUpdates?: () => void;
+  onOpenUpdateModal?: () => void;
 }
 
 type SettingsTab = "general" | "performance" | "storage" | "defaults" | "diagnostics";
@@ -31,7 +39,16 @@ const ACCENT_SWATCHES = [
   { label: "Coral Red", hex: "#f43f5e" },
 ];
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  onClose,
+  updateInfo = null,
+  updateChecking = false,
+  autoCheckUpdates = true,
+  onToggleAutoCheckUpdates,
+  onCheckForUpdates,
+  onOpenUpdateModal,
+}) => {
   const [tab, setTab] = useState<SettingsTab>("general");
   const [settings, setSettings] = useState<
     Awaited<ReturnType<typeof studioApi.getSystemSettings>>["settings"] | null
@@ -685,6 +702,99 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                         <span>{diag.activeCatalog} ({diag.catalogItems} photos)</span>
                       </div>
                     )}
+
+                    {/* Phase 59: Software Updates Card */}
+                    <div
+                      style={{
+                        padding: 12,
+                        borderRadius: 8,
+                        background: "var(--bg-0)",
+                        border:
+                          updateInfo?.status === "update_available"
+                            ? "1px solid rgba(52, 211, 153, 0.5)"
+                            : "1px solid var(--border)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
+                            <Download size={13} color={updateInfo?.status === "update_available" ? "#34d399" : "var(--accent)"} />
+                            Software Updates
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              marginTop: 3,
+                              color:
+                                updateInfo?.status === "update_available"
+                                  ? "#6ee7b7"
+                                  : updateInfo?.status === "offline" || updateInfo?.status === "error"
+                                    ? "#fbbf24"
+                                    : "var(--text-2)",
+                            }}
+                          >
+                            {updateChecking
+                              ? "Checking GitHub Releases..."
+                              : updateInfo
+                                ? updateInfo.message
+                                : "Click Check for Updates to check GitHub Releases."}
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", gap: 6 }}>
+                          {updateInfo?.status === "update_available" && onOpenUpdateModal && (
+                            <button
+                              className="btn btn-primary"
+                              style={{ fontSize: 11, padding: "4px 10px", background: "#10b981", borderColor: "#10b981" }}
+                              onClick={onOpenUpdateModal}
+                            >
+                              <Download size={12} /> Update v{updateInfo.latestVersion}
+                            </button>
+                          )}
+                          {onCheckForUpdates && (
+                            <button
+                              className="btn"
+                              style={{ fontSize: 11, padding: "4px 10px" }}
+                              disabled={updateChecking}
+                              onClick={onCheckForUpdates}
+                            >
+                              <RefreshCw size={12} /> {updateChecking ? "Checking..." : "Check for Updates"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {onToggleAutoCheckUpdates && (
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: 11.5,
+                            color: "var(--text-1)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={autoCheckUpdates}
+                            onChange={(e) => onToggleAutoCheckUpdates(e.target.checked)}
+                          />
+                          <span>Automatically check for updates on startup (silent, offline-safe)</span>
+                        </label>
+                      )}
+                    </div>
 
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 8 }}>
                       <span style={{ fontSize: 11, color: "var(--text-2)" }}>

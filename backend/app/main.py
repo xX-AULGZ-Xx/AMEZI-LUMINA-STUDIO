@@ -42,7 +42,19 @@ from app.core.lens_profiles import (
     scan_lcp_profiles,
     set_user_lens_profiles_dir,
 )
+from app.core.backdrop_studio import (
+    BackdropConfig,
+    BackdropFraming,
+    BackdropStudioManager,
+    create_immich_album,
+    ensure_immich_shared_album_link,
+    list_immich_albums,
+    list_windows_printers,
+    test_immich_connection,
+)
 from app.core.import_queue import BackgroundPreviewQueue, ImportJobManager, collect_supported_files
+from app.updater import check_for_updates, update_downloader
+from app.version import APP_VERSION
 from app.core.job_queue import BatchJobManager
 from app.core.raw_loader import (
     clear_proxy_cache,
@@ -255,6 +267,56 @@ class FsMkdirReq(BaseModel):
     name: str
 
 
+class BackdropPreviewReq(BaseModel):
+    vcId: str
+    config: BackdropConfig | None = None
+    framing: BackdropFraming | None = None
+    maxEdge: int = 1280
+
+
+class BackdropProcessReq(BaseModel):
+    vcId: str
+    config: BackdropConfig | None = None
+    framing: BackdropFraming | None = None
+    doExport: bool | None = None
+    doPrint: bool | None = None
+    doImmich: bool | None = None
+    copies: int | None = None
+
+
+class BackdropReprintReq(BaseModel):
+    copies: int | None = None
+
+
+class ImmichConnReq(BaseModel):
+    serverUrl: str
+    apiKey: str
+    albumName: str = ""
+    albumId: str = ""
+
+
+class BackdropEventCreateReq(BaseModel):
+    eventName: str
+    eventDate: str = ""
+
+
+class BackdropApproveReq(BaseModel):
+    framing: BackdropFraming | None = None
+    doExport: bool | None = None
+    doPrint: bool | None = None
+    doImmich: bool | None = None
+    copies: int | None = None
+
+
+class BackdropFastSyncReq(BaseModel):
+    folderPath: str
+
+
+class UpdateDownloadRequest(BaseModel):
+    url: str
+    filename: str | None = None
+
+
 def create_app(data_dir: Path | None = None) -> FastAPI:
     root_dir = data_dir or Path(os.environ.get("AMEZI_LUMINA_DATA_DIR", Path.home() / ".amezi_lumina"))
     catalogs_dir = root_dir / "catalogs"
@@ -325,6 +387,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     preview_queue = BackgroundPreviewQueue(catalog, export_active_fn=job_manager.has_active_jobs, max_edge=2048)
     import_manager = ImportJobManager(catalog, max_workers=6, preview_queue=preview_queue)
     tether_manager = TetherManager(catalog)
+    backdrop_manager = BackdropStudioManager(root_dir, catalog, stage_registry)
+    tether_manager.set_on_new_shot_hook(backdrop_manager.handle_tether_shot)
     managed_imports_dir = root_dir / "imports"
     managed_imports_dir.mkdir(parents=True, exist_ok=True)
     references_dir = root_dir / "references"
@@ -339,7 +403,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     skies_dir.mkdir(parents=True, exist_ok=True)
     set_user_lens_profiles_dir(root_dir / "lens_profiles")
 
-    app = FastAPI(title="AMEZI Lumina Studio Worker", version="0.1.0")
+    app = FastAPI(title="AMEZI Lumina Studio Worker", version=APP_VERSION)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -388,6 +452,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     app.state.stage_registry = stage_registry
     app.state.job_manager = job_manager
     app.state.preview_queue = preview_queue
+    app.state.backdrop_manager = backdrop_manager
 
     # --- Health & System ---
     @app.get("/api/health")
@@ -1037,7 +1102,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         gpu = model_registry.get_gpu_status()
         cache = get_proxy_cache_stats(catalog.cache_dir)
         return {
-            "appVersion": "2.0.0 (Phase 32)",
+            "appVersion": f"v{APP_VERSION}",
             "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "pythonVersion": platform.python_version(),
             "cpuCores": os.cpu_count() or 1,
@@ -1049,6 +1114,34 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "activeCatalog": active_catalog_state["name"],
             "cache": cache,
         }
+
+    # --- Phase 59: Auto-Update Checker & In-App Installer ---
+
+    @app.get("/api/updater/check")
+    def api_updater_check() -> dict[str, Any]:
+        return check_for_updates(current_version=APP_VERSION)
+
+    @app.post("/api/updater/download")
+    def api_updater_download(req: UpdateDownloadRequest) -> dict[str, Any]:
+        try:
+            return update_downloader.start_download(req.url, req.filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/updater/download/status")
+    def api_updater_download_status() -> dict[str, Any]:
+        return update_downloader.get_status()
+
+    @app.post("/api/updater/download/cancel")
+    def api_updater_download_cancel() -> dict[str, Any]:
+        return update_downloader.cancel()
+
+    @app.post("/api/updater/install")
+    def api_updater_install() -> dict[str, Any]:
+        try:
+            return update_downloader.launch_installer()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/media/{vc_id}/camera-lcd")
     def get_camera_lcd(vc_id: str) -> Response:
@@ -2649,6 +2742,203 @@ connect();
             "count": len(exported_files),
         }
 
+    # --- Phase 51: Pro Backdrop Studio (Overlays, Direct Print, Hot Folder, Immich Album QR & Automation) ---
+
+    @app.get("/api/backdrop/config")
+    def get_backdrop_config() -> dict[str, Any]:
+        return {"config": backdrop_manager.get_config().model_dump()}
+
+    @app.put("/api/backdrop/config")
+    def put_backdrop_config(cfg: BackdropConfig) -> dict[str, Any]:
+        saved = backdrop_manager.save_config(cfg)
+        return {"config": saved.model_dump()}
+
+    @app.get("/api/backdrop/overlays")
+    def list_backdrop_overlays() -> dict[str, Any]:
+        return {"overlays": backdrop_manager.list_overlays()}
+
+    @app.post("/api/backdrop/overlays/upload")
+    async def upload_backdrop_overlay(file: UploadFile = File(...)) -> dict[str, Any]:
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Empty overlay file")
+        try:
+            meta = backdrop_manager.save_overlay(file.filename or "overlay.png", content)
+            return {"ok": True, "overlay": meta}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid overlay image: {exc}") from exc
+
+    @app.get("/api/backdrop/overlays/{name}")
+    def get_backdrop_overlay_file(name: str) -> FileResponse:
+        p = backdrop_manager.get_overlay_path(name)
+        if p is None:
+            raise HTTPException(status_code=404, detail="Overlay not found")
+        return FileResponse(str(p))
+
+    @app.delete("/api/backdrop/overlays/{name}")
+    def delete_backdrop_overlay(name: str) -> dict[str, Any]:
+        if not backdrop_manager.delete_overlay(name):
+            raise HTTPException(status_code=404, detail="Overlay not found")
+        return {"ok": True, "deleted": name}
+
+    @app.get("/api/backdrop/printers")
+    def get_backdrop_printers() -> dict[str, Any]:
+        return {"printers": list_windows_printers()}
+
+    @app.post("/api/backdrop/preview")
+    def preview_backdrop_photo(body: BackdropPreviewReq) -> Response:
+        try:
+            jpg = backdrop_manager.render_preview_jpeg(
+                body.vcId,
+                cfg=body.config,
+                framing=body.framing,
+                max_edge=max(400, min(2048, int(body.maxEdge))),
+            )
+            return Response(content=jpg, media_type="image/jpeg")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/backdrop/process")
+    def process_backdrop_photo(body: BackdropProcessReq) -> dict[str, Any]:
+        try:
+            rec = backdrop_manager.process_photo(
+                body.vcId,
+                cfg_override=body.config,
+                framing=body.framing,
+                do_export=body.doExport,
+                do_print=body.doPrint,
+                do_immich=body.doImmich,
+                copies_override=body.copies,
+                trigger="manual",
+            )
+            return {"ok": len(rec["errors"]) == 0, "job": rec}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/backdrop/history")
+    def get_backdrop_history() -> dict[str, Any]:
+        return {"history": backdrop_manager.get_history()}
+
+    @app.post("/api/backdrop/reprint/{job_id}")
+    def reprint_backdrop_job(job_id: str, body: BackdropReprintReq | None = None) -> dict[str, Any]:
+        try:
+            rec = backdrop_manager.reprint_job(job_id, copies=(body.copies if body else None))
+            return {"ok": len(rec["errors"]) == 0, "job": rec}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/backdrop/immich/test")
+    def backdrop_immich_test(body: ImmichConnReq) -> dict[str, Any]:
+        return test_immich_connection(body.serverUrl, body.apiKey)
+
+    @app.post("/api/backdrop/immich/albums")
+    def backdrop_immich_albums(body: ImmichConnReq) -> dict[str, Any]:
+        try:
+            return {"ok": True, "albums": list_immich_albums(body.serverUrl, body.apiKey)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/backdrop/immich/albums/create")
+    def backdrop_immich_create_album(body: ImmichConnReq) -> dict[str, Any]:
+        try:
+            alb = create_immich_album(body.serverUrl, body.apiKey, body.albumName)
+            share_url = ensure_immich_shared_album_link(body.serverUrl, body.apiKey, alb["id"])
+            return {"ok": True, "album": alb, "shareUrl": share_url}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/backdrop/immich/share-link")
+    def backdrop_immich_share_link(body: ImmichConnReq) -> dict[str, Any]:
+        if not body.albumId:
+            raise HTTPException(status_code=400, detail="albumId is required")
+        try:
+            share_url = ensure_immich_shared_album_link(body.serverUrl, body.apiKey, body.albumId)
+            return {"ok": True, "shareUrl": share_url}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Phase 52: SiKram Multi-Event Profiles, Photo Lab Moderation, Fast Sync & Live Display ---
+
+    @app.get("/api/backdrop/events")
+    def list_backdrop_events() -> dict[str, Any]:
+        return backdrop_manager.list_events()
+
+    @app.post("/api/backdrop/events")
+    def create_backdrop_event(body: BackdropEventCreateReq) -> dict[str, Any]:
+        cfg = backdrop_manager.create_event(body.eventName, body.eventDate)
+        return {"ok": True, "config": cfg.model_dump(), **backdrop_manager.list_events()}
+
+    @app.post("/api/backdrop/events/{event_id}/activate")
+    def activate_backdrop_event(event_id: str) -> dict[str, Any]:
+        try:
+            cfg = backdrop_manager.activate_event(event_id)
+            return {"ok": True, "config": cfg.model_dump(), **backdrop_manager.list_events()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/backdrop/events/{event_id}")
+    def delete_backdrop_event(event_id: str) -> dict[str, Any]:
+        if not backdrop_manager.delete_event(event_id):
+            raise HTTPException(status_code=400, detail="Cannot delete event (not found or last remaining event)")
+        return {"ok": True, "config": backdrop_manager.get_config().model_dump(), **backdrop_manager.list_events()}
+
+    @app.get("/api/backdrop/queue")
+    def get_backdrop_queue(status: str | None = None) -> dict[str, Any]:
+        return {"queue": backdrop_manager.get_queue(status=status)}
+
+    @app.post("/api/backdrop/queue/{queue_id}/approve")
+    def approve_backdrop_queue_item(queue_id: str, body: BackdropApproveReq | None = None) -> dict[str, Any]:
+        try:
+            res = backdrop_manager.approve_queue_item(
+                queue_id,
+                framing=body.framing if body else None,
+                do_export=body.doExport if body else None,
+                do_print=body.doPrint if body else None,
+                do_immich=body.doImmich if body else None,
+                copies=body.copies if body else None,
+            )
+            return {"ok": True, **res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/backdrop/queue/{queue_id}/reject")
+    def reject_backdrop_queue_item(queue_id: str) -> dict[str, Any]:
+        try:
+            item = backdrop_manager.reject_queue_item(queue_id)
+            return {"ok": True, "queueItem": item}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/backdrop/fast-sync/status")
+    def get_backdrop_fast_sync_status() -> dict[str, Any]:
+        return backdrop_manager.get_fast_sync_status()
+
+    @app.post("/api/backdrop/fast-sync/start")
+    def start_backdrop_fast_sync(body: BackdropFastSyncReq) -> dict[str, Any]:
+        try:
+            return {"ok": True, **backdrop_manager.start_fast_sync(body.folderPath)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/backdrop/fast-sync/stop")
+    def stop_backdrop_fast_sync() -> dict[str, Any]:
+        return {"ok": True, **backdrop_manager.stop_fast_sync()}
+
+    @app.get("/api/backdrop/renders/{filename}")
+    def get_backdrop_render_file(filename: str) -> FileResponse:
+        p = backdrop_manager.get_render_path(filename)
+        if p is None:
+            raise HTTPException(status_code=404, detail="Rendered photo not found")
+        return FileResponse(str(p), media_type="image/jpeg")
+
+    @app.get("/api/backdrop/slideshow/feed")
+    def get_backdrop_slideshow_feed() -> dict[str, Any]:
+        return backdrop_manager.get_slideshow_feed()
+
     # Single-Port Studio Server: serve built React SPA (supports PyInstaller frozen bundle & dev repo)
     repo_root = Path(__file__).resolve().parents[2]
     frozen_meipass = getattr(sys, "_MEIPASS", None)
@@ -2662,6 +2952,17 @@ connect();
         repo_root / "apps" / "desktop" / "dist",
     )
     assets_dir = dist_dir / "assets"
+
+    @app.get("/backdrop-display", include_in_schema=False)
+    def serve_backdrop_display() -> Response:
+        if dist_dir.exists() and (dist_dir / "index.html").exists():
+            return FileResponse(str(dist_dir / "index.html"))
+        return HTMLResponse(
+            "<!doctype html><html><head><meta charset='utf-8'><title>AMEZI Live Backdrop Display</title></head>"
+            "<body style='margin:0;background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'>"
+            "<div>AMEZI Lumina Live Backdrop Display — Feed ready at /api/backdrop/slideshow/feed</div></body></html>"
+        )
+
     if dist_dir.exists() and (dist_dir / "index.html").exists():
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")

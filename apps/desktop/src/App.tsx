@@ -1,14 +1,17 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Cpu, Database, Download, FolderPlus, HelpCircle, Pause, Play, Radio, Settings, X } from "lucide-react";
-import { studioApi } from "./api/client";
+import { studioApi, type UpdateCheckResult } from "./api/client";
 import { CopySettingsModal } from "./components/CopySettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { SyncSettingsModal } from "./components/SyncSettingsModal";
 import { TetherHudBar } from "./components/TetherHudBar";
 import { TetherModal } from "./components/TetherModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { LibraryView } from "./pages/LibraryView";
 import { useLayoutStore } from "./stores/layoutStore";
 import { useStudioStore } from "./stores/studioStore";
 import type { TetherStatus } from "./types/studio";
+import { getPhysicalKey, isEditableTarget } from "./utils/shortcuts";
 
 function playTetherChime(): void {
   try {
@@ -40,6 +43,12 @@ const DevelopView = lazy(() =>
 const PrintSocialView = lazy(() =>
   import("./pages/PrintSocialView").then((m) => ({ default: m.PrintSocialView }))
 );
+const BackdropView = lazy(() =>
+  import("./pages/BackdropView").then((m) => ({ default: m.BackdropView }))
+);
+const BackdropDisplayPage = lazy(() =>
+  import("./pages/BackdropDisplayPage").then((m) => ({ default: m.BackdropDisplayPage }))
+);
 const BatchExportModal = lazy(() =>
   import("./components/BatchExportModal").then((m) => ({ default: m.BatchExportModal }))
 );
@@ -54,6 +63,15 @@ const SettingsModal = lazy(() =>
 );
 
 export const App: React.FC = () => {
+  // Standalone Fullscreen Live Slideshow Display route (/backdrop-display) for TV / Projector
+  if (typeof window !== "undefined" && window.location.pathname === "/backdrop-display") {
+    return (
+      <Suspense fallback={<div style={{ background: "#05070c", color: "#fff", height: "100vh" }} />}>
+        <BackdropDisplayPage />
+      </Suspense>
+    );
+  }
+
   const [modelsOpen, setModelsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -92,6 +110,24 @@ export const App: React.FC = () => {
     total: number;
     currentFile: string;
   }>({ status: "idle", reason: "", completed: 0, total: 0, currentFile: "" });
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [skippedVersion, setSkippedVersion] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("amezi_skipped_update_version") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("amezi_auto_check_updates") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const updateCheckedStartupRef = useRef(false);
   const { toggleSidePanels, toggleFilmstrip } = useLayoutStore();
   const {
     mode,
@@ -118,6 +154,32 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
+  const handleCheckForUpdates = async () => {
+    if (updateChecking) return;
+    setUpdateChecking(true);
+    try {
+      const res = await studioApi.checkForUpdates();
+      setUpdateInfo(res);
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  // Phase 59: Silent background update check 3s after worker becomes ready
+  useEffect(() => {
+    if (backendStatus !== "ready" || !autoCheckUpdates || updateCheckedStartupRef.current) return;
+    updateCheckedStartupRef.current = true;
+    const timer = window.setTimeout(() => {
+      studioApi
+        .checkForUpdates()
+        .then((res) => setUpdateInfo(res))
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [backendStatus, autoCheckUpdates]);
+
   // Poll background 16-bit preview queue only while active/paused (zero idle overhead)
   useEffect(() => {
     if (backendStatus !== "ready" || previewQueue.status === "idle") return;
@@ -127,42 +189,164 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [backendStatus, previewQueue.status]);
 
-  // Global Lightroom layout shortcuts: Tab toggles sidebars, F6 toggles Filmstrip
+  // Phase 56: Global Lightroom Classic Keyboard Shortcuts (100% EN + TH layout via e.code)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (
-        document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement ||
-        document.activeElement instanceof HTMLSelectElement
-      ) {
+      const k = getPhysicalKey(e);
+      const ctrl = e.ctrlKey || e.metaKey;
+
+      // Escape always closes open modals even when focused inside inputs
+      if (k === "escape") {
+        const st = useStudioStore.getState();
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
+        }
+        if (settingsOpen) {
+          setSettingsOpen(false);
+          return;
+        }
+        if (modelsOpen) {
+          setModelsOpen(false);
+          return;
+        }
+        if (tetherModalOpen) {
+          setTetherModalOpen(false);
+          return;
+        }
+        if (updateModalOpen) {
+          setUpdateModalOpen(false);
+          return;
+        }
+        if (st.copyModalOpen) {
+          st.setCopyModalOpen(false);
+          return;
+        }
+        if (st.syncModalOpen) {
+          st.setSyncModalOpen(false);
+          return;
+        }
+        if (st.importModalOpen) {
+          st.setImportModalOpen(false);
+          return;
+        }
+        if (st.exportModalOpen) {
+          st.setExportModalOpen(false);
+          return;
+        }
         return;
       }
-      if (e.key === "Tab") {
+
+      if (isEditableTarget(document.activeElement)) return;
+
+      // Alt+1..4: Switch Studio Mode (Library / Develop / Print & Social / Backdrop)
+      if (e.altKey && !ctrl && !e.shiftKey) {
+        if (k === "1") {
+          e.preventDefault();
+          setMode("library");
+          return;
+        }
+        if (k === "2") {
+          e.preventDefault();
+          setMode("develop");
+          return;
+        }
+        if (k === "3") {
+          e.preventDefault();
+          setMode("print");
+          return;
+        }
+        if (k === "4") {
+          e.preventDefault();
+          setMode("backdrop");
+          return;
+        }
+      }
+
+      if (k === "tab" && !ctrl && !e.altKey) {
         e.preventDefault();
         toggleSidePanels();
-      } else if (e.key === "F6") {
+      } else if (k === "f6") {
         e.preventDefault();
         toggleFilmstrip();
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "c") {
+      } else if (k === "f1" || (e.shiftKey && k === "/" && !ctrl && !e.altKey) || e.key === "?") {
+        e.preventDefault();
+        setShortcutsOpen((o) => !o);
+      } else if (k === "f11") {
+        e.preventDefault();
+        if (!document.fullscreenElement) {
+          void document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          void document.exitFullscreen?.().catch(() => {});
+        }
+      } else if (ctrl && e.shiftKey && k === "i") {
+        e.preventDefault();
+        setImportModalOpen(true);
+      } else if (ctrl && e.shiftKey && k === "e") {
+        e.preventDefault();
+        setExportModalOpen(true);
+      } else if (ctrl && !e.shiftKey && !e.altKey && k === "t") {
+        e.preventDefault();
+        setTetherModalOpen((o) => !o);
+      } else if (ctrl && e.shiftKey && k === "c") {
         e.preventDefault();
         const st = useStudioStore.getState();
         if (st.activeId) st.setCopyModalOpen(true);
-      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "v") {
+      } else if (ctrl && e.shiftKey && !e.altKey && k === "s") {
+        e.preventDefault();
+        const st = useStudioStore.getState();
+        if (st.activeId) st.setSyncModalOpen(true);
+      } else if (ctrl && e.altKey && e.shiftKey && k === "a") {
+        e.preventDefault();
+        useStudioStore.getState().toggleAutoSync();
+      } else if (ctrl && e.shiftKey && k === "v") {
         e.preventDefault();
         void useStudioStore.getState().pasteSettingsToSelection();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+      } else if (ctrl && !e.shiftKey && k === ",") {
         e.preventDefault();
         setSettingsOpen((o) => !o);
-      } else if (e.key === "?") {
+      } else if (ctrl && !e.shiftKey && !e.altKey && (k === "[" || k === "]")) {
         e.preventDefault();
-        setShortcutsOpen((o) => !o);
-      } else if (e.key === "Escape" && shortcutsOpen) {
-        setShortcutsOpen(false);
+        const st = useStudioStore.getState();
+        const ids = st.selectedIds.length > 0 ? st.selectedIds : st.activeId ? [st.activeId] : [];
+        if (ids.length > 0) {
+          void st.rotateItems90(ids, k === "]" ? 90 : -90);
+        }
+      } else if (ctrl && !e.shiftKey && !e.altKey && k === "a") {
+        // LibraryView handles Ctrl+A against filtered visibleItems; handle Develop/Print/Backdrop globally
+        const st = useStudioStore.getState();
+        if (st.mode !== "library") {
+          e.preventDefault();
+          if (st.items.length > 0) {
+            st.setSelectedIds(st.items.map((it) => it.id));
+          }
+        }
+      } else if (ctrl && !e.shiftKey && !e.altKey && k === "d") {
+        const st = useStudioStore.getState();
+        if (st.mode !== "library") {
+          e.preventDefault();
+          st.setSelectedIds(st.activeId ? [st.activeId] : []);
+        }
+      } else if (ctrl && !e.shiftKey && !e.altKey && k === "'") {
+        e.preventDefault();
+        const st = useStudioStore.getState();
+        if (st.activeId) void st.createVirtualCopy(st.activeId);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [toggleSidePanels, toggleFilmstrip, shortcutsOpen]);
+  }, [
+    toggleSidePanels,
+    toggleFilmstrip,
+    setMode,
+    setImportModalOpen,
+    setExportModalOpen,
+    shortcutsOpen,
+    settingsOpen,
+    modelsOpen,
+    tetherModalOpen,
+    updateModalOpen,
+  ]);
 
   // Global WebSocket listener for async background imports + hydrate live Studio Settings
   useEffect(() => {
@@ -290,6 +474,12 @@ export const App: React.FC = () => {
           >
             Print &amp; Social
           </button>
+          <button
+            className={`mode-tab ${mode === "backdrop" ? "active" : ""}`}
+            onClick={() => setMode("backdrop")}
+          >
+            Backdrop
+          </button>
         </nav>
 
         <div className="topbar-actions">
@@ -370,6 +560,26 @@ export const App: React.FC = () => {
               />
             </div>
           )}
+          {updateInfo?.status === "update_available" &&
+            updateInfo.latestVersion !== skippedVersion && (
+              <button
+                className="btn"
+                onClick={() => setUpdateModalOpen(true)}
+                title={`AMEZI Lumina Studio v${updateInfo.latestVersion} is available — click to view release notes & update`}
+                style={{
+                  padding: "4px 9px",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  borderRadius: 999,
+                  background: "rgba(16, 185, 129, 0.16)",
+                  border: "1px solid rgba(52, 211, 153, 0.65)",
+                  color: "#6ee7b7",
+                  gap: 5,
+                }}
+              >
+                <Download size={12} /> Update v{updateInfo.latestVersion}
+              </button>
+            )}
           <button
             className="btn"
             style={{ padding: "5px 7px" }}
@@ -456,15 +666,52 @@ export const App: React.FC = () => {
           <LibraryView />
         ) : mode === "develop" ? (
           <DevelopView />
+        ) : mode === "backdrop" ? (
+          <BackdropView />
         ) : (
           <PrintSocialView />
         )}
         <ImportModal />
         <ModelsModal open={modelsOpen} onClose={() => setModelsOpen(false)} />
-        <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+        <SettingsModal
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          updateInfo={updateInfo}
+          updateChecking={updateChecking}
+          autoCheckUpdates={autoCheckUpdates}
+          onToggleAutoCheckUpdates={(enabled) => {
+            setAutoCheckUpdates(enabled);
+            try {
+              window.localStorage.setItem("amezi_auto_check_updates", enabled ? "1" : "0");
+            } catch {
+              // ignore
+            }
+          }}
+          onCheckForUpdates={() => void handleCheckForUpdates()}
+          onOpenUpdateModal={() => {
+            setSettingsOpen(false);
+            setUpdateModalOpen(true);
+          }}
+        />
         <BatchExportModal />
       </Suspense>
       <CopySettingsModal />
+      <SyncSettingsModal />
+      <UpdateModal
+        open={updateModalOpen}
+        updateInfo={updateInfo}
+        checking={updateChecking}
+        onCheckNow={() => void handleCheckForUpdates()}
+        onSkipVersion={(ver) => {
+          setSkippedVersion(ver);
+          try {
+            window.localStorage.setItem("amezi_skipped_update_version", ver);
+          } catch {
+            // ignore
+          }
+        }}
+        onClose={() => setUpdateModalOpen(false)}
+      />
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       <TetherModal
         open={tetherModalOpen}

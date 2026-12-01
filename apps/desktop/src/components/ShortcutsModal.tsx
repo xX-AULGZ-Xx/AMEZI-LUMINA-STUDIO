@@ -8,16 +8,45 @@ interface ShortcutsModalProps {
 
 const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
   {
+    title: "Global & Navigation",
+    items: [
+      ["Alt+1 / 2 / 3 / 4", "Switch Library / Develop / Print / Backdrop"],
+      ["G / D", "Jump to Library Grid / Develop Active Photo"],
+      ["Ctrl+Shift+I / E", "Open Import / Batch Export Studio"],
+      ["Ctrl+T", "Open Live Tethering Studio"],
+      ["Ctrl+[ / ]", "Rotate Photo 90° CCW / CW"],
+      ["Ctrl+'", "Create Virtual Copy"],
+      ["Ctrl+Shift+C / V", "Copy / Paste Develop Settings"],
+      ["Tab / F6 / F11", "Toggle Sidebars / Filmstrip / Fullscreen"],
+      ["Ctrl+, / ? / F1", "Settings / Keyboard Shortcuts Cheatsheet"],
+      ["Esc", "Close Active Modal or Exit Tool"],
+    ],
+  },
+  {
+    title: "Library & Culling (Global)",
+    items: [
+      ["G / E / N", "Grid View / Loupe View / Survey Mode"],
+      ["0 – 5", "Set Star Rating (Library & Develop)"],
+      ["6 – 9", "Color Labels (Red / Yellow / Green / Blue)"],
+      ["P / X / U", "Pick / Reject / Unflag (Library & Develop)"],
+      ["← / →", "Previous / Next Photo"],
+      ["Ctrl+A / Ctrl+D", "Select All / Deselect All (Library)"],
+      ["I", "Cycle Photo Info Overlay (Off → Info 1 → Info 2)"],
+    ],
+  },
+  {
     title: "Develop Tools",
     items: [
       ["R", "Crop & Straighten Overlay (Enter / Esc)"],
-      ["O / X", "Cycle Crop Guides / Swap Orientation"],
-      ["Q", "Spot Healing & Clone Brush"],
-      ["H / Del", "Toggle Heal Pins / Delete Selected Pin"],
+      ["O / X (in Crop)", "Cycle Crop Guides / Swap Orientation"],
+      ["Q", "Spot Healing & Clone Brush (H Pins / Del)"],
       ["M", "Local Masking & AI Selective Edit"],
       ["W", "White Balance Eyedropper"],
+      ["Ctrl+U", "Auto Tone"],
+      ["Ctrl+Shift+R", "Reset All Develop Settings"],
+      ["Ctrl+Shift+S", "Synchronize Settings Dialog (Multi-Select)"],
+      ["Ctrl+Alt+Shift+A", "Toggle Auto Sync ON / OFF (Lightroom)"],
       ["Ctrl+Z / Y", "Undo / Redo Edit History"],
-      ["Ctrl+Shift+C / V", "Copy / Paste Develop Settings (Selective)"],
     ],
   },
   {
@@ -25,6 +54,8 @@ const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
     items: [
       ["Alt + Right-Drag", "Photoshop Brush Size (←/→) & Feather (↑/↓)"],
       ["[ / ]", "Decrease / Increase Brush Size"],
+      ["Shift+[ / ]", "Decrease / Increase Brush Feather"],
+      ["Shift + Click", "Draw Straight Brush Line"],
       ["O", "Toggle Mask Red / B&W Overlay"],
       ["Alt (Hold)", "Temporarily Switch Add / Subtract Brush"],
     ],
@@ -38,19 +69,17 @@ const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
       ["C", "2-Photo Reference Compare View"],
       ["J", "Toggle Shadow / Highlight Clipping Warnings"],
       ["Wheel / Z", "Cursor-Anchored Zoom / Fit ↔ 100%"],
-      ["0 / 1 / + / -", "Fit / 100% / Zoom In / Zoom Out"],
-      ["I", "Toggle EXIF Info Overlay on Canvas"],
+      ["Ctrl+0 / Ctrl+1", "Fit to Screen / 100% Zoom"],
+      ["+ / -", "Zoom In / Zoom Out"],
     ],
   },
   {
-    title: "Library & Culling",
+    title: "Backdrop Mode",
     items: [
-      ["G / E / N", "Grid View / Loupe View / Survey Mode"],
-      ["0 – 5", "Set Star Rating (0 clears)"],
-      ["6 – 9", "Color Labels (Red / Yellow / Green / Blue)"],
-      ["P / X / U", "Pick / Reject / Unflag Photo"],
-      ["D", "Open Active Photo in Develop"],
-      ["Tab / F6", "Toggle Sidebars / Toggle Filmstrip"],
+      ["Space / Enter", "Approve & Print (Photo Lab) / Print Now"],
+      ["X", "Reject Pending Photo (Photo Lab)"],
+      ["← / →", "Previous / Next Backdrop Photo"],
+      ["F", "Toggle Fullscreen Guest QR Code"],
     ],
   },
 ];
@@ -61,13 +90,25 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ open, onClose })
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-card"
-        style={{ width: 680, maxWidth: "94vw", maxHeight: "86vh", overflowY: "auto" }}
+        style={{ width: 760, maxWidth: "95vw", maxHeight: "88vh", overflowY: "auto" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Keyboard size={15} color="var(--accent)" />
             Keyboard Shortcuts — AMEZI Lumina Studio
+            <span
+              style={{
+                fontSize: 10,
+                padding: "2px 6px",
+                borderRadius: 4,
+                background: "rgba(56,189,248,0.16)",
+                color: "#7dd3fc",
+                fontWeight: 600,
+              }}
+            >
+              EN / TH Ready
+            </span>
           </span>
           <button className="btn" style={{ padding: 4 }} onClick={onClose}>
             <X size={14} />
@@ -77,8 +118,8 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ open, onClose })
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-            gap: 16,
+            gridTemplateColumns: "repeat(auto-fit, minmax(310px, 1fr))",
+            gap: 14,
             paddingTop: 12,
           }}
         >

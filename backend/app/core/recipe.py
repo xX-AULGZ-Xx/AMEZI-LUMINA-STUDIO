@@ -161,10 +161,15 @@ class MaskAdjustments(BaseModel):
     contrast: float = Field(default=0.0, ge=-100.0, le=100.0)
     highlights: float = Field(default=0.0, ge=-100.0, le=100.0)
     shadows: float = Field(default=0.0, ge=-100.0, le=100.0)
+    whites: float = Field(default=0.0, ge=-100.0, le=100.0)
+    blacks: float = Field(default=0.0, ge=-100.0, le=100.0)
     temperature: float = Field(default=0.0, ge=-100.0, le=100.0)
     tint: float = Field(default=0.0, ge=-100.0, le=100.0)
     saturation: float = Field(default=0.0, ge=-100.0, le=100.0)
     dehaze: float = Field(default=0.0, ge=-100.0, le=100.0)
+    clarity: float = Field(default=0.0, ge=-100.0, le=100.0)
+    texture: float = Field(default=0.0, ge=-100.0, le=100.0)
+    sharpness: float = Field(default=0.0, ge=-100.0, le=100.0)
 
 
 class MaskRadialGeometry(BaseModel):
@@ -187,6 +192,20 @@ class MaskBrushStroke(BaseModel):
     radius: float = Field(default=0.05, ge=0.005, le=0.5)
     feather: float = Field(default=0.5, ge=0.0, le=1.0)
     erase: bool = False
+    flow: float = Field(default=1.0, ge=0.05, le=1.0)
+    density: float = Field(default=1.0, ge=0.05, le=1.0)
+    autoMask: bool = False
+
+
+class MaskRangeSettings(BaseModel):
+    mode: Literal["off", "luminance", "color"] = "off"
+    lumaMin: float = Field(default=0.0, ge=0.0, le=1.0)
+    lumaMax: float = Field(default=1.0, ge=0.0, le=1.0)
+    lumaSmooth: float = Field(default=0.15, ge=0.01, le=0.5)
+    colorHue: float = Field(default=30.0, ge=0.0, le=360.0)
+    colorSat: float = Field(default=0.5, ge=0.0, le=1.0)
+    colorTolerance: float = Field(default=0.35, ge=0.05, le=1.0)
+    colorSmooth: float = Field(default=0.20, ge=0.01, le=0.5)
 
 
 class LocalMaskLayer(BaseModel):
@@ -209,6 +228,7 @@ class LocalMaskLayer(BaseModel):
     radial: MaskRadialGeometry = Field(default_factory=MaskRadialGeometry)
     linear: MaskLinearGeometry = Field(default_factory=MaskLinearGeometry)
     strokes: list[MaskBrushStroke] = Field(default_factory=list)
+    rangeMask: MaskRangeSettings = Field(default_factory=MaskRangeSettings)
     adjustments: MaskAdjustments = Field(default_factory=MaskAdjustments)
 
 

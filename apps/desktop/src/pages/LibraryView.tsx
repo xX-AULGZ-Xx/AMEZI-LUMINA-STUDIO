@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowDownUp,
   Camera,
@@ -26,11 +26,13 @@ import {
 } from "lucide-react";
 import { studioApi } from "../api/client";
 import { AiBatchMatchModal } from "../components/AiBatchMatchModal";
+import { LoupeInfoOverlay } from "../components/LoupeInfoOverlay";
 import { PhotoContextMenu, type PhotoContextMenuState } from "../components/PhotoContextMenu";
 import { ResizeHandle } from "../components/ResizeHandle";
 import { useZoomPan } from "../hooks/useZoomPan";
 import { useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore, type CatalogSortBy } from "../stores/studioStore";
+import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
 
 const COLOR_LABEL_HEX: Record<string, string> = {
   red: "#ef4444",
@@ -71,7 +73,13 @@ export const LibraryView: React.FC = () => {
     setMode,
     setActiveId,
     setImportModalOpen,
+    setExportModalOpen,
+    setSyncModalOpen,
     toggleSelectId,
+    setSelectedIds,
+    stepSelection,
+    batchUpdateCulling,
+    rotateItems90,
     startFileUploadImport,
     removeItems,
     deleteRejectedItems,
@@ -137,7 +145,63 @@ export const LibraryView: React.FC = () => {
   const [deletingBusy, setDeletingBusy] = useState(false);
 
   // Display state: Grid vs Loupe vs Survey (N), Thumbnail size, and Cursor-Anchored Zoom/Pan for Loupe
+  const infoOverlayMode = useLayoutStore((s) => s.infoOverlayMode);
+  const cycleInfoOverlay = useLayoutStore((s) => s.cycleInfoOverlay);
   const [viewMode, setViewMode] = useState<"grid" | "loupe" | "survey">("grid");
+  const gridScrollRef = useRef<HTMLDivElement | null>(null);
+  const marqueeJustDraggedRef = useRef(false);
+  const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+
+  const handleGridMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, select, textarea, a")) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+    const baseIds = [...selectedIds];
+    let active = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!active && Math.hypot(dx, dy) < 8) return;
+      active = true;
+      marqueeJustDraggedRef.current = true;
+      const rx0 = Math.min(startX, ev.clientX);
+      const ry0 = Math.min(startY, ev.clientY);
+      const rx1 = Math.max(startX, ev.clientX);
+      const ry1 = Math.max(startY, ev.clientY);
+      setMarqueeRect({ x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0 });
+
+      const container = gridScrollRef.current;
+      if (!container) return;
+      const cards = container.querySelectorAll<HTMLElement>("[data-photo-id]");
+      const hits: string[] = [];
+      cards.forEach((card) => {
+        const r = card.getBoundingClientRect();
+        if (r.right >= rx0 && r.left <= rx1 && r.bottom >= ry0 && r.top <= ry1) {
+          const pid = card.dataset.photoId;
+          if (pid) hits.push(pid);
+        }
+      });
+      setSelectedIds(additive ? [...baseIds, ...hits] : hits);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setMarqueeRect(null);
+      if (active) {
+        window.setTimeout(() => {
+          marqueeJustDraggedRef.current = false;
+        }, 40);
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
   const [thumbSize, setThumbSize] = useState(190);
   const [loupeImgSize, setLoupeImgSize] = useState({ width: 0, height: 0 });
   const rejectedCount = items.filter((it) => it.pickFlag === "reject").length;
@@ -210,19 +274,50 @@ export const LibraryView: React.FC = () => {
     zoomPan.resetToFit();
   }, [activeId, zoomPan.resetToFit]);
 
-  // Lightroom keyboard shortcuts:
-  // 0-5 Star, P Pick, X Reject, U Unflag, G Grid, E/Space Loupe, Z/+/- Zoom, Arrows navigate, D Develop
+  // Phase 56: Lightroom Classic Library shortcuts (100% EN + TH layout via e.code)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (
-        document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement ||
-        document.activeElement instanceof HTMLSelectElement
-      ) {
+      if (isEditableTarget(document.activeElement)) return;
+
+      const key = getPhysicalKey(e);
+      const ctrl = e.ctrlKey || e.metaKey;
+
+      // Ctrl+A (Select All visible) / Ctrl+D (Deselect to active)
+      if (ctrl && !e.altKey && !e.shiftKey) {
+        if (key === "a") {
+          e.preventDefault();
+          if (visibleItems.length > 0) {
+            setSelectedIds(visibleItems.map((it) => it.id));
+          }
+          return;
+        }
+        if (key === "d") {
+          e.preventDefault();
+          setSelectedIds(activeId ? [activeId] : []);
+          return;
+        }
+        if (viewMode === "loupe") {
+          if (key === "0") {
+            e.preventDefault();
+            zoomPan.resetToFit();
+            return;
+          }
+          if (key === "1") {
+            e.preventDefault();
+            zoomPan.zoomToAtPoint(1.0);
+            return;
+          }
+        }
         return;
       }
 
-      const key = e.key.toLowerCase();
+      if (e.altKey) return;
+
+      if (key === "i") {
+        e.preventDefault();
+        cycleInfoOverlay();
+        return;
+      }
       if (key === "g") {
         setViewMode("grid");
         return;
@@ -233,11 +328,11 @@ export const LibraryView: React.FC = () => {
         }
         return;
       }
-      if (key === "e" || e.code === "Space") {
+      if (key === "e" || key === "space") {
         if (items.length > 0) {
           e.preventDefault();
           if (!activeId) setActiveId(items[0].id);
-          setViewMode((m) => (e.code === "Space" ? (m === "grid" ? "loupe" : "grid") : "loupe"));
+          setViewMode((m) => (key === "space" ? (m === "grid" ? "loupe" : "grid") : "loupe"));
         }
         return;
       }
@@ -247,47 +342,46 @@ export const LibraryView: React.FC = () => {
           else zoomPan.resetToFit();
           return;
         }
-        if (e.key === "=" || e.key === "+") {
+        if (key === "=") {
           e.preventDefault();
           zoomPan.zoomIn();
           return;
         }
-        if (e.key === "-" || e.key === "_") {
+        if (key === "-") {
           e.preventDefault();
           zoomPan.zoomOut();
           return;
         }
       }
-      if (e.key === "ArrowRight" && items.length > 0) {
+      if (key === "arrowright" && items.length > 0) {
         e.preventDefault();
-        const nextIdx = activeIndex < 0 ? 0 : Math.min(items.length - 1, activeIndex + 1);
-        setActiveId(items[nextIdx].id);
+        stepSelection(1, e.shiftKey);
         return;
       }
-      if (e.key === "ArrowLeft" && items.length > 0) {
+      if (key === "arrowleft" && items.length > 0) {
         e.preventDefault();
-        const prevIdx = activeIndex <= 0 ? 0 : activeIndex - 1;
-        setActiveId(items[prevIdx].id);
+        stepSelection(-1, e.shiftKey);
         return;
       }
 
-      if (!activeId) return;
-      if (e.key >= "0" && e.key <= "5") {
-        void updateCulling(activeId, { rating: Number(e.key) });
-      } else if (e.key === "6") {
-        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "red" ? "none" : "red" });
-      } else if (e.key === "7") {
-        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "yellow" ? "none" : "yellow" });
-      } else if (e.key === "8") {
-        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "green" ? "none" : "green" });
-      } else if (e.key === "9") {
-        void updateCulling(activeId, { colorLabel: activeItem?.colorLabel === "blue" ? "none" : "blue" });
+      const targetIds = selectedIds.length > 0 ? selectedIds : activeId ? [activeId] : [];
+      if (targetIds.length === 0) return;
+      if (key >= "0" && key <= "5" && !e.shiftKey) {
+        void batchUpdateCulling(targetIds, { rating: Number(key) });
+      } else if (key === "6" && !e.shiftKey) {
+        void batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "red" ? "none" : "red" });
+      } else if (key === "7" && !e.shiftKey) {
+        void batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "yellow" ? "none" : "yellow" });
+      } else if (key === "8" && !e.shiftKey) {
+        void batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "green" ? "none" : "green" });
+      } else if (key === "9" && !e.shiftKey) {
+        void batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "blue" ? "none" : "blue" });
       } else if (key === "p") {
-        void updateCulling(activeId, { pickFlag: "pick" });
+        void batchUpdateCulling(targetIds, { pickFlag: "pick" });
       } else if (key === "x") {
-        void updateCulling(activeId, { pickFlag: "reject" });
+        void batchUpdateCulling(targetIds, { pickFlag: "reject" });
       } else if (key === "u") {
-        void updateCulling(activeId, { pickFlag: "unflagged" });
+        void batchUpdateCulling(targetIds, { pickFlag: "unflagged" });
       } else if (key === "d") {
         setMode("develop");
       }
@@ -298,8 +392,13 @@ export const LibraryView: React.FC = () => {
     activeId,
     activeIndex,
     items,
+    visibleItems,
+    selectedIds,
     viewMode,
     setActiveId,
+    setSelectedIds,
+    stepSelection,
+    batchUpdateCulling,
     updateCulling,
     setMode,
     zoomPan.zoom,
@@ -892,7 +991,12 @@ export const LibraryView: React.FC = () => {
         )}
 
         {viewMode === "grid" ? (
-          <div className="photo-grid-scroll">
+          <div
+            ref={gridScrollRef}
+            className="photo-grid-scroll"
+            style={{ position: "relative", userSelect: marqueeRect ? "none" : undefined }}
+            onMouseDown={handleGridMouseDown}
+          >
             <div
               className="photo-grid"
               style={{ "--thumb-size": `${thumbSize}px` } as React.CSSProperties}
@@ -921,10 +1025,14 @@ export const LibraryView: React.FC = () => {
                 return (
                   <div
                     key={item.id}
+                    data-photo-id={item.id}
                     className={`photo-card ${isSelected ? "selected" : ""} ${
                       item.pickFlag === "reject" ? "rejected" : ""
                     }`}
-                    onClick={(e) => toggleSelectId(item.id, e.ctrlKey || e.metaKey)}
+                    onClick={(e) => {
+                      if (marqueeJustDraggedRef.current) return;
+                      toggleSelectId(item.id, e.ctrlKey || e.metaKey, e.shiftKey);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -944,7 +1052,40 @@ export const LibraryView: React.FC = () => {
                         alt={item.fileName}
                         loading="lazy"
                         decoding="async"
+                        draggable={false}
                       />
+                      {/* Top-Left Multi-Select Checkbox (1-click toggle or Shift+Click range) */}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelectId(item.id, !e.shiftKey, e.shiftKey);
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        title={isSelected ? "Deselect photo" : "Select photo (Shift+Click for range)"}
+                        style={{
+                          position: "absolute",
+                          top: 6,
+                          left: 6,
+                          zIndex: 4,
+                          width: 18,
+                          height: 18,
+                          borderRadius: 4,
+                          border: isSelected ? "1.5px solid #38bdf8" : "1.5px solid rgba(255,255,255,0.65)",
+                          background: isSelected ? "#0284c7" : "rgba(0,0,0,0.45)",
+                          color: "#fff",
+                          fontSize: 11,
+                          fontWeight: 800,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          cursor: "pointer",
+                          padding: 0,
+                          opacity: isSelected || selectedIds.length > 1 ? 1 : 0.72,
+                        }}
+                      >
+                        {isSelected ? "✓" : ""}
+                      </button>
                       {item.pickFlag !== "unflagged" && (
                         <span className={`flag-badge ${item.pickFlag}`}>
                           {item.pickFlag === "pick" ? "PICK" : "REJECT"}
@@ -1076,6 +1217,122 @@ export const LibraryView: React.FC = () => {
               })
             )}
             </div>
+            {/* Marquee Drag-Box Selection Rectangle */}
+            {marqueeRect && (
+              <div
+                style={{
+                  position: "fixed",
+                  left: marqueeRect.x,
+                  top: marqueeRect.y,
+                  width: marqueeRect.w,
+                  height: marqueeRect.h,
+                  border: "1px solid #38bdf8",
+                  background: "rgba(56, 189, 248, 0.16)",
+                  pointerEvents: "none",
+                  zIndex: 999,
+                  borderRadius: 2,
+                }}
+              />
+            )}
+
+            {/* Floating Multi-Select Batch Action Bar */}
+            {selectedIds.length > 1 && (
+              <div
+                style={{
+                  position: "sticky",
+                  bottom: 14,
+                  margin: "0 auto",
+                  width: "fit-content",
+                  zIndex: 40,
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  padding: "7px 12px",
+                  borderRadius: 999,
+                  background: "rgba(15, 23, 42, 0.92)",
+                  backdropFilter: "blur(12px)",
+                  border: "1px solid rgba(56, 189, 248, 0.45)",
+                  boxShadow: "0 10px 30px rgba(0,0,0,0.6)",
+                  fontSize: 11,
+                }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <span style={{ fontWeight: 700, color: "#38bdf8", paddingRight: 4 }}>
+                  {selectedIds.length} selected
+                </span>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 10 }}
+                  onClick={() => setSelectedIds(visibleItems.map((it) => it.id))}
+                >
+                  All ({visibleItems.length})
+                </button>
+                <div style={{ display: "inline-flex", gap: 2 }}>
+                  {[1, 2, 3, 4, 5].map((r) => (
+                    <button
+                      key={r}
+                      className="btn"
+                      style={{ padding: "2px 5px", fontSize: 10, color: "#fbbf24" }}
+                      onClick={() => void batchUpdateCulling(selectedIds, { rating: r })}
+                      title={`Rate ${r} stars`}
+                    >
+                      {r}★
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 10, color: "#4ade80" }}
+                  onClick={() => void batchUpdateCulling(selectedIds, { pickFlag: "pick" })}
+                >
+                  Pick
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 10, color: "#f87171" }}
+                  onClick={() => void batchUpdateCulling(selectedIds, { pickFlag: "reject" })}
+                >
+                  Reject
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 10 }}
+                  onClick={() => void rotateItems90(selectedIds, 90)}
+                >
+                  Rotate 90°
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 8px", fontSize: 10, color: "#fbbf24" }}
+                  onClick={() => setSyncModalOpen(true)}
+                  title="Synchronize Develop Settings (Ctrl+Shift+S)"
+                >
+                  Sync...
+                </button>
+                <button
+                  className="btn btn-primary"
+                  style={{ padding: "2px 9px", fontSize: 10 }}
+                  onClick={() => setExportModalOpen(true)}
+                >
+                  Export ({selectedIds.length})
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 10, color: "#f87171" }}
+                  onClick={() => setDeleteDialog({ mode: "selected", count: selectedIds.length })}
+                >
+                  Remove
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 7px", fontSize: 10 }}
+                  onClick={() => setSelectedIds(activeId ? [activeId] : [])}
+                >
+                  Clear
+                </button>
+              </div>
+            )}
           </div>
         ) : viewMode === "survey" ? (
           /* Survey Mode (N Key): Side-by-side 2-6 photo comparison & instant culling */
@@ -1266,6 +1523,18 @@ export const LibraryView: React.FC = () => {
                     boxShadow: "0 12px 44px rgba(0,0,0,0.7)",
                     willChange: "transform",
                   }}
+                />
+
+                {/* Lightroom Classic 3-State Loupe Info Overlay (I Key) */}
+                <LoupeInfoOverlay
+                  mode={infoOverlayMode}
+                  item={activeItem}
+                  zoomLabel={
+                    zoomPan.zoom === "fit"
+                      ? `Fit (${Math.round(zoomPan.effectiveScale * 100)}%)`
+                      : `${Math.round(zoomPan.effectiveScale * 100)}%`
+                  }
+                  onCycle={cycleInfoOverlay}
                 />
 
                 {/* Prev / Next Navigation Buttons */}

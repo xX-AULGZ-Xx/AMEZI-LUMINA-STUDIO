@@ -1,11 +1,17 @@
-"""Local Masking & AI Selective Adjustment Engine (100% parity with WebGL2 8-layer packed mask shader)."""
+"""Phase 53 Pro Local Masking & AI Selective Adjustment Engine (100% parity with WebGL2 8-layer packed mask shader).
+Supports:
+- Radial, Linear, Brush, AI Subject/Background/Skin/Hair/Clothing masks
+- Universal Add/Subtract Brush refinement with Flow, Density (Dodge & Burn buildup), and Edge-Aware Auto-Mask
+- Intersect Range Masking (Luminance Range & Color Range) on any layer
+- Full 13 Local Adjustments: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Saturation, Dehaze, Clarity, Texture, Sharpness
+"""
 
 from __future__ import annotations
 
 import cv2
 import numpy as np
 
-from app.core.recipe import LocalMaskLayer
+from app.core.recipe import LocalMaskLayer, MaskRangeSettings
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -20,11 +26,65 @@ def _pivoted_power_scurve(x: np.ndarray, pivot: float, k: float) -> np.ndarray:
     return np.where(xc <= pivot, lo, hi).astype(np.float32)
 
 
+def _rgb_to_hsv_np(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized sRGB [0..1] -> (H_deg [0..360], S [0..1], V [0..1])."""
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    maxc = np.maximum(np.maximum(r, g), b)
+    minc = np.minimum(np.minimum(r, g), b)
+    delta = maxc - minc
+
+    s = np.where(maxc > 1e-6, delta / np.maximum(maxc, 1e-6), 0.0).astype(np.float32)
+    h = np.zeros_like(maxc, dtype=np.float32)
+    nz = delta > 1e-6
+    inv_d = np.where(nz, 1.0 / np.maximum(delta, 1e-6), 0.0)
+
+    rm = nz & (maxc == r)
+    gm = nz & (~rm) & (maxc == g)
+    bm = nz & (~rm) & (~gm)
+
+    h = np.where(rm, (60.0 * (((g - b) * inv_d) % 6.0)), h)
+    h = np.where(gm, (60.0 * (((b - r) * inv_d) + 2.0)), h)
+    h = np.where(bm, (60.0 * (((r - g) * inv_d) + 4.0)), h)
+    h = np.mod(h, 360.0).astype(np.float32)
+    return h, s, maxc.astype(np.float32)
+
+
+def compute_range_mask_weight(img_srgb: np.ndarray, rm: MaskRangeSettings | None) -> np.ndarray | None:
+    """
+    Compute Intersect Range Mask matte [0..1] matching WebGL2 shader bit-for-bit.
+    Returns None when mode == 'off'.
+    """
+    if rm is None or rm.mode == "off":
+        return None
+
+    if rm.mode == "luminance":
+        y = (0.2126 * img_srgb[..., 0] + 0.7152 * img_srgb[..., 1] + 0.0722 * img_srgb[..., 2]).astype(np.float32)
+        lo = float(np.clip(rm.lumaMin, 0.0, 1.0))
+        hi = float(np.clip(rm.lumaMax, 0.0, 1.0))
+        sm = max(0.01, float(rm.lumaSmooth))
+        lo_w = np.ones_like(y) if lo <= 0.001 else _smoothstep(lo - sm, lo, y)
+        hi_w = np.ones_like(y) if hi >= 0.999 else (1.0 - _smoothstep(hi, hi + sm, y))
+        return np.clip(lo_w * hi_w, 0.0, 1.0).astype(np.float32)
+
+    if rm.mode == "color":
+        h_deg, s, _ = _rgb_to_hsv_np(img_srgb)
+        dh = np.abs(((h_deg - float(rm.colorHue) + 180.0) % 360.0) - 180.0) / 180.0
+        ds = np.abs(s - float(rm.colorSat))
+        dist = np.sqrt((dh * 1.45) ** 2 + (ds * 0.65) ** 2).astype(np.float32)
+        tol = float(rm.colorTolerance) * 0.55
+        sm = max(0.02, float(rm.colorSmooth) * 0.45)
+        w = (1.0 - _smoothstep(tol, tol + sm, dist)) * _smoothstep(0.03, 0.14, s)
+        return np.clip(w, 0.0, 1.0).astype(np.float32)
+
+    return None
+
+
 def rasterize_mask_layer(
     layer: LocalMaskLayer,
     h: int,
     w: int,
     ctx_masks: dict[str, np.ndarray] | None = None,
+    guide_rgb: np.ndarray | None = None,
 ) -> np.ndarray:
     """Rasterize a single LocalMaskLayer into a smooth float32 matte [0.0 .. 1.0] of shape (h, w)."""
     mask = np.zeros((h, w), dtype=np.float32)
@@ -55,7 +115,6 @@ def rasterize_mask_layer(
         vy = float(layer.linear.y1 - layer.linear.y0)
         len2 = max(1e-6, vx * vx + vy * vy)
         t = ((nx - float(layer.linear.x0)) * vx + (ny - float(layer.linear.y0)) * vy) / len2
-        # 1.0 at start (x0, y0), smoothly transitioning to 0.0 at end (x1, y1)
         mask = 1.0 - _smoothstep(0.0, 1.0, t)
 
     elif mtype in ("ai_subject", "ai_background", "ai_skin", "ai_hair", "ai_clothing"):
@@ -82,9 +141,10 @@ def rasterize_mask_layer(
     if layer.invert:
         mask = 1.0 - mask
 
-    # Universal Add / Subtract Brush Refinement on ANY mask layer (AI, Radial, Linear, or Brush)
+    # Universal Add / Subtract Brush Refinement with Flow, Density & Edge-Aware Auto-Mask
     if layer.strokes:
         min_dim = float(min(h, w))
+        guide_luma: np.ndarray | None = None
         for stroke in layer.strokes:
             if not stroke.points:
                 continue
@@ -95,6 +155,8 @@ def rasterize_mask_layer(
                 for p in stroke.points
                 if len(p) >= 2
             ]
+            if not pts:
+                continue
             if len(pts) == 1:
                 cv2.circle(stroke_canvas, pts[0], rad_px, 1.0, thickness=-1, lineType=cv2.LINE_AA)
             else:
@@ -103,10 +165,38 @@ def rasterize_mask_layer(
             if stroke.feather > 0.05:
                 sigma = max(1.0, rad_px * float(stroke.feather) * 0.55)
                 stroke_canvas = cv2.GaussianBlur(stroke_canvas, (0, 0), sigmaX=sigma)
+
+            # Edge-Aware Auto-Mask (bilateral color + luminance gate anchored to stroke start sample)
+            if bool(getattr(stroke, "autoMask", False)) and guide_rgb is not None:
+                sx, sy = pts[0]
+                y0, y1 = max(0, sy - 2), min(h, sy + 3)
+                x0, x1 = max(0, sx - 2), min(w, sx + 3)
+                ref_rgb = guide_rgb[y0:y1, x0:x1].mean(axis=(0, 1)).astype(np.float32)
+                if guide_luma is None:
+                    guide_luma = (
+                        0.2126 * guide_rgb[..., 0]
+                        + 0.7152 * guide_rgb[..., 1]
+                        + 0.0722 * guide_rgb[..., 2]
+                    ).astype(np.float32)
+                ref_y = float(0.2126 * ref_rgb[0] + 0.7152 * ref_rgb[1] + 0.0722 * ref_rgb[2])
+                d2 = np.sum((guide_rgb - ref_rgb) ** 2, axis=-1)
+                dy = guide_luma - ref_y
+                edge_gate = np.exp(-(d2 / (2.0 * 0.14 * 0.14) + (dy * dy) / (2.0 * 0.16 * 0.16))).astype(np.float32)
+                stroke_canvas *= edge_gate
+
+            flow = float(np.clip(getattr(stroke, "flow", 1.0), 0.05, 1.0))
+            density = float(np.clip(getattr(stroke, "density", 1.0), 0.05, 1.0))
+
             if stroke.erase:
-                mask = np.clip(mask * (1.0 - stroke_canvas), 0.0, 1.0)
+                mask = np.clip(mask * (1.0 - stroke_canvas * flow), 0.0, 1.0)
             else:
-                mask = np.clip(np.maximum(mask, stroke_canvas), 0.0, 1.0)
+                if flow >= 0.999 and density >= 0.999:
+                    mask = np.clip(np.maximum(mask, stroke_canvas), 0.0, 1.0)
+                else:
+                    # Smooth Lightroom/Photoshop Dodge & Burn buildup capped at `density`
+                    buildup = mask + (stroke_canvas * flow) * np.maximum(0.0, 1.0 - mask / max(density, 1e-4))
+                    buildup = np.minimum(density, buildup)
+                    mask = np.where(mask < density, np.maximum(mask, buildup), mask).astype(np.float32)
 
     return np.clip(mask * float(layer.opacity), 0.0, 1.0).astype(np.float32)
 
@@ -130,6 +220,12 @@ def apply_local_masks(
         if not layer.enabled or layer.opacity <= 1e-4:
             continue
         adj = layer.adjustments
+        whites = float(getattr(adj, "whites", 0.0))
+        blacks = float(getattr(adj, "blacks", 0.0))
+        clarity = float(getattr(adj, "clarity", 0.0))
+        texture = float(getattr(adj, "texture", 0.0))
+        sharpness = float(getattr(adj, "sharpness", 0.0))
+
         if not any(
             abs(v) > 1e-4
             for v in (
@@ -137,22 +233,33 @@ def apply_local_masks(
                 adj.contrast,
                 adj.highlights,
                 adj.shadows,
+                whites,
+                blacks,
                 adj.temperature,
                 adj.tint,
                 adj.saturation,
                 adj.dehaze,
+                clarity,
+                texture,
+                sharpness,
             )
         ):
             continue
 
-        alpha = rasterize_mask_layer(layer, h, w, ctx_masks=ctx_masks)
+        alpha = rasterize_mask_layer(layer, h, w, ctx_masks=ctx_masks, guide_rgb=out)
+        range_w = compute_range_mask_weight(out, getattr(layer, "rangeMask", None))
+        if range_w is not None:
+            alpha = alpha * range_w
         if float(alpha.max()) <= 1e-4:
             continue
 
         col = out.copy()
 
-        # 1. Linear Exposure, Temp/Tint, Highlights & Shadows
-        if any(abs(v) > 1e-4 for v in (adj.temperature, adj.tint, adj.exposure, adj.highlights, adj.shadows)):
+        # 1. Linear Exposure, Temp/Tint, Highlights, Shadows, Whites & Blacks
+        if any(
+            abs(v) > 1e-4
+            for v in (adj.temperature, adj.tint, adj.exposure, adj.highlights, adj.shadows, whites, blacks)
+        ):
             lin = np.power(np.clip(col, 0.0, 1.0), 2.2)
             if abs(adj.temperature) > 1e-4 or abs(adj.tint) > 1e-4:
                 t = adj.temperature / 100.0
@@ -168,7 +275,7 @@ def apply_local_masks(
                 lin *= gains
             if abs(adj.exposure) > 1e-4:
                 lin *= float(2.0 ** adj.exposure)
-            if abs(adj.highlights) > 1e-4 or abs(adj.shadows) > 1e-4:
+            if any(abs(v) > 1e-4 for v in (adj.highlights, adj.shadows, whites, blacks)):
                 luma = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
                 p_luma = luma / (luma + 0.5)
                 ev = np.zeros_like(p_luma)
@@ -176,28 +283,52 @@ def apply_local_masks(
                     ev += (adj.highlights / 100.0) * 1.25 * _smoothstep(0.38, 0.86, p_luma)
                 if abs(adj.shadows) > 1e-4:
                     ev += (adj.shadows / 100.0) * 1.25 * (1.0 - _smoothstep(0.02, 0.42, p_luma))
+                if abs(whites) > 1e-4:
+                    ev += (whites / 100.0) * 1.15 * _smoothstep(0.68, 0.96, p_luma)
+                if abs(blacks) > 1e-4:
+                    ev += (blacks / 100.0) * 1.15 * (1.0 - _smoothstep(0.0, 0.22, p_luma))
                 lin *= np.power(2.0, ev)[..., None]
-            # Soft filmic highlight knee so local +Exposure never clips harshly
+            # Soft filmic highlight knee so local +Exposure/+Whites never clips harshly
             knee = 0.82
             over = np.maximum(lin - knee, 0.0)
-            lin = np.where(lin > knee, knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee))), lin)
+            soft = knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee)))
+            lin = np.where(lin > knee, soft, lin)
             col = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
-        # 2. Local Contrast (18% Middle Grey Power S-Curve)
-        if abs(adj.contrast) > 1e-4:
-            c = float(np.clip(adj.contrast / 100.0, -1.0, 1.0))
-            k = float(2.0 ** (c * 0.80))
-            col = _pivoted_power_scurve(col, 0.46, k)
+        # 2. Local Contrast
+        if abs(adj.contrast) > 1e-3:
+            c_val = float(np.clip(adj.contrast / 100.0, -1.0, 1.0))
+            col = _pivoted_power_scurve(col, 0.46, float(2.0 ** (c_val * 0.80)))
 
         # 3. Local Dehaze
-        if abs(adj.dehaze) > 1e-4:
+        if abs(adj.dehaze) > 1e-3:
             dh = adj.dehaze / 100.0
             col = np.clip((col - dh * 0.07) * (1.0 + dh * 0.20), 0.0, 1.0)
 
         # 4. Local Saturation
-        if abs(adj.saturation) > 1e-4:
-            luma = (0.2126 * col[..., 0] + 0.7152 * col[..., 1] + 0.0722 * col[..., 2])[..., None]
-            col = np.clip(luma + (col - luma) * (1.0 + adj.saturation / 100.0), 0.0, 1.0)
+        if abs(adj.saturation) > 1e-3:
+            l2 = (0.2126 * col[..., 0] + 0.7152 * col[..., 1] + 0.0722 * col[..., 2])[..., None]
+            col = np.clip(l2 + (col - l2) * (1.0 + adj.saturation / 100.0), 0.0, 1.0)
+
+        # 5. Local Clarity, Texture & Sharpness (Luminance-Only Highpass — zero color halos)
+        if abs(clarity) > 1e-3 or abs(texture) > 1e-3 or abs(sharpness) > 1e-3:
+            col_y = (0.2126 * col[..., 0] + 0.7152 * col[..., 1] + 0.0722 * col[..., 2]).astype(np.float32)
+            delta_y = np.zeros_like(col_y)
+            long_e = float(max(h, w))
+            if abs(clarity) > 1e-3:
+                sig_c = max(3.5, long_e * 0.012)
+                blur_c = cv2.GaussianBlur(col_y, (0, 0), sigmaX=sig_c)
+                mid_w = _smoothstep(0.06, 0.28, col_y) * (1.0 - _smoothstep(0.72, 0.94, col_y))
+                delta_y += (col_y - blur_c) * (clarity / 100.0) * 0.55 * mid_w
+            if abs(texture) > 1e-3:
+                sig_t = max(1.6, long_e * 0.003)
+                blur_t = cv2.GaussianBlur(col_y, (0, 0), sigmaX=sig_t)
+                delta_y += (col_y - blur_t) * (texture / 100.0) * 0.45
+            if abs(sharpness) > 1e-3:
+                sig_s = max(0.8, long_e * 0.0009)
+                blur_s = cv2.GaussianBlur(col_y, (0, 0), sigmaX=sig_s)
+                delta_y += (col_y - blur_s) * (sharpness / 100.0) * 0.65
+            col = np.clip(col + delta_y[..., None], 0.0, 1.0)
 
         a3 = alpha[..., None]
         out = np.clip(out * (1.0 - a3) + col * a3, 0.0, 1.0)

@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from app.core.camera_bridge import pull_new_wpd_shots, snapshot_wpd_existing_names
 from app.core.canon_edsdk import CanonEDSDKSession, detect_canon_tools, is_canon_camera_name
@@ -60,6 +60,10 @@ class TetherManager:
         self.catalog = catalog
         self._active: bool = False
         self._paused: bool = False
+        self._on_new_shot_hook: Callable[[dict[str, Any]], None] | None = None
+
+    def set_on_new_shot_hook(self, fn: Callable[[dict[str, Any]], None] | None) -> None:
+        self._on_new_shot_hook = fn
         self._source_mode: TetherSourceMode = "folder"
         self._camera_name: str | None = None
         self._folder: Path | None = None
@@ -553,6 +557,11 @@ class TetherManager:
                                     "status": self.status(),
                                 }
                             )
+                            if self._on_new_shot_hook is not None:
+                                try:
+                                    self._on_new_shot_hook(item)
+                                except Exception:
+                                    pass
             except Exception:
                 pass
             self._stop_evt.wait(0.35)

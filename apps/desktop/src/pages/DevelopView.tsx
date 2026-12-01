@@ -34,11 +34,13 @@ import {
 import { Filmstrip } from "../components/Filmstrip";
 import { FlarePinOverlay } from "../components/FlarePinOverlay";
 import { Histogram } from "../components/Histogram";
+import { LoupeInfoOverlay } from "../components/LoupeInfoOverlay";
 import { MaskCanvasOverlay } from "../components/MaskCanvasOverlay";
 import { MaskingPanel } from "../components/MaskingPanel";
 import { PhotoContextMenu, type PhotoContextMenuState } from "../components/PhotoContextMenu";
 import { ResizeHandle } from "../components/ResizeHandle";
 import { loadStudioSession, saveStudioSessionPatch } from "../utils/sessionStorage";
+import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
 import { SpotHealOverlay } from "../components/SpotHealOverlay";
 import { SpotHealPanel } from "../components/SpotHealPanel";
 import { ToneCurveEditor } from "../components/ToneCurveEditor";
@@ -261,6 +263,9 @@ export const DevelopView: React.FC = () => {
     deletePreset,
     copiedSettings,
     setCopyModalOpen,
+    setSyncModalOpen,
+    autoSyncEnabled,
+    toggleAutoSync,
     pasteSettingsToSelection,
     pendingRefPhotoId,
     clearPendingRefPhotoId,
@@ -374,6 +379,10 @@ export const DevelopView: React.FC = () => {
   const [showMaskRedOverlay, setShowMaskRedOverlay] = useState(true);
   const [maskOverlayMode, setMaskOverlayMode] = useState<"red" | "bw">("red");
   const [brushRadius, setBrushRadius] = useState(0.055);
+  const [brushFlow, setBrushFlow] = useState(1.0);
+  const [brushDensity, setBrushDensity] = useState(1.0);
+  const [brushAutoMask, setBrushAutoMask] = useState(false);
+  const [maskColorPicking, setMaskColorPicking] = useState(false);
   const [maskBrushMode, setMaskBrushMode] = useState<"off" | "add" | "subtract">("off");
   const [aiMaskLoading, setAiMaskLoading] = useState<string | null>(null);
   const [aiMaskRev, setAiMaskRev] = useState(0);
@@ -487,7 +496,8 @@ export const DevelopView: React.FC = () => {
   const [showFlarePin, setShowFlarePin] = useState(true);
   const _initDevSession = useMemo(() => loadStudioSession().develop, []);
   const [devTab, setDevTab] = useState<"all" | "color" | "ai" | "fx">(_initDevSession.devTab);
-  const [showInfoOverlay, setShowInfoOverlay] = useState(false);
+  const infoOverlayMode = useLayoutStore((s) => s.infoOverlayMode);
+  const cycleInfoOverlay = useLayoutStore((s) => s.cycleInfoOverlay);
   const [clipShadow, setClipShadow] = useState(false);
   const [clipHighlight, setClipHighlight] = useState(false);
   const [pcPickerActive, setPcPickerActive] = useState(false);
@@ -863,53 +873,76 @@ export const DevelopView: React.FC = () => {
     return () => el.removeEventListener("wheel", onWheel);
   }, [effectiveCompare, zoomPan.handleWheel, zoomPan.containerRef]);
 
-  // Keyboard shortcuts: '\' Full Before/After, Hold Space Peek Before, 'Y' Side-by-Side, 'Z'/'0'/'1'/'+'/'-' Zoom, 'W' WB Eyedropper, Arrows step photos
+  // Phase 56: Lightroom Classic Develop shortcuts (100% EN + TH layout via e.code)
   useEffect(() => {
-    const isTypingTarget = () =>
-      document.activeElement instanceof HTMLInputElement ||
-      document.activeElement instanceof HTMLTextAreaElement ||
-      document.activeElement instanceof HTMLSelectElement;
-
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTypingTarget()) return;
+      if (isEditableTarget(document.activeElement)) return;
 
-      // Undo / Redo (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
+      const k = getPhysicalKey(e);
+      const ctrl = e.ctrlKey || e.metaKey;
+
+      // Ctrl/Cmd Shortcuts (Undo/Redo, Auto Tone, Reset All, Zoom Fit/100%)
+      if (ctrl && !e.altKey) {
+        if (k === "z") {
+          e.preventDefault();
+          if (e.shiftKey) handleRedo();
+          else handleUndo();
+          return;
+        }
+        if (k === "y") {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+        if (k === "u" && !e.shiftKey) {
+          e.preventDefault();
+          handleAutoTone();
+          return;
+        }
+        if (k === "r" && e.shiftKey) {
+          e.preventDefault();
+          handleResetAll();
+          return;
+        }
+        if (k === "0" && !e.shiftKey) {
+          e.preventDefault();
+          zoomPan.resetToFit();
+          return;
+        }
+        if (k === "1" && !e.shiftKey) {
+          e.preventDefault();
+          zoomPan.zoomToAtPoint(1.0);
+          return;
+        }
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
+
+      if (e.altKey) return;
 
       // Interactive Crop shortcuts
-      if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.metaKey) {
+      if (k === "r") {
         e.preventDefault();
         if (cropMode) confirmCropMode();
         else enterCropMode();
         return;
       }
       if (cropMode) {
-        if (e.key === "Enter") {
+        if (k === "enter") {
           e.preventDefault();
           confirmCropMode();
           return;
         }
-        if (e.key === "Escape") {
+        if (k === "escape") {
           e.preventDefault();
           cancelCropMode();
           return;
         }
-        if (e.key.toLowerCase() === "o") {
+        if (k === "o") {
           e.preventDefault();
           setCropGuide((g) => CROP_GUIDES[(CROP_GUIDES.indexOf(g) + 1) % CROP_GUIDES.length]);
           return;
         }
-        if (e.key.toLowerCase() === "x" && cropDraft) {
+        if (k === "x" && cropDraft) {
           e.preventDefault();
           const sw = sourceSizeRef.current.width || 1;
           const sh = sourceSizeRef.current.height || 1;
@@ -929,7 +962,7 @@ export const DevelopView: React.FC = () => {
       }
 
       // Spot Healing shortcuts (Q toggle, H pins, Delete/Backspace remove pin, [ / ] size)
-      if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey) {
+      if (k === "q") {
         e.preventDefault();
         setHealMode((v) => {
           const next = !v;
@@ -943,30 +976,30 @@ export const DevelopView: React.FC = () => {
         return;
       }
       if (healMode && !cropMode) {
-        if (e.key.toLowerCase() === "h") {
+        if (k === "h") {
           e.preventDefault();
           setShowHealPins((s) => !s);
           return;
         }
-        if ((e.key === "Delete" || e.key === "Backspace") && selectedSpotId) {
+        if ((k === "delete" || k === "backspace") && selectedSpotId) {
           e.preventDefault();
           handleDeleteSelectedSpot();
           return;
         }
-        if (e.key === "[") {
+        if (k === "[") {
           e.preventDefault();
           setHealRadius((r) => Math.max(0.004, Number((r - 0.004).toFixed(4))));
           return;
         }
-        if (e.key === "]") {
+        if (k === "]") {
           e.preventDefault();
           setHealRadius((r) => Math.min(0.12, Number((r + 0.004).toFixed(4))));
           return;
         }
       }
 
-      // Local Masking shortcuts (M toggle, O overlay, [ / ] brush size)
-      if (e.key.toLowerCase() === "m" && !e.ctrlKey && !e.metaKey) {
+      // Local Masking shortcuts (M toggle, O overlay, [ / ] size, Shift+[/] feather)
+      if (k === "m") {
         e.preventDefault();
         setMaskMode((v) => {
           const next = !v;
@@ -980,35 +1013,48 @@ export const DevelopView: React.FC = () => {
         return;
       }
       if (maskMode && !cropMode) {
-        if (e.key.toLowerCase() === "o") {
+        if (k === "o") {
           e.preventDefault();
           setShowMaskRedOverlay((s) => !s);
           return;
         }
-        if (e.key === "[") {
+        if (k === "[") {
           e.preventDefault();
-          setBrushRadius((r) => Math.max(0.01, Number((r - 0.01).toFixed(3))));
+          if (e.shiftKey && activeMaskObj) {
+            handleUpdateMask({ ...activeMaskObj, feather: Math.max(0, Number((activeMaskObj.feather - 0.08).toFixed(2))) }, true);
+          } else {
+            setBrushRadius((r) => Math.max(0.01, Number((r - 0.01).toFixed(3))));
+          }
           return;
         }
-        if (e.key === "]") {
+        if (k === "]") {
           e.preventDefault();
-          setBrushRadius((r) => Math.min(0.25, Number((r + 0.01).toFixed(3))));
+          if (e.shiftKey && activeMaskObj) {
+            handleUpdateMask({ ...activeMaskObj, feather: Math.min(1, Number((activeMaskObj.feather + 0.08).toFixed(2))) }, true);
+          } else {
+            setBrushRadius((r) => Math.min(0.25, Number((r + 0.01).toFixed(3))));
+          }
           return;
         }
       }
 
-      if (e.key.toLowerCase() === "i" && !e.ctrlKey && !e.metaKey) {
-        setShowInfoOverlay((s) => !s);
+      if (k === "g") {
+        useStudioStore.getState().setMode("library");
         return;
       }
-      if (e.key.toLowerCase() === "j" && !e.ctrlKey && !e.metaKey) {
+      if (k === "i") {
+        e.preventDefault();
+        cycleInfoOverlay();
+        return;
+      }
+      if (k === "j") {
         e.preventDefault();
         const nextOn = !(clipShadow || clipHighlight);
         setClipShadow(nextOn);
         setClipHighlight(nextOn);
         return;
       }
-      if (e.key.toLowerCase() === "c" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (k === "c" && !e.shiftKey) {
         e.preventDefault();
         setRefCompareMode((v) => {
           const next = !v;
@@ -1017,57 +1063,84 @@ export const DevelopView: React.FC = () => {
         });
         return;
       }
-      if (e.key === "\\") {
+      if (k === "\\") {
         setCompareMode((m) => (m === "before" ? "off" : "before"));
+        return;
       }
-      if (e.key.toLowerCase() === "y") {
+      if (k === "y") {
         setCompareMode((m) => (m === "side-by-side" ? "off" : "side-by-side"));
+        return;
       }
-      if (e.code === "Space" && !e.repeat) {
+      if (k === "space" && !e.repeat) {
         if (document.activeElement instanceof HTMLButtonElement) {
           document.activeElement.blur();
         }
         e.preventDefault();
         setHoldBefore(true);
+        return;
       }
-      if (e.key.toLowerCase() === "z") {
+      if (k === "z") {
         if (zoomPan.zoom === "fit") zoomPan.zoomToAtPoint(1.0);
         else zoomPan.resetToFit();
+        return;
       }
-      if (e.key === "0") {
-        zoomPan.resetToFit();
-      }
-      if (e.key === "1") {
-        zoomPan.zoomToAtPoint(1.0);
-      }
-      if (e.key === "=" || e.key === "+") {
+      if (k === "=") {
         e.preventDefault();
         zoomPan.zoomIn();
+        return;
       }
-      if (e.key === "-" || e.key === "_") {
+      if (k === "-") {
         e.preventDefault();
         zoomPan.zoomOut();
+        return;
       }
-      if (e.key === "Escape") {
+      if (k === "escape") {
         setEyedropperActive(false);
         setPcPickerActive(false);
         setFocusPickActive(false);
         setLightPickActive(false);
+        setMaskColorPicking(false);
+        setMaskMode(false);
+        setHealMode(false);
+        return;
       }
-      if (e.key.toLowerCase() === "w") {
+      if (k === "w") {
         setEyedropperActive((a) => !a);
+        return;
       }
-      if (e.key === "ArrowRight" && items.length > 0) {
+      if (k === "arrowright" && items.length > 0) {
         e.preventDefault();
-        const idx = items.findIndex((i) => i.id === activeId);
-        const nextIdx = idx < 0 ? 0 : Math.min(items.length - 1, idx + 1);
-        setActiveId(items[nextIdx].id);
+        useStudioStore.getState().stepSelection(1, e.shiftKey);
+        return;
       }
-      if (e.key === "ArrowLeft" && items.length > 0) {
+      if (k === "arrowleft" && items.length > 0) {
         e.preventDefault();
-        const idx = items.findIndex((i) => i.id === activeId);
-        const prevIdx = idx <= 0 ? 0 : idx - 1;
-        setActiveId(items[prevIdx].id);
+        useStudioStore.getState().stepSelection(-1, e.shiftKey);
+        return;
+      }
+
+      // Lightroom Classic Universal Culling in Develop (0-5 stars, 6-9 color labels, P/X/U flags)
+      // Applies to ALL selected photos when multiple photos are selected on Filmstrip!
+      if (activeId && !e.shiftKey) {
+        const st = useStudioStore.getState();
+        const targetIds = st.selectedIds.length > 0 ? st.selectedIds : [activeId];
+        if (k >= "0" && k <= "5") {
+          void st.batchUpdateCulling(targetIds, { rating: Number(k) });
+        } else if (k === "6") {
+          void st.batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "red" ? "none" : "red" });
+        } else if (k === "7") {
+          void st.batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "yellow" ? "none" : "yellow" });
+        } else if (k === "8") {
+          void st.batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "green" ? "none" : "green" });
+        } else if (k === "9") {
+          void st.batchUpdateCulling(targetIds, { colorLabel: activeItem?.colorLabel === "blue" ? "none" : "blue" });
+        } else if (k === "p") {
+          void st.batchUpdateCulling(targetIds, { pickFlag: "pick" });
+        } else if (k === "x") {
+          void st.batchUpdateCulling(targetIds, { pickFlag: "reject" });
+        } else if (k === "u") {
+          void st.batchUpdateCulling(targetIds, { pickFlag: "unflagged" });
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1487,7 +1560,15 @@ export const DevelopView: React.FC = () => {
       const img = aiMaskImagesRef.current[`${activeItem.id}:${kind}`];
       if (img) aiMap[kind] = img;
     }
-    const { pack0, pack1, width, height } = packMasksToRgba(recipeMasks, aiMap);
+    const maskImgW = canvasRef.current?.width || activeItem.width || 1024;
+    const maskImgH = canvasRef.current?.height || activeItem.height || 1024;
+    const { pack0, pack1, width, height } = packMasksToRgba(
+      recipeMasks,
+      aiMap,
+      maskImgW,
+      maskImgH,
+      canvasRef.current
+    );
     engineRef.current.uploadMaskPacks(pack0, pack1, width, height);
     if (canvasRef.current && canvasRef.current.width > 0) {
       renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
@@ -1950,10 +2031,14 @@ export const DevelopView: React.FC = () => {
     scheduleAutoAi(latest);
   };
 
-  const handleSync = async () => {
-    const count = await syncSelectedFromActive();
-    setSyncNotice(count > 0 ? `Synced to ${count} photos` : "Select multiple photos in filmstrip first");
-    setTimeout(() => setSyncNotice(null), 2500);
+  const handleSync = () => {
+    if (!activeItem) return;
+    if (selectedIds.length <= 1) {
+      setSyncNotice("Select 2+ photos in filmstrip first (Ctrl+Click / Shift+Click / Ctrl+A)");
+      setTimeout(() => setSyncNotice(null), 2800);
+      return;
+    }
+    setSyncModalOpen(true);
   };
 
   // Phase 42: Load WYSIWYG Edited Preview for Reference photo (with instant proxy fallback)
@@ -3040,15 +3125,91 @@ export const DevelopView: React.FC = () => {
             >
               <Copy size={12} /> V-Copy
             </button>
-            <button
-              className="btn"
-              style={{ padding: "3px 6px", fontSize: 10.5 }}
-              onClick={() => void handleSync()}
-              disabled={!activeItem}
-              title="Sync settings to selected filmstrip photos"
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                borderRadius: 5,
+                border: autoSyncEnabled
+                  ? "1px solid rgba(251, 191, 36, 0.7)"
+                  : "1px solid var(--border)",
+                background: autoSyncEnabled ? "rgba(251, 191, 36, 0.14)" : "transparent",
+                overflow: "hidden",
+              }}
             >
-              <RefreshCw size={12} /> Sync ({selectedIds.length})
-            </button>
+              <button
+                type="button"
+                onClick={() => toggleAutoSync()}
+                title="Toggle Auto Sync ON / OFF (Ctrl+Alt+Shift+A): Sync slider/preset changes live to all selected photos"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "3px 6px",
+                  border: "none",
+                  borderRight: "1px solid rgba(255,255,255,0.1)",
+                  background: "transparent",
+                  color: autoSyncEnabled ? "#fbbf24" : "var(--text-2)",
+                  cursor: "pointer",
+                  fontSize: 10,
+                  fontWeight: 700,
+                }}
+              >
+                <span
+                  style={{
+                    width: 22,
+                    height: 12,
+                    borderRadius: 999,
+                    background: autoSyncEnabled ? "#f59e0b" : "rgba(255,255,255,0.18)",
+                    position: "relative",
+                    display: "inline-block",
+                    transition: "background 0.15s",
+                  }}
+                >
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: 1.5,
+                      left: autoSyncEnabled ? 11.5 : 1.5,
+                      width: 9,
+                      height: 9,
+                      borderRadius: "50%",
+                      background: "#fff",
+                      transition: "left 0.15s",
+                    }}
+                  />
+                </span>
+                {autoSyncEnabled ? "ON" : "OFF"}
+              </button>
+              <button
+                className="btn"
+                style={{
+                  padding: "3px 7px",
+                  fontSize: 10.5,
+                  border: "none",
+                  borderRadius: 0,
+                  background: "transparent",
+                  color: autoSyncEnabled ? "#fde68a" : "var(--text-0)",
+                  fontWeight: autoSyncEnabled ? 700 : 500,
+                }}
+                onClick={(e) => {
+                  if (autoSyncEnabled && !e.altKey) {
+                    toggleAutoSync();
+                  } else {
+                    handleSync();
+                  }
+                }}
+                disabled={!activeItem}
+                title={
+                  autoSyncEnabled
+                    ? "Auto Sync is ON (Click to turn OFF · Alt+Click or Ctrl+Shift+S for Sync Dialog)"
+                    : "Synchronize Settings... (Ctrl+Shift+S)"
+                }
+              >
+                <RefreshCw size={11} />{" "}
+                {autoSyncEnabled ? `Auto Sync (${selectedIds.length})` : `Sync... (${selectedIds.length})`}
+              </button>
+            </div>
             <button
               className="btn"
               style={{ padding: "3px 6px", fontSize: 10.5 }}
@@ -3170,6 +3331,52 @@ export const DevelopView: React.FC = () => {
               zoomPan.handleDoubleClick(e.clientX, e.clientY, anchorRect);
             }}
           >
+            {/* Phase 58: Auto Sync Active Safety Banner */}
+            {autoSyncEnabled && selectedIds.length > 1 && (
+              <div
+                style={{
+                  position: "absolute",
+                  top: 10,
+                  left: "50%",
+                  transform: "translateX(-50%)",
+                  zIndex: 35,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "4px 10px 4px 12px",
+                  borderRadius: 999,
+                  background: "rgba(180, 83, 9, 0.9)",
+                  backdropFilter: "blur(8px)",
+                  border: "1px solid rgba(251, 191, 36, 0.7)",
+                  boxShadow: "0 6px 20px rgba(0,0,0,0.45)",
+                  color: "#fef3c7",
+                  fontSize: 11,
+                  fontWeight: 600,
+                  pointerEvents: "auto",
+                }}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <span>
+                  AUTO SYNC ON · Syncing edits to {selectedIds.length} selected photos
+                </span>
+                <button
+                  type="button"
+                  onClick={() => toggleAutoSync()}
+                  style={{
+                    padding: "1px 7px",
+                    borderRadius: 999,
+                    border: "1px solid rgba(254, 243, 199, 0.45)",
+                    background: "rgba(0,0,0,0.28)",
+                    color: "#fff",
+                    fontSize: 10,
+                    fontWeight: 700,
+                    cursor: "pointer",
+                  }}
+                >
+                  Turn Off
+                </button>
+              </div>
+            )}
             {activeItem ? (
               <div
                 style={
@@ -3522,6 +3729,43 @@ export const DevelopView: React.FC = () => {
                         uiScale={zoomPan.effectiveScale}
                         brushRadius={brushRadius}
                         brushMode={maskBrushMode}
+                        brushFlow={brushFlow}
+                        brushDensity={brushDensity}
+                        brushAutoMask={brushAutoMask}
+                        colorPicking={maskColorPicking}
+                        onPickColorRange={(nx, ny) => {
+                          setMaskColorPicking(false);
+                          if (!engineRef.current || !activeMaskObj) return;
+                          const [r, g, b] = engineRef.current.samplePixel(nx, ny);
+                          const maxC = Math.max(r, g, b);
+                          const minC = Math.min(r, g, b);
+                          const d = maxC - minC;
+                          const sat = maxC > 1e-4 ? d / maxC : 0;
+                          let hue = 0;
+                          if (d > 1e-4) {
+                            if (maxC === r) hue = 60 * (((g - b) / d) % 6);
+                            else if (maxC === g) hue = 60 * ((b - r) / d + 2);
+                            else hue = 60 * ((r - g) / d + 4);
+                            if (hue < 0) hue += 360;
+                          }
+                          handleUpdateMask(
+                            {
+                              ...activeMaskObj,
+                              rangeMask: {
+                                mode: "color",
+                                lumaMin: activeMaskObj.rangeMask?.lumaMin ?? 0,
+                                lumaMax: activeMaskObj.rangeMask?.lumaMax ?? 1,
+                                lumaSmooth: activeMaskObj.rangeMask?.lumaSmooth ?? 0.15,
+                                colorHue: Math.round(hue),
+                                colorSat: Number(sat.toFixed(2)),
+                                colorTolerance: activeMaskObj.rangeMask?.colorTolerance ?? 0.35,
+                                colorSmooth: activeMaskObj.rangeMask?.colorSmooth ?? 0.2,
+                              },
+                            },
+                            true
+                          );
+                          setShowMaskRedOverlay(true);
+                        }}
                         onBrushStrokeStart={() => setShowMaskRedOverlay(true)}
                         onBrushRadiusChange={setBrushRadius}
                         onUpdateMask={handleUpdateMask}
@@ -3709,41 +3953,19 @@ export const DevelopView: React.FC = () => {
                     </>
                   )}
 
-                  {/* Lightroom EXIF Info Overlay (I Key) */}
-                  {showInfoOverlay && activeItem && (
-                    <div
-                      className="canvas-info-overlay"
-                      style={{
-                        top: effectiveCompare === "split" || effectiveCompare === "before" ? 42 : 12,
-                      }}
-                    >
-                      <div style={{ fontWeight: 600, color: "#fff" }}>
-                        {activeItem.fileName}
-                        {activeItem.width > 0 && (
-                          <span style={{ color: "var(--text-2)", fontWeight: 400, marginLeft: 8 }}>
-                            {activeItem.width} × {activeItem.height}
-                          </span>
-                        )}
-                      </div>
-                      {(activeItem.cameraModel || activeItem.lensModel) && (
-                        <div style={{ color: "var(--text-1)", fontSize: 10 }}>
-                          {[activeItem.cameraModel, activeItem.lensModel].filter(Boolean).join(" • ")}
-                        </div>
-                      )}
-                      {(activeItem.iso || activeItem.shutter || activeItem.aperture || activeItem.focalLength) && (
-                        <div style={{ color: "var(--accent)", fontSize: 10 }}>
-                          {[
-                            activeItem.iso ? `ISO ${activeItem.iso}` : null,
-                            activeItem.focalLength ? `${activeItem.focalLength}` : null,
-                            activeItem.aperture ? `${activeItem.aperture}` : null,
-                            activeItem.shutter ? `${activeItem.shutter}` : null,
-                          ]
-                            .filter(Boolean)
-                            .join("  •  ")}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  {/* Lightroom Classic 3-State EXIF Info Overlay (I Key: Off -> Info 1 -> Info 2) */}
+                  <LoupeInfoOverlay
+                    mode={infoOverlayMode}
+                    item={activeItem}
+                    recipe={recipe}
+                    zoomLabel={
+                      zoomPan.zoom === "fit"
+                        ? `Fit (${Math.round(zoomPan.effectiveScale * 100)}%)`
+                        : `${Math.round(zoomPan.effectiveScale * 100)}%`
+                    }
+                    topOffset={effectiveCompare === "split" || effectiveCompare === "before" ? 42 : 12}
+                    onCycle={cycleInfoOverlay}
+                  />
 
                   {/* Full-Screen Before Indicator */}
                   {effectiveCompare === "before" && (
@@ -3980,20 +4202,41 @@ export const DevelopView: React.FC = () => {
               overlayMode={maskOverlayMode}
               brushRadius={brushRadius}
               brushMode={maskBrushMode}
+              brushFlow={brushFlow}
+              brushDensity={brushDensity}
+              brushAutoMask={brushAutoMask}
+              colorPicking={maskColorPicking}
               aiMaskLoading={aiMaskLoading}
               onSelectMask={(id) => {
                 setActiveMaskId(id);
+                setMaskColorPicking(false);
                 const sel = recipeMasks.find((m) => m.id === id);
                 setMaskBrushMode(sel?.type === "brush" ? "add" : "off");
                 setShowMaskRedOverlay(true);
               }}
               onAddMask={handleAddMask}
               onUpdateMask={handleUpdateMask}
+              onDuplicateMask={(id) => {
+                const src = recipeMasks.find((m) => m.id === id);
+                if (!src || recipeMasks.length >= 8) return;
+                const dup: LocalMaskLayer = {
+                  ...JSON.parse(JSON.stringify(src)),
+                  id: `mask_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  name: `${src.name} Copy`,
+                };
+                const nextMasks = [...recipeMasks, dup];
+                setActiveMaskId(dup.id);
+                void updateActiveRecipe({ ...getLatestRecipe(), masks: nextMasks }, true);
+              }}
               onDeleteMask={handleDeleteMask}
               onToggleOverlay={setShowMaskRedOverlay}
               onOverlayModeChange={setMaskOverlayMode}
               onBrushRadiusChange={setBrushRadius}
               onBrushModeChange={setMaskBrushMode}
+              onBrushFlowChange={setBrushFlow}
+              onBrushDensityChange={setBrushDensity}
+              onBrushAutoMaskChange={setBrushAutoMask}
+              onToggleColorPicking={setMaskColorPicking}
               onSliderInteract={() => {
                 if (showMaskRedOverlay) setShowMaskRedOverlay(false);
               }}
@@ -7084,6 +7327,127 @@ export const DevelopView: React.FC = () => {
           </CollapsiblePanel>
           </>
           )}
+
+          {/* Phase 58: Lightroom Classic Bottom Right-Panel Sticky Footer (Reset | Auto Sync Switch + Sync...) */}
+          <div
+            style={{
+              position: "sticky",
+              bottom: 0,
+              zIndex: 20,
+              marginTop: "auto",
+              padding: "8px 10px",
+              borderTop: "1px solid var(--border)",
+              background: "var(--bg-1)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <button
+              className="btn"
+              style={{ padding: "5px 10px", fontSize: 11, flexShrink: 0 }}
+              disabled={!activeItem}
+              onClick={handleResetAll}
+              title={
+                autoSyncEnabled && selectedIds.length > 1
+                  ? `Reset all ${selectedIds.length} selected photos (Auto Sync ON)`
+                  : "Reset active photo (Ctrl+Shift+R)"
+              }
+            >
+              Reset
+            </button>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                flex: 1,
+                borderRadius: 5,
+                border: autoSyncEnabled
+                  ? "1px solid rgba(251, 191, 36, 0.75)"
+                  : "1px solid var(--border)",
+                background: autoSyncEnabled
+                  ? "rgba(251, 191, 36, 0.16)"
+                  : "rgba(255, 255, 255, 0.03)",
+                overflow: "hidden",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => toggleAutoSync()}
+                title="Toggle Auto Sync ON / OFF (Ctrl+Alt+Shift+A)"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: "5px 7px",
+                  border: "none",
+                  borderRight: "1px solid rgba(255,255,255,0.12)",
+                  background: "transparent",
+                  cursor: "pointer",
+                }}
+              >
+                <span
+                  style={{
+                    width: 24,
+                    height: 13,
+                    borderRadius: 999,
+                    background: autoSyncEnabled ? "#f59e0b" : "rgba(255,255,255,0.2)",
+                    position: "relative",
+                    display: "inline-block",
+                    transition: "background 0.15s",
+                  }}
+                >
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: 2,
+                      left: autoSyncEnabled ? 13 : 2,
+                      width: 9,
+                      height: 9,
+                      borderRadius: "50%",
+                      background: "#fff",
+                      transition: "left 0.15s",
+                    }}
+                  />
+                </span>
+              </button>
+              <button
+                className="btn"
+                style={{
+                  flex: 1,
+                  justifyContent: "center",
+                  padding: "5px 8px",
+                  fontSize: 11,
+                  border: "none",
+                  borderRadius: 0,
+                  background: "transparent",
+                  color: autoSyncEnabled ? "#fde68a" : "var(--text-0)",
+                  fontWeight: autoSyncEnabled ? 700 : 600,
+                }}
+                disabled={!activeItem}
+                onClick={(e) => {
+                  if (autoSyncEnabled && !e.altKey) {
+                    toggleAutoSync();
+                  } else {
+                    handleSync();
+                  }
+                }}
+                title={
+                  autoSyncEnabled
+                    ? "Auto Sync is ON (Click to turn OFF · Alt+Click or Ctrl+Shift+S for Sync Dialog)"
+                    : "Synchronize Settings... (Ctrl+Shift+S)"
+                }
+              >
+                {autoSyncEnabled
+                  ? `Auto Sync (${selectedIds.length})`
+                  : selectedIds.length > 1
+                    ? `Sync... (${selectedIds.length})`
+                    : "Sync..."}
+              </button>
+            </div>
+          </div>
         </aside>
         )}
       </div>

@@ -105,6 +105,10 @@ uniform int u_maskOverlayIdx;
 uniform int u_maskOverlayMode;
 uniform vec4 u_maskAdjA[8];
 uniform vec4 u_maskAdjB[8];
+uniform vec4 u_maskAdjC[8]; // whites, blacks, clarity, sharpness
+uniform vec4 u_maskAdjD[8]; // texture, 0, 0, 0
+uniform vec4 u_maskRangeA[8]; // mode (0=off,1=luma,2=color), lumaMin, lumaMax, lumaSmooth
+uniform vec4 u_maskRangeB[8]; // colorHue (0..360), colorSat, colorTolerance, colorSmooth
 uniform mat3 u_profileMat;
 uniform float u_profileGamma;
 uniform float u_profileContrast;
@@ -327,11 +331,13 @@ void main() {
 
   lin *= pow(2.0, u_exposure);
 
-  // Phase 33: Capture One Pro 4-Zone High Dynamic Range (clean zone separation + black-toe anchoring)
+  // Phase 33 + Phase 54: Capture One Pro 4-Zone HDR + Low-Light Filmic Shadow Recovery
   float linLuma = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
   float pLuma = linLuma / (linLuma + 0.5);
   float hiW = smoothstep(0.32, 0.68, pLuma);
-  float blackAnchor = 0.15 + 0.85 * smoothstep(0.0005, 0.008, pLuma);
+  float blackAnchor = (u_shadows > 0.0)
+    ? (0.04 + 0.96 * smoothstep(0.0015, 0.022, pLuma))
+    : (0.15 + 0.85 * smoothstep(0.0005, 0.008, pLuma));
   float shW = (1.0 - smoothstep(0.04, 0.36, pLuma)) * blackAnchor;
   float whW = smoothstep(0.46, 0.72, pLuma);
   float blW = 1.0 - smoothstep(0.0, 0.14, pLuma);
@@ -346,6 +352,12 @@ void main() {
     float hiChW = smoothstep(0.42, 0.72, pLuma);
     float linY2 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
     lin = mix(lin, vec3(linY2), 0.14 * recStr * hiChW);
+  }
+  if (u_shadows > 15.0) {
+    float shStr = min(1.0, (u_shadows - 15.0) / 85.0);
+    float shChW = 1.0 - smoothstep(0.003, 0.045, pLuma);
+    float linYs = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    lin = mix(lin, vec3(linYs), 0.16 * shStr * shChW);
   }
 
   // Filmic highlight shoulder + sRGB OETF
@@ -592,13 +604,41 @@ void main() {
       mPack1.r, mPack1.g, mPack1.b, mPack1.a
     );
 
+    float mEffAlpha[8];
     for (int i = 0; i < 8; i++) {
+      mEffAlpha[i] = 0.0;
       if (i >= u_maskCount) break;
       float a = mAlpha[i];
       if (a <= 0.001) continue;
 
+      // Phase 53: Intersect Range Masking (Luminance / Color) on GPU — matches local_masks.py 100%
+      vec4 rngA = u_maskRangeA[i];
+      if (rngA.x > 0.5 && rngA.x < 1.5) {
+        // Luminance Range
+        float ry = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float rsm = max(0.01, rngA.w);
+        float loW = rngA.y <= 0.001 ? 1.0 : smoothstep(rngA.y - rsm, rngA.y, ry);
+        float hiW = rngA.z >= 0.999 ? 1.0 : (1.0 - smoothstep(rngA.z, rngA.z + rsm, ry));
+        a *= clamp(loW * hiW, 0.0, 1.0);
+      } else if (rngA.x >= 1.5) {
+        // Color Range
+        vec4 rngB = u_maskRangeB[i];
+        vec3 rhsv = rgb2hsv(clamp(col, 0.0, 1.0));
+        float dh = abs(mod(rhsv.x * 360.0 - rngB.x + 180.0, 360.0) - 180.0) / 180.0;
+        float ds = abs(rhsv.y - rngB.y);
+        float rdist = sqrt((dh * 1.45) * (dh * 1.45) + (ds * 0.65) * (ds * 0.65));
+        float rtol = rngB.z * 0.55;
+        float rsm = max(0.02, rngB.w * 0.45);
+        float cw = (1.0 - smoothstep(rtol, rtol + rsm, rdist)) * smoothstep(0.03, 0.14, rhsv.y);
+        a *= clamp(cw, 0.0, 1.0);
+      }
+      mEffAlpha[i] = a;
+      if (a <= 0.001) continue;
+
       vec4 adjA = u_maskAdjA[i]; // exposure, contrast, highlights, shadows
       vec4 adjB = u_maskAdjB[i]; // temp, tint, saturation, dehaze
+      vec4 adjC = u_maskAdjC[i]; // whites, blacks, clarity, sharpness
+      vec4 adjD = u_maskAdjD[i]; // texture, 0, 0, 0
 
       vec3 mc = col;
       if (
@@ -606,7 +646,9 @@ void main() {
         abs(adjA.z) > 0.0005 ||
         abs(adjA.w) > 0.0005 ||
         abs(adjB.x) > 0.0005 ||
-        abs(adjB.y) > 0.0005
+        abs(adjB.y) > 0.0005 ||
+        abs(adjC.x) > 0.0005 ||
+        abs(adjC.y) > 0.0005
       ) {
         vec3 mlin = pow(clamp(mc, 0.0, 1.0), vec3(2.2));
         float mt = adjB.x / 100.0;
@@ -617,12 +659,14 @@ void main() {
           pow(2.0, -mt * 0.40 + mti * 0.14)
         );
         mlin *= pow(2.0, adjA.x);
-        if (abs(adjA.z) > 0.0005 || abs(adjA.w) > 0.0005) {
+        if (abs(adjA.z) > 0.0005 || abs(adjA.w) > 0.0005 || abs(adjC.x) > 0.0005 || abs(adjC.y) > 0.0005) {
           float ml = max(dot(mlin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
           float mp = ml / (ml + 0.5);
           float mev =
             (adjA.z / 100.0) * 1.25 * smoothstep(0.38, 0.86, mp) +
-            (adjA.w / 100.0) * 1.25 * (1.0 - smoothstep(0.02, 0.42, mp));
+            (adjA.w / 100.0) * 1.25 * (1.0 - smoothstep(0.02, 0.42, mp)) +
+            (adjC.x / 100.0) * 1.15 * smoothstep(0.68, 0.96, mp) +
+            (adjC.y / 100.0) * 1.15 * (1.0 - smoothstep(0.0, 0.22, mp));
           mlin *= pow(2.0, mev);
         }
         float mknee = 0.82;
@@ -647,12 +691,51 @@ void main() {
         mc = clamp(mix(vec3(ml2), mc, 1.0 + adjB.z / 100.0), 0.0, 1.0);
       }
 
+      // Local Clarity, Texture & Sharpness (luminance-only fast local highpass)
+      if (abs(adjC.z) > 0.001 || abs(adjC.w) > 0.001 || abs(adjD.x) > 0.001) {
+        vec2 mPx = 1.0 / max(vec2(1.0), vec2(textureSize(u_tex, 0)));
+        float curY = dot(mc, vec3(0.2126, 0.7152, 0.0722));
+        float srcY = dot(clamp(texture(u_tex, geoUv).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float deltaY = 0.0;
+        if (abs(adjC.w) > 0.001) {
+          float nbS = (
+            dot(clamp(texture(u_tex, geoUv + vec2(mPx.x, 0.0)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv - vec2(mPx.x, 0.0)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv + vec2(0.0, mPx.y)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv - vec2(0.0, mPx.y)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722))
+          ) * 0.25;
+          deltaY += (srcY - nbS) * (adjC.w / 100.0) * 0.65;
+        }
+        if (abs(adjD.x) > 0.001) {
+          vec2 tStep = mPx * 2.5;
+          float nbT = (
+            dot(clamp(texture(u_tex, geoUv + vec2(tStep.x, 0.0)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv - vec2(tStep.x, 0.0)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv + vec2(0.0, tStep.y)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv - vec2(0.0, tStep.y)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722))
+          ) * 0.25;
+          deltaY += (srcY - nbT) * (adjD.x / 100.0) * 0.45;
+        }
+        if (abs(adjC.z) > 0.001) {
+          vec2 cStep = mPx * 7.0;
+          float nbC = (
+            dot(clamp(texture(u_tex, geoUv + vec2(cStep.x, 0.0)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv - vec2(cStep.x, 0.0)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv + vec2(0.0, cStep.y)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722)) +
+            dot(clamp(texture(u_tex, geoUv - vec2(0.0, cStep.y)).rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722))
+          ) * 0.25;
+          float midW = smoothstep(0.06, 0.28, curY) * (1.0 - smoothstep(0.72, 0.94, curY));
+          deltaY += (srcY - nbC) * (adjC.z / 100.0) * 0.55 * midW;
+        }
+        mc = clamp(mc + vec3(deltaY), 0.0, 1.0);
+      }
+
       col = clamp(mix(col, mc, a), 0.0, 1.0);
     }
 
-    // Mask Overlay for currently selected mask (O key): 0 = Ruby Red tint, 1 = B&W Matte
+    // Mask Overlay for currently selected mask (O key) — reflects Intersect Range Mask live!
     if (u_maskOverlayIdx >= 0 && u_maskOverlayIdx < u_maskCount) {
-      float ov = mAlpha[u_maskOverlayIdx];
+      float ov = mEffAlpha[u_maskOverlayIdx];
       if (u_maskOverlayMode == 1) {
         col = vec3(ov);
       } else {
@@ -1142,6 +1225,10 @@ export class WebGLDevelopEngine {
   private fboHeight = 0;
   private maskAdjABuf = new Float32Array(32);
   private maskAdjBBuf = new Float32Array(32);
+  private maskAdjCBuf = new Float32Array(32);
+  private maskAdjDBuf = new Float32Array(32);
+  private maskRangeABuf = new Float32Array(32);
+  private maskRangeBBuf = new Float32Array(32);
   private pcSrcBuf = new Float32Array(16);
   private pcShiftBuf = new Float32Array(16);
   private pcVisIdx = -1;
@@ -1715,6 +1802,10 @@ export class WebGLDevelopEngine {
     const masks = (recipe.masks ?? []).slice(0, 8);
     this.maskAdjABuf.fill(0);
     this.maskAdjBBuf.fill(0);
+    this.maskAdjCBuf.fill(0);
+    this.maskAdjDBuf.fill(0);
+    this.maskRangeABuf.fill(0);
+    this.maskRangeBBuf.fill(0);
     for (let i = 0; i < masks.length; i++) {
       const m = masks[i];
       if (!m.enabled) continue;
@@ -1727,6 +1818,22 @@ export class WebGLDevelopEngine {
       this.maskAdjBBuf[i * 4 + 1] = adj.tint ?? 0;
       this.maskAdjBBuf[i * 4 + 2] = adj.saturation ?? 0;
       this.maskAdjBBuf[i * 4 + 3] = adj.dehaze ?? 0;
+      this.maskAdjCBuf[i * 4 + 0] = adj.whites ?? 0;
+      this.maskAdjCBuf[i * 4 + 1] = adj.blacks ?? 0;
+      this.maskAdjCBuf[i * 4 + 2] = adj.clarity ?? 0;
+      this.maskAdjCBuf[i * 4 + 3] = adj.sharpness ?? 0;
+      this.maskAdjDBuf[i * 4 + 0] = adj.texture ?? 0;
+      const rm = m.rangeMask;
+      if (rm && rm.mode !== "off") {
+        this.maskRangeABuf[i * 4 + 0] = rm.mode === "luminance" ? 1 : 2;
+        this.maskRangeABuf[i * 4 + 1] = rm.lumaMin ?? 0;
+        this.maskRangeABuf[i * 4 + 2] = rm.lumaMax ?? 1;
+        this.maskRangeABuf[i * 4 + 3] = rm.lumaSmooth ?? 0.15;
+        this.maskRangeBBuf[i * 4 + 0] = rm.colorHue ?? 30;
+        this.maskRangeBBuf[i * 4 + 1] = rm.colorSat ?? 0.5;
+        this.maskRangeBBuf[i * 4 + 2] = rm.colorTolerance ?? 0.35;
+        this.maskRangeBBuf[i * 4 + 3] = rm.colorSmooth ?? 0.2;
+      }
     }
 
     const rot90 = ((crop.rotate90 ?? 0) % 4 + 4) % 4;
@@ -1752,6 +1859,10 @@ export class WebGLDevelopEngine {
     gl.uniform1i(u("u_maskOverlayMode"), this.maskOverlayMode === "bw" ? 1 : 0);
     gl.uniform4fv(u("u_maskAdjA"), this.maskAdjABuf);
     gl.uniform4fv(u("u_maskAdjB"), this.maskAdjBBuf);
+    gl.uniform4fv(u("u_maskAdjC"), this.maskAdjCBuf);
+    gl.uniform4fv(u("u_maskAdjD"), this.maskAdjDBuf);
+    gl.uniform4fv(u("u_maskRangeA"), this.maskRangeABuf);
+    gl.uniform4fv(u("u_maskRangeB"), this.maskRangeBBuf);
     gl.uniform1i(u("u_isLinear"), (this.hasAiTexture ? this.isLinear : this.origIsLinear) ? 1 : 0);
     gl.uniform1i(u("u_origIsLinear"), this.origIsLinear ? 1 : 0);
     gl.uniform1i(u("u_hasProfileLut"), this.hasProfileLut ? 1 : 0);

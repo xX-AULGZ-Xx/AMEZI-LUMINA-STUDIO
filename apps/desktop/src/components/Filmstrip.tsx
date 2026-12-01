@@ -8,7 +8,7 @@ interface FilmstripProps {
   activeId: string | null;
   selectedIds: string[];
   height: number;
-  onSelect: (id: string, multi: boolean) => void;
+  onSelect: (id: string, multi: boolean, range?: boolean) => void;
   onContextMenu?: (e: React.MouseEvent, item: CatalogItem) => void;
 }
 
@@ -120,7 +120,7 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
               style={{ height: thumbSize, width: thumbSize }}
               onClick={(e) => {
                 if (dragRef.current.dragging) return;
-                onSelect(item.id, e.ctrlKey || e.metaKey);
+                onSelect(item.id, e.ctrlKey || e.metaKey, e.shiftKey);
               }}
               onContextMenu={(e) => {
                 if (!onContextMenu) return;
@@ -128,7 +128,7 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
                 e.stopPropagation();
                 onContextMenu(e, item);
               }}
-              title={`${item.fileName} (${item.copyName}) — Wheel or Drag to scroll • Ctrl+Click to multi-select`}
+              title={`${item.fileName} (${item.copyName}) — Ctrl+Click toggle • Shift+Click range select`}
             >
               <img
                 src={studioApi.thumbUrl(item.id)}

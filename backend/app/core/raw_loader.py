@@ -129,6 +129,77 @@ def extract_exif(path: Path) -> dict[str, Any]:
     return meta
 
 
+def _compute_lowlight_safe_exposure_gain(small_img: np.ndarray, ref_lin: np.ndarray) -> float:
+    """
+    Phase 54: Low-light safe baseline exposure gain matching RAW linear scene to camera LCD JPEG.
+    Computes median per-pixel ratio exclusively over illuminated subject pixels (ignoring pitch-black
+    night backgrounds that previously pulled np.median() into the sensor noise floor!).
+    """
+    sh, sw = small_img.shape[:2]
+    if ref_lin.shape[:2] != (sh, sw):
+        ref_lin = cv2.resize(ref_lin, (sw, sh), interpolation=cv2.INTER_AREA)
+
+    src_y = 0.2126 * small_img[..., 0] + 0.7152 * small_img[..., 1] + 0.0722 * small_img[..., 2]
+    ref_y = 0.2126 * ref_lin[..., 0] + 0.7152 * ref_lin[..., 1] + 0.0722 * ref_lin[..., 2]
+
+    valid = (src_y > 0.012) & (src_y < 0.85) & (ref_y > 0.012) & (ref_y < 0.85)
+    if int(valid.sum()) >= 64:
+        ratios = ref_y[valid] / np.maximum(src_y[valid], 1e-4)
+        gain = float(np.median(ratios))
+    else:
+        q_src = float(np.quantile(src_y, 0.80))
+        q_ref = float(np.quantile(ref_y, 0.80))
+        if q_src > 1e-3 and q_ref > 1e-3:
+            gain = q_ref / q_src
+        else:
+            return 1.0
+    return float(np.clip(gain, 0.55, 3.8))
+
+
+def _apply_iso_chroma_nr(img_lin: np.ndarray, iso: int | None) -> np.ndarray:
+    """
+    Phase 54: Lightroom-Style Natural Auto ISO-Adaptive Chroma Noise Reduction.
+    - Engages gently at ISO >= 800, scaling smoothly through ISO 1600 / 3200 / 6400+.
+    - Suppresses purple/green shadow chroma blotches in perceptually-compressed (sqrt) Y/Cb/Cr space.
+    - Leaves Luminance (Y) 100% untouched (zero plastic smoothing, 100% sharpness & filmic grain preserved)
+      and preserves full HDR highlight headroom (> 1.0).
+    """
+    if iso is None or iso < 800:
+        return img_lin
+    strength = float(np.clip(0.22 * np.log2(float(iso) / 400.0), 0.0, 0.85))
+    if strength <= 0.05:
+        return img_lin
+
+    h, w = img_lin.shape[:2]
+    comp = np.sqrt(np.maximum(img_lin, 0.0)).astype(np.float32)
+    y = (0.2126 * comp[..., 0] + 0.7152 * comp[..., 1] + 0.0722 * comp[..., 2]).astype(np.float32)
+    cr = comp[..., 0] - y
+    cb = comp[..., 2] - y
+
+    sigma = max(1.2, float(max(h, w)) * 0.0014 * (0.7 + 0.6 * strength))
+    cr_blur = cv2.GaussianBlur(cr, (0, 0), sigmaX=sigma)
+    cb_blur = cv2.GaussianBlur(cb, (0, 0), sigmaX=sigma)
+
+    # Stronger chroma cleaning in dark shadows, gentler in bright skin & colored lights
+    t = np.clip((y - 0.18) / 0.50, 0.0, 1.0)
+    hi_fade = t * t * (3.0 - 2.0 * t)
+    w_map = (strength * (1.0 - 0.50 * hi_fade)).astype(np.float32)
+
+    cr_out = cr * (1.0 - w_map) + cr_blur * w_map
+    cb_out = cb * (1.0 - w_map) + cb_blur * w_map
+
+    r_c = y + cr_out
+    b_c = y + cb_out
+    g_c = (y - 0.2126 * r_c - 0.0722 * b_c) * (1.0 / 0.7152)
+
+    out = np.empty_like(img_lin, dtype=np.float32)
+    out[..., 0] = np.maximum(r_c, 0.0) ** 2
+    out[..., 1] = np.maximum(g_c, 0.0) ** 2
+    out[..., 2] = np.maximum(b_c, 0.0) ** 2
+    del comp, y, cr, cb, cr_blur, cb_blur, w_map, cr_out, cb_out, r_c, g_c, b_c
+    return out
+
+
 def load_raw_linear_scene(
     path: Path,
     max_edge: int | None = None,
@@ -138,6 +209,7 @@ def load_raw_linear_scene(
     True Scene-Referred Linear RAW decoder (Lightroom Process v6 style):
     Uses gamma=(1.0, 1.0) and bright=0.25 (-2 EV inside LibRaw) then multiplies by 4.0 in float32,
     preserving +2 full stops of unclipped highlight headroom [0.0 .. 4.0] for true RAW recovery!
+    Includes Phase 54 Low-Light Safe Exposure Gain and Lightroom-Style Natural Auto ISO Chroma NR.
     """
     if rawpy is None:
         raise RuntimeError("rawpy is not installed; cannot decode RAW files.")
@@ -147,7 +219,13 @@ def load_raw_linear_scene(
         "blend": rawpy.HighlightMode.Blend,
         "rebuild": rawpy.HighlightMode.ReconstructDefault,
     }
-    fbdd = rawpy.FBDDNoiseReductionMode.Light if rs.hotPixelClean else rawpy.FBDDNoiseReductionMode.Off
+    exif_iso: int | None = None
+    try:
+        exif_iso = extract_exif(path).get("iso")
+    except Exception:
+        exif_iso = None
+    use_fbdd = bool(rs.hotPixelClean) or (exif_iso is not None and exif_iso >= 1600)
+    fbdd = rawpy.FBDDNoiseReductionMode.Light if use_fbdd else rawpy.FBDDNoiseReductionMode.Off
     embedded: np.ndarray | None = None
     with rawpy.imread(str(path)) as raw:
         # Phase 31: Use LibRaw half_size=True for fast preview decodes when sensor is >= 2x max_edge
@@ -207,11 +285,9 @@ def load_raw_linear_scene(
         small_img = img[::stride, ::stride]
         aligned = align_embedded_to_raw(np.clip(small_img, 0.0, 1.0), embedded)
         ref_lin = np.power(np.clip(aligned, 0.0, 1.0), 2.2)
-        src_med = float(np.median(small_img))
-        ref_med = float(np.median(ref_lin))
+        gain = _compute_lowlight_safe_exposure_gain(small_img, ref_lin)
         del small_img, aligned, ref_lin, embedded
-        if src_med > 1e-3 and ref_med > 1e-3:
-            gain = float(np.clip(ref_med / src_med, 0.5, 3.0))
+        if abs(gain - 1.0) > 1e-3:
             img *= gain
 
     if max_edge is not None:
@@ -225,6 +301,11 @@ def load_raw_linear_scene(
                 (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
                 interpolation=interp,
             )
+
+    # Apply Lightroom-Style Natural Auto ISO Chroma NR (ISO >= 800) after resize for speed & parity
+    if exif_iso is not None and exif_iso >= 800:
+        img = _apply_iso_chroma_nr(img, exif_iso)
+
     np.maximum(img, 0.0, out=img)
     return img
 

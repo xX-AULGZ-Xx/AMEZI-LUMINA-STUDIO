@@ -1157,4 +1157,333 @@ export const studioApi = {
     const base = API_BASE || window.location.origin;
     return `${base}/gallery/${encodeURIComponent(token)}`;
   },
+
+  // --- Phase 51: Pro Backdrop Studio ---
+  getBackdropConfig: () =>
+    req<{ config: BackdropConfig }>("/api/backdrop/config"),
+
+  saveBackdropConfig: (config: BackdropConfig) =>
+    req<{ config: BackdropConfig }>("/api/backdrop/config", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    }),
+
+  listBackdropOverlays: () =>
+    req<{ overlays: BackdropOverlayItem[] }>("/api/backdrop/overlays"),
+
+  uploadBackdropOverlay: async (file: File): Promise<{ ok: boolean; overlay: BackdropOverlayItem }> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch(`${API_BASE}/api/backdrop/overlays/upload`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<{ ok: boolean; overlay: BackdropOverlayItem }>;
+  },
+
+  backdropOverlayUrl: (name: string) =>
+    `${API_BASE}/api/backdrop/overlays/${encodeURIComponent(name)}`,
+
+  deleteBackdropOverlay: (name: string) =>
+    req<{ ok: boolean; deleted: string }>(`/api/backdrop/overlays/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+
+  listBackdropPrinters: () =>
+    req<{ printers: BackdropPrinterItem[] }>("/api/backdrop/printers"),
+
+  renderBackdropPreview: async (payload: {
+    vcId: string;
+    config?: BackdropConfig;
+    framing?: BackdropFraming;
+    maxEdge?: number;
+  }): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/api/backdrop/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.blob();
+  },
+
+  processBackdropPhoto: (payload: {
+    vcId: string;
+    config?: BackdropConfig;
+    framing?: BackdropFraming;
+    doExport?: boolean;
+    doPrint?: boolean;
+    doImmich?: boolean;
+    copies?: number;
+  }) =>
+    req<{ ok: boolean; job: BackdropJobRecord }>("/api/backdrop/process", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getBackdropHistory: () =>
+    req<{ history: BackdropJobRecord[] }>("/api/backdrop/history"),
+
+  reprintBackdropJob: (jobId: string, copies?: number) =>
+    req<{ ok: boolean; job: BackdropJobRecord }>(`/api/backdrop/reprint/${encodeURIComponent(jobId)}`, {
+      method: "POST",
+      body: JSON.stringify({ copies: copies ?? null }),
+    }),
+
+  testBackdropImmich: (serverUrl: string, apiKey: string) =>
+    req<{ ok: boolean; user?: string; email?: string; error?: string }>("/api/backdrop/immich/test", {
+      method: "POST",
+      body: JSON.stringify({ serverUrl, apiKey }),
+    }),
+
+  listBackdropImmichAlbums: (serverUrl: string, apiKey: string) =>
+    req<{ ok: boolean; albums: { id: string; albumName: string; assetCount: number }[] }>(
+      "/api/backdrop/immich/albums",
+      {
+        method: "POST",
+        body: JSON.stringify({ serverUrl, apiKey }),
+      }
+    ),
+
+  createBackdropImmichAlbum: (serverUrl: string, apiKey: string, albumName: string) =>
+    req<{ ok: boolean; album: { id: string; albumName: string; assetCount: number }; shareUrl: string }>(
+      "/api/backdrop/immich/albums/create",
+      {
+        method: "POST",
+        body: JSON.stringify({ serverUrl, apiKey, albumName }),
+      }
+    ),
+
+  getBackdropImmichShareLink: (serverUrl: string, apiKey: string, albumId: string) =>
+    req<{ ok: boolean; shareUrl: string }>("/api/backdrop/immich/share-link", {
+      method: "POST",
+      body: JSON.stringify({ serverUrl, apiKey, albumId }),
+    }),
+
+  // --- Phase 52: SiKram Multi-Event, Photo Lab Queue, Fast Sync & Live Slideshow ---
+  listBackdropEvents: () =>
+    req<{ activeEventId: string; events: BackdropEventSummary[] }>("/api/backdrop/events"),
+
+  createBackdropEvent: (eventName: string, eventDate?: string) =>
+    req<{ ok: boolean; config: BackdropConfig; activeEventId: string; events: BackdropEventSummary[] }>(
+      "/api/backdrop/events",
+      {
+        method: "POST",
+        body: JSON.stringify({ eventName, eventDate: eventDate ?? "" }),
+      }
+    ),
+
+  activateBackdropEvent: (eventId: string) =>
+    req<{ ok: boolean; config: BackdropConfig; activeEventId: string; events: BackdropEventSummary[] }>(
+      `/api/backdrop/events/${encodeURIComponent(eventId)}/activate`,
+      { method: "POST" }
+    ),
+
+  deleteBackdropEvent: (eventId: string) =>
+    req<{ ok: boolean; config: BackdropConfig; activeEventId: string; events: BackdropEventSummary[] }>(
+      `/api/backdrop/events/${encodeURIComponent(eventId)}`,
+      { method: "DELETE" }
+    ),
+
+  getBackdropQueue: (status?: "pending" | "approved" | "rejected") =>
+    req<{ queue: BackdropQueueItem[] }>(
+      status ? `/api/backdrop/queue?status=${encodeURIComponent(status)}` : "/api/backdrop/queue"
+    ),
+
+  approveBackdropQueueItem: (
+    queueId: string,
+    payload?: { framing?: BackdropFraming; doExport?: boolean; doPrint?: boolean; doImmich?: boolean; copies?: number }
+  ) =>
+    req<{ ok: boolean; queueItem: BackdropQueueItem; job: BackdropJobRecord }>(
+      `/api/backdrop/queue/${encodeURIComponent(queueId)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      }
+    ),
+
+  rejectBackdropQueueItem: (queueId: string) =>
+    req<{ ok: boolean; queueItem: BackdropQueueItem }>(
+      `/api/backdrop/queue/${encodeURIComponent(queueId)}/reject`,
+      { method: "POST" }
+    ),
+
+  getBackdropFastSyncStatus: () =>
+    req<BackdropFastSyncStatus>("/api/backdrop/fast-sync/status"),
+
+  startBackdropFastSync: (folderPath: string) =>
+    req<{ ok: boolean } & BackdropFastSyncStatus>("/api/backdrop/fast-sync/start", {
+      method: "POST",
+      body: JSON.stringify({ folderPath }),
+    }),
+
+  stopBackdropFastSync: () =>
+    req<{ ok: boolean } & BackdropFastSyncStatus>("/api/backdrop/fast-sync/stop", {
+      method: "POST",
+    }),
+
+  getBackdropSlideshowFeed: () =>
+    req<BackdropSlideshowFeed>("/api/backdrop/slideshow/feed"),
+
+  backdropRenderUrl: (relativePath: string) =>
+    relativePath.startsWith("http") ? relativePath : `${API_BASE}${relativePath}`,
+
+  // --- Phase 59: Auto-Update Checker & In-App Installer ---
+  checkForUpdates: () => req<UpdateCheckResult>("/api/updater/check"),
+
+  startUpdateDownload: (url: string, filename?: string | null) =>
+    req<UpdateDownloadStatus>("/api/updater/download", {
+      method: "POST",
+      body: JSON.stringify({ url, filename: filename ?? null }),
+    }),
+
+  getUpdateDownloadStatus: () =>
+    req<UpdateDownloadStatus>("/api/updater/download/status"),
+
+  cancelUpdateDownload: () =>
+    req<UpdateDownloadStatus>("/api/updater/download/cancel", {
+      method: "POST",
+    }),
+
+  launchUpdateInstaller: () =>
+    req<{ launched: boolean; filePath: string; timestamp: number }>("/api/updater/install", {
+      method: "POST",
+    }),
 };
+
+export interface UpdateCheckResult {
+  status: "update_available" | "up_to_date" | "offline" | "error";
+  currentVersion: string;
+  latestVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  downloadUrl: string | null;
+  assetName: string | null;
+  assetSize: number;
+  checkedAt: string;
+  message: string;
+}
+
+export interface UpdateDownloadStatus {
+  status: "idle" | "downloading" | "ready" | "error";
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  filePath: string | null;
+  error: string | null;
+}
+
+export interface BackdropImmichConfig {
+  enabled: boolean;
+  serverUrl: string;
+  apiKey: string;
+  albumId: string;
+  albumName: string;
+  shareUrl: string;
+}
+
+export interface BackdropConfig {
+  eventId: string;
+  eventName: string;
+  eventDate: string;
+  paperSize: "4x6" | "5x7" | "6x8" | "original";
+  dpi: number;
+  landscapeOverlay: string;
+  portraitOverlay: string;
+  overlayOpacity: number;
+  presetId: string;
+  printMode: "direct" | "hot_folder" | "both";
+  printerName: string;
+  copies: number;
+  hotFolderDir: string;
+  exportDir: string;
+  watchFolderDir: string;
+  moderationMode: "auto" | "manual";
+  beautyEnabled: boolean;
+  beautySkinSmooth: number;
+  beautyBrighten: number;
+  slideshowIntervalSec: number;
+  autoApplyPreset: boolean;
+  autoOverlay: boolean;
+  autoExport: boolean;
+  autoPrint: boolean;
+  autoUploadImmich: boolean;
+  automationEnabled: boolean;
+  immich: BackdropImmichConfig;
+}
+
+export interface BackdropEventSummary {
+  eventId: string;
+  eventName: string;
+  eventDate: string;
+  paperSize: string;
+  moderationMode: "auto" | "manual";
+  albumName: string;
+}
+
+export interface BackdropQueueItem {
+  id: string;
+  eventId: string;
+  vcId: string;
+  fileName: string;
+  status: "pending" | "approved" | "rejected";
+  source: string;
+  createdAt: string;
+}
+
+export interface BackdropFastSyncStatus {
+  active: boolean;
+  folder: string;
+  syncedCount: number;
+  lastFile: string;
+}
+
+export interface BackdropSlideshowFeed {
+  eventId: string;
+  eventName: string;
+  eventDate: string;
+  shareUrl: string;
+  albumName: string;
+  intervalSec: number;
+  revision: number;
+  total: number;
+  photos: { id: string; fileName: string; imageUrl: string; createdAt: string }[];
+}
+
+export interface BackdropFraming {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+export interface BackdropOverlayItem {
+  name: string;
+  width: number;
+  height: number;
+  orientation: "landscape" | "portrait";
+  sizeBytes: number;
+}
+
+export interface BackdropPrinterItem {
+  name: string;
+  isDefault: boolean;
+  status: string;
+  driver: string;
+}
+
+export interface BackdropJobRecord {
+  id: string;
+  vcId: string;
+  fileName: string;
+  renderedPath: string;
+  exportedPaths: string[];
+  printed: boolean;
+  copies: number;
+  immichUploaded: boolean;
+  trigger: string;
+  errors: string[];
+  createdAt: string;
+}

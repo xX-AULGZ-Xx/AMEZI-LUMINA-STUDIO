@@ -1,4 +1,4 @@
-export type PersistedMode = "library" | "develop" | "print";
+export type PersistedMode = "library" | "develop" | "print" | "backdrop";
 export type PersistedSortBy = "added" | "filename" | "rating" | "captured";
 export type PersistedSortDir = "asc" | "desc";
 export type PersistedDevTab = "all" | "color" | "ai" | "fx";
@@ -30,7 +30,7 @@ export interface PersistedStudioSession {
 
 const SESSION_STORAGE_KEY = "amezi.studio.session.v1";
 
-const VALID_MODES: readonly PersistedMode[] = ["library", "develop", "print"];
+const VALID_MODES: readonly PersistedMode[] = ["library", "develop", "print", "backdrop"];
 const VALID_SORT_BY: readonly PersistedSortBy[] = ["added", "filename", "rating", "captured"];
 const VALID_SORT_DIR: readonly PersistedSortDir[] = ["asc", "desc"];
 const VALID_DEV_TABS: readonly PersistedDevTab[] = ["all", "color", "ai", "fx"];

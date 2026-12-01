@@ -202,3 +202,93 @@ export function mergeCopiedRecipe(
 
   return next;
 }
+
+const SYNC_MASK_STORAGE_KEY = "amezi_sync_mask";
+
+export function loadSavedSyncMask(): CopySettingsMask {
+  try {
+    const raw = localStorage.getItem(SYNC_MASK_STORAGE_KEY);
+    if (!raw) return defaultCopySettingsMask();
+    return { ...defaultCopySettingsMask(), ...(JSON.parse(raw) as Partial<CopySettingsMask>) };
+  } catch {
+    return defaultCopySettingsMask();
+  }
+}
+
+export function saveSyncMask(mask: CopySettingsMask): void {
+  try {
+    localStorage.setItem(SYNC_MASK_STORAGE_KEY, JSON.stringify(mask));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function applyObjectDiff(
+  targetObj: Record<string, unknown>,
+  prevObj: Record<string, unknown>,
+  nextObj: Record<string, unknown>,
+  skipKeys?: Set<string>
+): boolean {
+  let changed = false;
+  const allKeys = new Set([...Object.keys(prevObj), ...Object.keys(nextObj)]);
+  for (const key of allKeys) {
+    if (skipKeys?.has(key)) continue;
+    const prevVal = prevObj[key];
+    const nextVal = nextObj[key];
+    if (Object.is(prevVal, nextVal)) continue;
+
+    if (isPlainObject(prevVal) && isPlainObject(nextVal)) {
+      const existingTarget = isPlainObject(targetObj[key])
+        ? { ...(targetObj[key] as Record<string, unknown>) }
+        : deepClone(prevVal);
+      if (applyObjectDiff(existingTarget, prevVal, nextVal)) {
+        targetObj[key] = existingTarget;
+        changed = true;
+      }
+    } else if (Array.isArray(prevVal) || Array.isArray(nextVal)) {
+      if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+        targetObj[key] = nextVal === undefined ? undefined : deepClone(nextVal);
+        changed = true;
+      }
+    } else if (isPlainObject(nextVal)) {
+      if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+        targetObj[key] = deepClone(nextVal);
+        changed = true;
+      }
+    } else {
+      targetObj[key] = nextVal;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+const LOCAL_AUTO_SYNC_EXCLUDED_KEYS = new Set(["masks", "healSpots"]);
+
+/**
+ * Lightroom Classic-style Auto Sync diff patcher:
+ * Computes only the changed properties between prevSource and nextSource,
+ * and applies those exact changes onto target without overwriting target's
+ * independent WB, Exposure, Crop, or Local Masks.
+ * Returns null if no syncable properties changed.
+ */
+export function applyRecipeDiff(
+  target: EditRecipe,
+  prevSource: EditRecipe,
+  nextSource: EditRecipe,
+  options?: { excludeLocal?: boolean }
+): EditRecipe | null {
+  const excludeLocal = options?.excludeLocal ?? true;
+  const clonedTarget = deepClone(target) as unknown as Record<string, unknown>;
+  const changed = applyObjectDiff(
+    clonedTarget,
+    prevSource as unknown as Record<string, unknown>,
+    nextSource as unknown as Record<string, unknown>,
+    excludeLocal ? LOCAL_AUTO_SYNC_EXCLUDED_KEYS : undefined
+  );
+  return changed ? (clonedTarget as unknown as EditRecipe) : null;
+}
