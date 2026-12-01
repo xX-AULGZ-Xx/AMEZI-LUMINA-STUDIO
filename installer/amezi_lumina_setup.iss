@@ -1,7 +1,7 @@
 ; AMEZI Lumina Studio — Inno Setup 6 Windows Installer Script
 
 #define MyAppName "AMEZI Lumina Studio"
-#define MyAppVersion "2.5.1"
+#define MyAppVersion "2.5.2"
 #define MyAppPublisher "AMEZI Studio"
 #define MyAppExeName "AMEZI_Lumina_Studio.exe"
 

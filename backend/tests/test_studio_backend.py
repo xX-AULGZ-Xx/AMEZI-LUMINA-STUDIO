@@ -3169,8 +3169,9 @@ def test_phase50_instant_add_import_and_background_preview_queue(tmp_path: Path,
         assert st_done["status"] == "idle"
         assert st_done["completed"] == 2
         assert sorted(built) == ["DSC_0001.CR2", "DSC_0002.ARW"]
-        assert (app.state.catalog.cache_dir / "h_p50_1_linear16.npy").exists()
-        assert (app.state.catalog.cache_dir / "h_p50_2_linear16.npy").exists()
+        from app.core.raw_loader import linear16_cache_path
+        assert linear16_cache_path(app.state.catalog.cache_dir, "h_p50_1", 2048).exists()
+        assert linear16_cache_path(app.state.catalog.cache_dir, "h_p50_2", 2048).exists()
 
     asyncio.run(_run_bg_test())
 
@@ -3660,3 +3661,33 @@ def test_phase64_1to1_full_preview_and_highres_proxy16(tmp_path: Path) -> None:
     assert int(p16_res.headers["x-image-width"]) == 3600
     assert int(p16_res.headers["x-image-height"]) == 2400
     assert len(p16_res.content) == 3600 * 2400 * 4 * 2
+
+
+def test_phase65_fit_2048_and_1to1_6144_color_parity(tmp_path: Path) -> None:
+    """Verify Fit (2048px) and 1:1 HD (6144px) proxy16 buffers match in mean RGB color & exposure (<0.5% diff)."""
+    from PIL import Image
+    from app.core.raw_loader import load_proxy16_rgba_float16
+
+    src_img = tmp_path / "parity_test.jpg"
+    rng = np.random.default_rng(42)
+    arr = np.zeros((2400, 3600, 3), dtype=np.uint8)
+    arr[:, :, 0] = 185
+    arr[:, :, 1] = 132
+    arr[:, :, 2] = 98
+    arr[400:1800, 600:2800] = np.clip(
+        arr[400:1800, 600:2800].astype(np.int32) + rng.integers(-15, 16, size=(1400, 2200, 3)),
+        0,
+        255,
+    ).astype(np.uint8)
+    Image.fromarray(arr).save(src_img, quality=94)
+
+    cache_dir = tmp_path / "cache_p65"
+    w1, h1, b1, enc1 = load_proxy16_rgba_float16(src_img, cache_dir, "hash_p65", max_edge=2048)
+    w2, h2, b2, enc2 = load_proxy16_rgba_float16(src_img, cache_dir, "hash_p65", max_edge=6144)
+
+    assert enc1 == enc2 == "srgb"
+    assert max(w1, h1) == 2048 and max(w2, h2) == 3600
+    rgb1 = np.frombuffer(b1, dtype=np.float16).reshape(h1, w1, 4)[..., :3].astype(np.float32)
+    rgb2 = np.frombuffer(b2, dtype=np.float16).reshape(h2, w2, 4)[..., :3].astype(np.float32)
+    diff = np.abs(rgb1.mean(axis=(0, 1), dtype=np.float64) - rgb2.mean(axis=(0, 1), dtype=np.float64))
+    assert float(diff.max()) < 0.005, f"Fit vs 1:1 mean RGB mismatch: {diff}"

@@ -63,6 +63,7 @@ from app.core.raw_loader import (
     is_raw_file,
     is_supported_image,
     load_image_float32,
+    linear16_cache_path,
     load_proxy16_rgba_float16,
     load_raw_linear_scene,
 )
@@ -1337,8 +1338,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             item = catalog.get_virtual_copy(vc_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        lin_cache = catalog.cache_dir / f"{item['fileHash']}_linear16.npy"
-        lin_cache.unlink(missing_ok=True)
+        linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048).unlink(missing_ok=True)
+        (catalog.cache_dir / f"{item['fileHash']}_linear16.npy").unlink(missing_ok=True)
         cam_curve_cache = catalog.cache_dir / f"{item['fileHash']}_cam_curve256.npy"
         cam_curve_cache.unlink(missing_ok=True)
         proxy16_path, _, w, h = ensure_proxy_and_thumbnail(
@@ -1377,7 +1378,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         )
 
         if body.outputFormat == "float16" and is_raw:
-            lin_cache = catalog.cache_dir / f"{item['fileHash']}_linear16.npy"
+            lin_cache = linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048)
             if lin_cache.exists():
                 lin_in = np.load(lin_cache).astype(np.float32)
             else:
@@ -1926,7 +1927,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if is_raw_file(src_path):
             import cv2 as _cv2
 
-            lin_cache = catalog.cache_dir / f"{item['fileHash']}_linear16.npy"
+            lin_cache = linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048)
             if lin_cache.exists():
                 img = np.load(lin_cache).astype(np.float32)
                 h, w = img.shape[:2]

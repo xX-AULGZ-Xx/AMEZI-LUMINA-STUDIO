@@ -228,16 +228,9 @@ def load_raw_linear_scene(
     fbdd = rawpy.FBDDNoiseReductionMode.Light if use_fbdd else rawpy.FBDDNoiseReductionMode.Off
     embedded: np.ndarray | None = None
     with rawpy.imread(str(path)) as raw:
-        # Phase 31: Use LibRaw half_size=True for fast preview decodes when sensor is >= 2x max_edge
-        # (3-4x faster RAW preview with zero quality loss at 1600px; full-res export keeps full AHD!)
-        use_half = False
-        if max_edge is not None:
-            try:
-                raw_long = max(int(raw.sizes.width), int(raw.sizes.height))
-                if raw_long >= int(max_edge) * 2:
-                    use_half = True
-            except Exception:
-                use_half = False
+        # Phase 65: Always use Full AHD demosaic (half_size=False) for 100% color, highlight-rebuild,
+        # CA, and exposure parity between Fit (2048px), 1:1 Zoom (6144px), and Full-Res Batch Export.
+        # (2048px results are cached on disk & RAM LRU after first decode, so browsing stays instant.)
         # Phase 50: Extract embedded JPEG from the SAME rawpy handle (eliminates 2nd file open!)
         try:
             thumb = raw.extract_thumb()
@@ -258,7 +251,7 @@ def load_raw_linear_scene(
             embedded = None
         rgb16 = raw.postprocess(
             demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
-            half_size=use_half,
+            half_size=False,
             output_bps=16,
             use_camera_wb=True,
             no_auto_bright=True,
@@ -281,8 +274,17 @@ def load_raw_linear_scene(
     if embedded is None:
         embedded = _extract_embedded_raw_preview(path)
     if embedded is not None:
-        stride = max(1, max(img.shape[0], img.shape[1]) // 512)
-        small_img = img[::stride, ::stride]
+        h_raw, w_raw = img.shape[:2]
+        long_raw = max(h_raw, w_raw)
+        if long_raw > 512:
+            sc_g = 512.0 / float(long_raw)
+            small_img = cv2.resize(
+                img,
+                (max(16, int(round(w_raw * sc_g))), max(16, int(round(h_raw * sc_g)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            small_img = img
         aligned = align_embedded_to_raw(np.clip(small_img, 0.0, 1.0), embedded)
         ref_lin = np.power(np.clip(aligned, 0.0, 1.0), 2.2)
         gain = _compute_lowlight_safe_exposure_gain(small_img, ref_lin)
@@ -669,6 +671,16 @@ def trim_proxy_ram_cache(keep_items: int = 2) -> int:
     return evicted
 
 
+# Phase 65: Versioned linear16 disk cache tag — automatically invalidates legacy pre-Phase-54 / half_size caches
+LINEAR16_CACHE_VER = "v3"
+
+
+def linear16_cache_path(cache_dir: Path, file_hash: str, max_edge: int = 2048) -> Path:
+    if int(max_edge) > 2048:
+        return cache_dir / f"{file_hash}_linear16_{LINEAR16_CACHE_VER}_{int(max_edge)}.npy"
+    return cache_dir / f"{file_hash}_linear16_{LINEAR16_CACHE_VER}.npy"
+
+
 def ensure_develop_preview_16bit(
     src_path: Path,
     cache_dir: Path,
@@ -678,16 +690,14 @@ def ensure_develop_preview_16bit(
 ) -> Path | None:
     """
     Phase 49 (Capture One / Lightroom-style Import Preview Gen):
-    Pre-generate the 2048px 16-bit Scene-Referred Linear RAW Develop cache ({file_hash}_linear16.npy)
+    Pre-generate the 2048px 16-bit Scene-Referred Linear RAW Develop cache ({file_hash}_linear16_v3.npy)
     on disk during import so opening any RAW in Develop is instant (zero decode wait!).
     Does NOT push into _PROXY16_RAM_CACHE so importing 100+ RAW files stays flat in RAM.
     """
     if not is_raw_file(src_path):
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
-    lin_cache = cache_dir / (
-        f"{file_hash}_linear16_{int(max_edge)}.npy" if max_edge > 2048 else f"{file_hash}_linear16.npy"
-    )
+    lin_cache = linear16_cache_path(cache_dir, file_hash, max_edge)
     if lin_cache.exists():
         try:
             arr_meta = np.load(lin_cache, mmap_mode="r")
@@ -717,7 +727,10 @@ def clear_proxy_cache(cache_dir: Path, *, clear_disk: bool = False) -> dict[str,
     cleared_disk = 0
     if clear_disk and cache_dir.exists():
         for p in list(cache_dir.iterdir()):
-            if p.is_file() and (p.name.endswith("_linear16.npy") or p.name.endswith("_proxy16.png")):
+            if p.is_file() and (
+                "_linear16" in p.name and p.name.endswith(".npy")
+                or p.name.endswith("_proxy16.png")
+            ):
                 try:
                     p.unlink()
                     cleared_disk += 1
@@ -765,10 +778,8 @@ def load_proxy16_rgba_float16(
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     if is_raw_file(src_path):
-        # Phase 34 + Phase 64: Disk cache up to 3200px; >3200px 1:1 full-res stays RAM-only (zero 150MB disk bloat)
-        lin_cache = cache_dir / (
-            f"{file_hash}_linear16_{int(max_edge)}.npy" if max_edge > 2048 else f"{file_hash}_linear16.npy"
-        )
+        # Phase 34 + Phase 64 + Phase 65: Versioned v3 disk cache up to 3200px; >3200px stays RAM-only
+        lin_cache = linear16_cache_path(cache_dir, file_hash, max_edge)
         img_f32: np.ndarray | None = None
         if not is_full_zoom and not force_redecode and lin_cache.exists():
             loaded = np.load(lin_cache).astype(np.float32)
