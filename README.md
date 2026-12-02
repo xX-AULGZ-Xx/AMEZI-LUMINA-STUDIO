@@ -1,33 +1,89 @@
-# AMEZI Lumina Studio (v2.4.0)
+# AMEZI Lumina Studio (v2.5.2)
 
-**AMEZI Lumina Studio** is a 100% offline, zero-credit desktop RAW photo management, color grading, and local GPU AI portrait & outdoor retouching studio — combining **Adobe Lightroom / Capture One Pro** workflows (16-bit RGBA16F WebGL2 Develop engine, Hybrid USB & WiFi Live Tethering Studio, SQLite Multi-Catalog, `.cube` 3D LUTs, `.xmp`/`.lrtemplate` presets, Multi-Recipe Batch Export) with **Local ONNX AI** (DirectML / NVIDIA CUDA GPU).
+**AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, and Local GPU AI portrait & outdoor retouching suite — combining **Adobe Lightroom Classic** and **Capture One Pro** workflows with **Local ONNX AI** (DirectML / NVIDIA CUDA GPU).
 
-## Key Highlights (v2.4.0)
+---
 
-- **Capture One-Style Hybrid USB & WiFi Live Tethering Studio:**
-  - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)** via SSDP UPnP + subnet probe
-  - **Built-in Studio FTP Server (`:2121`)** for Sony Alpha (A7 IV / A7R V / A7C II / A9 / FX3), Canon EOS R, Nikon Z, and Fujifilm
-  - **Sony / Universal PTP-IP WiFi (`TCP 15740`)** for Sony ZV-E10 Mark 1 & Alpha WiFi Direct, **Canon CCAPI Direct WiFi** (pull + remote shutter), **Direct USB WPD/MTP Pull**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**
-  - **Floating Tether HUD Bar** (live EXIF, Pause/Resume, Web Audio shutter chime, Next Capture Adjustments: Copy from Last / Active / Preset, RAW+JPEG filter, Auto-Collection), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**
+## Key Highlights (v2.5.2)
 
-- **16-bit RGBA16F WebGL2 RAW Develop Engine:** Scene-referred linear RAW decoding (`rawpy` / LibRaw) with +2 EV highlight headroom, Camera Match profiles, Capture One-style Sharpening/Structure/Clarity, 6 Film Grain styles (including Color Negative dye-cloud grain), Filmic Color Grading, Point Color, Calibration, Tone Curves, and Smart 2-Tier HD Zoom (2048px Fit → 3200px 100% zoom).
-- **16-bit ICC Color Management:** Exact analytical 16-bit float32 conversion for **ProPhoto RGB / ROMM RGB**, **Adobe RGB (1998)**, and **Display P3** into sRGB (with LittleCMS fallback for custom ICC profiles) across Develop, Reference View, Batch Export, and AI Color Match.
-- **Local GPU AI Studio (DirectML / CUDA / CPU):**
-  - Face Parsing + Full-Body Skin Extension + Frequency Separation Skin/Blemish Retouching
-  - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**
-  - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match
-- **Pro Workspace & Workflow:**
-  - **Pro Reference View (`Ref`):** WYSIWYG edited preview, Synced Zoom & Pan, external moodboard upload, `L | R` & `T / B` layouts, and 1-click Match Color
-  - **Full Session Persistence & Resume:** Automatically resumes last mode, per-catalog last photo, folders/filters/sort, Develop inspector tab & Ref state, and Filmstrip centering
-  - **Lightroom-Style Right-Click Context Menu:** Available on Library Grid, Filmstrip, and Develop Viewport (`Edit in Develop`, `Set as Reference`, `Copy/Paste/Reset Settings`, `Virtual Copy`, inline Rating/Flag/Color Label, `Rotate 90°`, `Batch Export`, `Show in Explorer`, `Remove / Delete`)
-  - **Pro Batch Export Studio v2:** Multi-Recipe export, Same Folder as Original, live WYSIWYG preview, watermarks, and file-size KB limiter
+### 16-bit RAW Develop & Capture One Pro 4-Zone HDR Engine
+- **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
+- **Capture One Pro 4-Zone HDR (Highlights, Shadows, Whites, Blacks):**
+  - Halo-free **Edge-Aware Base Illumination** preserves crisp local micro-contrast and cloud/dress texture when recovering Highlights (`-100`) or lifting Shadows (`+100`).
+  - **Peak Specular Guard** & clean **Whites** separation (zero bleed onto portrait skin midtones).
+  - **Filmic Black-Toe Anchor** & **True Linear Black-Point Pivot** for punchy blacks or filmic matte lift.
+- **Low-Light RAW Processing:** Subject-targeted low-light exposure lift, neutral-toe Camera Match curve, and Lightroom-style natural **Auto ISO Chroma Noise Reduction** (`ISO >= 800`).
+- **Precision Tone Curve Editor:** Pixel-exact `getScreenCTM()` cursor mapping, Pointer Capture (drag smoothly to `0` or `255` without dropping), neighbor clamping, free endpoint fade/clipping, live `In / Out (0–255)` HUD, and Right-click / Double-click point removal.
+- **16-bit ICC Color Management:** Analytical 16-bit conversion for **ProPhoto RGB / ROMM RGB**, **Adobe RGB (1998)**, and **Display P3** into sRGB (with LittleCMS fallback for custom ICC profiles).
+- **Capture One-Style Detail & Film Lab:** Halo-suppressed Sharpening, Structure, Clarity, Texture, 6 Film Grain styles (including Color Negative dye-cloud grain), Filmic 3-Way Color Grading, Point Color, Camera Calibration, and Optical Glow / Halation / Lens Flare.
+
+### Lightroom Classic 1:1 Progressive Zoom (Develop & Library Loupe)
+- Zooming in (`>= 75%` of proxy) automatically upgrades from the fast `2048px` Fit proxy to **Full-Sensor 1:1 resolution** (up to `6144px` / GPU `MAX_TEXTURE_SIZE`) with a seamless **Zero-Jump** swap.
+- Displays subtle **`Loading 1:1...`** → **`1:1 HD · W×H`** HUD badge in both Develop (16-bit WebGL2) and Library Loupe (fast camera embedded JPEG / full-RAW decode).
+- Dedicated 2-item RAM-safe 1:1 cache keeps Filmstrip browsing instant without writing 150MB `.npy` files to disk.
+
+### Pro Brush & Local Masking
+- 60fps aspect-correct cached brush rasterizer with **Flow**, **Density**, **Edge-Aware Auto-Mask**, Dual-Ring Cursor (`[ / ]` size, `Shift + [ / ]` feather, `Shift + Click` straight lines), and Undo Stroke.
+- **Intersect Luminance & Color Range Mask** with Eyedropper, AI Subject / Sky / Background / Face masks, 13 local sliders (including Capture One 4-Zone HDR `Highlights / Shadows / Whites / Blacks`, `Clarity`, `Texture`, `Sharpness`), plus Duplicate & Rename layers.
+
+### Lightroom Classic Workflow, Multi-Select & Auto Sync (ON/OFF)
+- **Pro Multi-Select:** `Ctrl+A` (preserves active Primary photo), `Ctrl+D`, `Shift+Click` range select, `Ctrl+Click` toggle, Marquee Drag-Box, top-left card checkboxes, **Primary ("Most Selected") preservation** on click like Capture One & Lightroom, Batch Culling (`0–5`, `6–9`, `P / X / U`), and Floating Multi-Select Action Bar.
+- **Auto Sync (ON/OFF) & Synchronize Settings:** Diff-based real-time Auto Sync (`Ctrl+Alt+Shift+A`) in Develop's bottom-right sticky footer with active safety banner (syncs only changed properties without overwriting independent WB/Crop/Local Masks), plus 19-module **Synchronize Settings** dialog (`Ctrl+Shift+S`).
+- **3-State Info Overlay (`I`):** Cycles `Off → Info 1 → Info 2 → Off` in Library Loupe & Develop.
+- **Edit Status Badges (`±`, Crop, Mask/AI):** Compact bottom-right indicators on Library Grid (click to jump directly to Develop) and Filmstrip with hover edit summary.
+- **System-Wide Keyboard Shortcuts (100% EN + TH Ready):** Physical key (`e.code`) mapping works regardless of active OS keyboard layout (`?` or `F1` to open reference modal).
+- **Pro Reference View (`C` / `Ref`), Session Persistence, & Right-Click Context Menu.**
+
+### Backdrop Mode (SiKram-Class Event Photo Booth & Instant Print)
+- Multi-Event Profiles with automatic **Landscape / Portrait PNG overlay** framing and live preview.
+- **Direct Windows Silent Printing**, Hot Folder export, and 1-click Reprint.
+- **Immich Shared Album** auto-upload with **Offline QR Code** generation and **Fullscreen Live Guest Display (`/backdrop-display`)** with Frosted-Glass QR Card.
+- **Photo Lab Moderation Queue** (`Auto` / `Manual`), **Fast Sync Watched Folder**, and **Beauty AI Quick Retouch**.
+
+### Capture One-Style Hybrid USB & WiFi Live Tethering Studio
+- **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB Guard**, **Direct USB WPD/MTP Pull**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
+- Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
+
+### Instant Import, Smart Auto-RAM Export & Auto-Updater
+- **Instant `Add` Import & Background Preview Queue:** Single-open RAW thumbnail + C++ `cv2.imwrite` import with background 16-bit preview generation that auto-pauses during Batch Export.
+- **Pro Batch Export Studio v2:** Smart Auto-RAM concurrency, single-pass multi-recipe export, Same Folder as Original, live WYSIWYG preview, watermarks, and KB file-size limiter.
+- **Built-in Auto-Update Checker & 1-Click Installer:** Offline-safe silent startup check via GitHub Releases (+ Tags fallback), Top Bar update pill, Release Notes modal, live `.exe` download progress bar, and Settings → About update controls.
+
+### Local GPU AI Studio (DirectML / CUDA / CPU)
+- Face Parsing + Full-Body Skin Extension + Frequency Separation Skin/Blemish Retouching.
+- 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
+- AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
+
+---
+
+## Essential Keyboard Shortcuts (EN & TH Layout Ready)
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Alt + 1 / 2 / 3 / 4` | Switch Mode: Library / Develop / Print & Social / Backdrop |
+| `G` / `E` / `D` | Library Grid / Loupe / Develop |
+| `I` | Cycle 3-State Info Overlay (`Off → Info 1 → Info 2`) |
+| `0–5` · `6–9` · `P / X / U` | Batch Star Rating · Color Label · Pick / Reject / Unflag |
+| `Ctrl + A` / `Ctrl + D` | Select All (preserves Primary photo) / Deselect |
+| `Ctrl + Alt + Shift + A` | Toggle **Auto Sync ON / OFF** |
+| `Ctrl + Shift + S` | Open **Synchronize Settings** Dialog (19 modules) |
+| `Ctrl + Shift + C` / `V` | Copy / Paste Develop Settings |
+| `Z` / `Wheel` / `Ctrl+0` / `Ctrl+1` | Cursor-Anchored 1:1 Progressive Zoom / Fit / 100% |
+| `R` / `Q` / `M` / `W` | Crop / Spot Heal / Local Masking / WB Eyedropper |
+| `[ / ]` · `Shift + [ / ]` | Brush Size · Brush Feather |
+| `\` / `Y` / `C` / `J` | Before-After / Side-by-Side / Reference View / Clipping |
+| `?` or `F1` | Open Full Keyboard Shortcuts Reference |
+
+---
 
 ## Architecture
 
 - **`apps/desktop/`** — React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
-- **`backend/`** — Python 3.12 FastAPI local worker, SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, and parallel Batch Export queue
+- **`backend/`** — Python 3.12 FastAPI local worker, SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
 - **`installer/`** — PyInstaller standalone packager (`amezi_lumina.spec`) and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
+
+---
 
 ## Quick Start (Development)
 
@@ -49,7 +105,7 @@ npm run dev
 
 ### 3. Tests & Verification
 ```powershell
-# Backend test suite
+# Backend test suite (70 unit & integration tests)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 
