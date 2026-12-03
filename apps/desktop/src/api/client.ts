@@ -40,7 +40,15 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-type Proxy16Result = { width: number; height: number; data: Uint16Array; isLinear: boolean };
+type Proxy16Result = {
+  width: number;
+  height: number;
+  data: Uint16Array;
+  isLinear: boolean;
+  channels: 3 | 4;
+  cameraWbKelvin: number | null;
+  cameraWbTint: number | null;
+};
 
 const _PROXY16_MAX_ENTRIES = 8;
 const _DECODED_IMG_MAX_ENTRIES = 16;
@@ -76,7 +84,8 @@ export const studioApi = {
     vcId: string,
     maxEdge = 1600,
     profile?: string,
-    amount?: number
+    amount?: number,
+    signal?: AbortSignal
   ): Promise<Proxy16Result> => {
     const key = _proxy16Key(vcId, maxEdge, profile, amount);
     const hit = _proxy16Cache.get(key);
@@ -86,20 +95,43 @@ export const studioApi = {
       _proxy16Cache.set(key, hit);
       return hit;
     }
-    const inflight = _proxy16Inflight.get(key);
-    if (inflight) return inflight;
+    // Only deduplicate non-abortable shared requests
+    if (!signal) {
+      const inflight = _proxy16Inflight.get(key);
+      if (inflight) return inflight;
+    }
 
     const promise = (async () => {
-      const q = new URLSearchParams({ maxEdge: String(maxEdge) });
+      const q = new URLSearchParams({ maxEdge: String(maxEdge), format: "rgb16", v: "wb2" });
       if (profile) q.set("profile", profile);
       if (amount !== undefined) q.set("amount", String(amount));
-      const res = await fetch(`${API_BASE}/api/media/${vcId}/proxy16?${q.toString()}`);
+      const res = await fetch(`${API_BASE}/api/media/${vcId}/proxy16?${q.toString()}`, {
+        signal,
+      });
       if (!res.ok) throw new Error(`Proxy16 failed (${res.status})`);
       const width = Number(res.headers.get("X-Image-Width") ?? 0);
       const height = Number(res.headers.get("X-Image-Height") ?? 0);
       const isLinear = (res.headers.get("X-Color-Encoding") ?? "srgb") === "linear";
+      const chHeader = Number(res.headers.get("X-Channels") ?? 0);
+      const wbKRaw = res.headers.get("X-Camera-Wb-Kelvin");
+      const wbTRaw = res.headers.get("X-Camera-Wb-Tint");
+      const cameraWbKelvin = wbKRaw !== null && Number.isFinite(Number(wbKRaw)) ? Number(wbKRaw) : null;
+      const cameraWbTint = wbTRaw !== null && Number.isFinite(Number(wbTRaw)) ? Number(wbTRaw) : null;
       const buf = await res.arrayBuffer();
-      const result: Proxy16Result = { width, height, data: new Uint16Array(buf), isLinear };
+      const data = new Uint16Array(buf);
+      const channels: 3 | 4 =
+        chHeader === 3 || (width > 0 && height > 0 && data.length === width * height * 3)
+          ? 3
+          : 4;
+      const result: Proxy16Result = {
+        width,
+        height,
+        data,
+        isLinear,
+        channels,
+        cameraWbKelvin,
+        cameraWbTint,
+      };
       // Only cache standard browsing proxies (<=3200px) in multi-photo JS LRU;
       // huge >3200px 1:1 buffers are cached safely in Backend's 2-slot _FULL16_RAM_CACHE.
       if (maxEdge <= 3200) {
@@ -111,11 +143,31 @@ export const studioApi = {
       }
       return result;
     })().finally(() => {
-      _proxy16Inflight.delete(key);
+      if (!signal) _proxy16Inflight.delete(key);
     });
 
-    _proxy16Inflight.set(key, promise);
+    if (!signal) {
+      _proxy16Inflight.set(key, promise);
+    }
     return promise;
+  },
+
+  warm1to1: (
+    vcId: string,
+    maxEdge = 6144,
+    profile?: string,
+    amount?: number,
+    signal?: AbortSignal
+  ): Promise<void> => {
+    const q = new URLSearchParams({ maxEdge: String(maxEdge) });
+    if (profile) q.set("profile", profile);
+    if (amount !== undefined) q.set("amount", String(amount));
+    return fetch(`${API_BASE}/api/media/${vcId}/warm-1to1?${q.toString()}`, {
+      method: "POST",
+      signal,
+    })
+      .then(() => undefined)
+      .catch(() => undefined);
   },
 
   prefetchProxy16: (vcId: string, maxEdge = 1600, profile?: string, amount?: number): void => {

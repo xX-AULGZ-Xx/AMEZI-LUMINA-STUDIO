@@ -13,6 +13,7 @@ from app.core.lens_profiles import resolve_lens_correction_params
 from app.core.recipe import CalibrationSettings, EditRecipe
 from app.core.xmp_lut import apply_3d_lut, parse_cube_lut_full
 from app.pipeline.base import PipelineContext, PipelineStage
+from app.pipeline.white_balance import apply_bradford_wb
 
 # 8 Lightroom HSL hue centers in degrees [0, 360)
 HSL_CENTERS = [
@@ -270,12 +271,7 @@ class ColorToneStage(PipelineStage):
             lin = np.maximum(img, 0.0) if is_linear else np.power(np.clip(img, 0.0, 1.0), 2.2)
 
             if abs(b.temperature) > 1e-4 or abs(b.tint) > 1e-4:
-                temp = b.temperature / 100.0
-                tint = b.tint / 100.0
-                r_gain = float(2.0 ** (temp * 0.45 + tint * 0.16))
-                g_gain = float(2.0 ** (-tint * 0.28))
-                b_gain = float(2.0 ** (-temp * 0.45 + tint * 0.16))
-                lin *= np.array([r_gain, g_gain, b_gain], dtype=np.float32)
+                lin = apply_bradford_wb(lin, b.temperature, b.tint)
 
             if abs(b.exposure) > 1e-4:
                 lin *= float(2.0 ** b.exposure)

@@ -33,6 +33,7 @@ import { ResizeHandle } from "../components/ResizeHandle";
 import { useZoomPan } from "../hooks/useZoomPan";
 import { useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore, type CatalogSortBy } from "../stores/studioStore";
+import { useToastStore } from "../stores/toastStore";
 import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
 import { getRecipeEditStatus } from "../utils/recipeBadges";
 
@@ -583,12 +584,16 @@ export const LibraryView: React.FC = () => {
                           .syncFolder(f.path, false, false)
                           .then(async (res) => {
                             await refreshCatalog();
-                            setPasteNotice(
+                            const msg =
                               res.added > 0
                                 ? `Synced +${res.added} new photo${res.added > 1 ? "s" : ""} from ${f.name}`
-                                : `${f.name} is up to date`
-                            );
-                            setTimeout(() => setPasteNotice(null), 3000);
+                                : `${f.name} is already up to date`;
+                            useToastStore.getState().pushToast({
+                              kind: res.added > 0 ? "success" : "info",
+                              title: "Folder Synced",
+                              message: msg,
+                              sound: true,
+                            });
                           })
                           .finally(() => setSyncingFolder(null));
                       }}

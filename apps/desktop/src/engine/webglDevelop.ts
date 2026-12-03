@@ -9,6 +9,7 @@
  */
 
 import type { CalibrationSettings, EditRecipe, HSLChannels } from "../types/studio";
+import { computeBradfordWbGlMat3 } from "./whiteBalance";
 
 function rotatePrimaryVec(
   base: [number, number, number],
@@ -107,6 +108,7 @@ uniform vec4 u_maskAdjA[8];
 uniform vec4 u_maskAdjB[8];
 uniform vec4 u_maskAdjC[8]; // whites, blacks, clarity, sharpness
 uniform vec4 u_maskAdjD[8]; // texture, 0, 0, 0
+uniform mat3 u_maskWbMat[8]; // Phase 68: Per-mask Bradford LMS WB matrix
 uniform vec4 u_maskRangeA[8]; // mode (0=off,1=luma,2=color), lumaMin, lumaMax, lumaSmooth
 uniform vec4 u_maskRangeB[8]; // colorHue (0..360), colorSat, colorTolerance, colorSmooth
 uniform mat3 u_profileMat;
@@ -117,8 +119,7 @@ uniform float u_profileSat;
 uniform float u_profileOffset;
 uniform float u_profileScale;
 uniform float u_profileAmount;
-uniform float u_temp;
-uniform float u_tint;
+uniform mat3 u_wbMat; // Phase 68: Luminance-preserving Bradford LMS WB matrix
 uniform float u_exposure;
 uniform float u_contrast;
 uniform float u_brightness;
@@ -301,7 +302,7 @@ vec2 transformGeoUv(vec2 uvIn) {
 
 // Phase 60: Fast 8-tap radial bilateral illumination sampler (~1.2% radius, sigmaRange=0.14)
 // Preserves crisp edges & local micro-contrast during Capture One Highlights/Shadows recovery.
-float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, vec3 wbExpMult) {
+float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, mat3 wbMat, float expMult) {
   float sumW = 1.0;
   float sumP = centerPLuma;
   const float inv2Sigma2 = 1.0 / (2.0 * 0.14 * 0.14);
@@ -319,7 +320,8 @@ float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, vec3 wbExpMult) {
   for (int i = 0; i < 8; i++) {
     vec2 suv = clamp(uv + offsets[i], vec2(0.001), vec2(0.999));
     vec3 sOrig = texture(u_tex, suv).rgb;
-    vec3 sLin = ((u_isLinear == 1) ? max(sOrig, vec3(0.0)) : pow(clamp(sOrig, 0.0, 1.0), vec3(2.2))) * wbExpMult;
+    vec3 sLin = (u_isLinear == 1) ? max(sOrig, vec3(0.0)) : pow(clamp(sOrig, 0.0, 1.0), vec3(2.2));
+    sLin = max(wbMat * sLin, vec3(0.0)) * expMult;
     float sY = max(dot(sLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
     float sP = sY / (sY + 0.5);
     float diff = sP - centerPLuma;
@@ -353,15 +355,9 @@ void main() {
   // Exposure / Highlights recovers genuine sensor highlight detail instead of flat grey!
   vec3 lin = (u_isLinear == 1) ? max(orig, vec3(0.0)) : pow(clamp(orig, 0.0, 1.0), vec3(2.2));
 
-  float t = u_temp / 100.0;
-  float ti = u_tint / 100.0;
-  vec3 wbMult = vec3(
-    pow(2.0, t * 0.45 + ti * 0.16),
-    pow(2.0, -ti * 0.28),
-    pow(2.0, -t * 0.45 + ti * 0.16)
-  );
-  vec3 wbExpMult = wbMult * pow(2.0, u_exposure);
-  lin *= wbExpMult;
+  // Phase 68: Luminance-Preserving Bradford LMS White Balance + Linear Exposure
+  float expMult = pow(2.0, u_exposure);
+  lin = max(u_wbMat * lin, vec3(0.0)) * expMult;
 
   // Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
   if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001 || abs(u_whites) > 0.001 || abs(u_blacks) > 0.001) {
@@ -369,7 +365,7 @@ void main() {
     float pLuma = linLuma / (linLuma + 0.5);
     float pBase = pLuma;
     if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001) {
-      pBase = sampleEdgeAwareBaseLuma(geoUv, pLuma, wbExpMult);
+      pBase = sampleEdgeAwareBaseLuma(geoUv, pLuma, u_wbMat, expMult);
     }
     float pGuide = mix(pLuma, pBase, 0.72);
     float detail = pLuma - pBase;
@@ -734,13 +730,9 @@ void main() {
         abs(adjC.y) > 0.0005
       ) {
         vec3 mlin = pow(clamp(mc, 0.0, 1.0), vec3(2.2));
-        float mt = adjB.x / 100.0;
-        float mti = adjB.y / 100.0;
-        mlin *= vec3(
-          pow(2.0, mt * 0.40 + mti * 0.14),
-          pow(2.0, -mti * 0.24),
-          pow(2.0, -mt * 0.40 + mti * 0.14)
-        );
+        if (abs(adjB.x) > 0.0005 || abs(adjB.y) > 0.0005) {
+          mlin = max(u_maskWbMat[i] * mlin, vec3(0.0));
+        }
         mlin *= pow(2.0, adjA.x);
         if (abs(adjA.z) > 0.0005 || abs(adjA.w) > 0.0005 || abs(adjC.x) > 0.0005 || abs(adjC.y) > 0.0005) {
           // Phase 60: Capture One Pro 4-Zone HDR in Local Masks (100% parity with local_masks.py)
@@ -1340,6 +1332,7 @@ export class WebGLDevelopEngine {
   private maskAdjDBuf = new Float32Array(32);
   private maskRangeABuf = new Float32Array(32);
   private maskRangeBBuf = new Float32Array(32);
+  private maskWbMatBuf = new Float32Array(8 * 9);
   private pcSrcBuf = new Float32Array(16);
   private pcShiftBuf = new Float32Array(16);
   private pcVisIdx = -1;
@@ -1807,11 +1800,13 @@ export class WebGLDevelopEngine {
     width: number,
     height: number,
     isLinear = false,
-    isOriginal = true
+    isOriginal = true,
+    channels: 3 | 4 = 4
   ): void {
-    if (width <= 0 || height <= 0 || data.length !== width * height * 4) {
+    const ch = channels === 3 ? 3 : 4;
+    if (width <= 0 || height <= 0 || data.length !== width * height * ch) {
       throw new Error(
-        `Invalid RGBA16F buffer: ${width}x${height}, got ${data.length} uint16s`
+        `Invalid ${ch === 3 ? "RGB16F" : "RGBA16F"} buffer: ${width}x${height}, got ${data.length} uint16s`
       );
     }
     const gl = this.gl;
@@ -1821,17 +1816,17 @@ export class WebGLDevelopEngine {
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
-      gl.RGBA16F,
+      ch === 3 ? gl.RGB16F : gl.RGBA16F,
       width,
       height,
       0,
-      gl.RGBA,
+      ch === 3 ? gl.RGB : gl.RGBA,
       gl.HALF_FLOAT,
       data
     );
     const err = gl.getError();
     if (err !== gl.NO_ERROR) {
-      throw new Error(`WebGL2 RGBA16F texImage2D error: 0x${err.toString(16)}`);
+      throw new Error(`WebGL2 ${ch === 3 ? "RGB16F" : "RGBA16F"} texImage2D error: 0x${err.toString(16)}`);
     }
     this.is16Bit = true;
     this.isLinear = isLinear;
@@ -1873,6 +1868,32 @@ export class WebGLDevelopEngine {
     const px = new Uint8Array(4);
     gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
     return [px[0] / 255, px[1] / 255, px[2] / 255];
+  }
+
+  samplePatch5x5(nx: number, ny: number): [number, number, number] {
+    const gl = this.gl;
+    const w = gl.canvas.width;
+    const h = gl.canvas.height;
+    if (w <= 0 || h <= 0) return [0.5, 0.5, 0.5];
+    const cx = Math.max(0, Math.min(w - 1, Math.round(nx * w)));
+    const cy = Math.max(0, Math.min(h - 1, Math.round((1 - ny) * h)));
+    const x0 = Math.max(0, cx - 2);
+    const y0 = Math.max(0, cy - 2);
+    const pw = Math.min(5, w - x0);
+    const ph = Math.min(5, h - y0);
+    const px = new Uint8Array(pw * ph * 4);
+    gl.readPixels(x0, y0, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    const count = pw * ph;
+    for (let i = 0; i < count; i++) {
+      rSum += px[i * 4 + 0];
+      gSum += px[i * 4 + 1];
+      bSum += px[i * 4 + 2];
+    }
+    const denom = Math.max(1, count * 255);
+    return [rSum / denom, gSum / denom, bSum / denom];
   }
 
   render(
@@ -1917,6 +1938,12 @@ export class WebGLDevelopEngine {
     this.maskAdjDBuf.fill(0);
     this.maskRangeABuf.fill(0);
     this.maskRangeBBuf.fill(0);
+    this.maskWbMatBuf.fill(0);
+    for (let i = 0; i < 8; i++) {
+      this.maskWbMatBuf[i * 9 + 0] = 1;
+      this.maskWbMatBuf[i * 9 + 4] = 1;
+      this.maskWbMatBuf[i * 9 + 8] = 1;
+    }
     for (let i = 0; i < masks.length; i++) {
       const m = masks[i];
       if (!m.enabled) continue;
@@ -1927,6 +1954,12 @@ export class WebGLDevelopEngine {
       this.maskAdjABuf[i * 4 + 3] = adj.shadows ?? 0;
       this.maskAdjBBuf[i * 4 + 0] = adj.temperature ?? 0;
       this.maskAdjBBuf[i * 4 + 1] = adj.tint ?? 0;
+      if (Math.abs(adj.temperature ?? 0) > 1e-4 || Math.abs(adj.tint ?? 0) > 1e-4) {
+        this.maskWbMatBuf.set(
+          computeBradfordWbGlMat3(adj.temperature ?? 0, adj.tint ?? 0),
+          i * 9
+        );
+      }
       this.maskAdjBBuf[i * 4 + 2] = adj.saturation ?? 0;
       this.maskAdjBBuf[i * 4 + 3] = adj.dehaze ?? 0;
       this.maskAdjCBuf[i * 4 + 0] = adj.whites ?? 0;
@@ -1974,6 +2007,7 @@ export class WebGLDevelopEngine {
     gl.uniform4fv(u("u_maskAdjD"), this.maskAdjDBuf);
     gl.uniform4fv(u("u_maskRangeA"), this.maskRangeABuf);
     gl.uniform4fv(u("u_maskRangeB"), this.maskRangeBBuf);
+    gl.uniformMatrix3fv(u("u_maskWbMat"), false, this.maskWbMatBuf);
     gl.uniform1i(u("u_isLinear"), (this.hasAiTexture ? this.isLinear : this.origIsLinear) ? 1 : 0);
     gl.uniform1i(u("u_origIsLinear"), this.origIsLinear ? 1 : 0);
     gl.uniform1i(u("u_hasProfileLut"), this.hasProfileLut ? 1 : 0);
@@ -2040,8 +2074,7 @@ export class WebGLDevelopEngine {
     gl.uniform4fv(u("u_pcSrc"), this.pcSrcBuf);
     gl.uniform4fv(u("u_pcShift"), this.pcShiftBuf);
     gl.uniform1i(u("u_pcVisIdx"), this.pcVisIdx);
-    gl.uniform1f(u("u_temp"), b.temperature);
-    gl.uniform1f(u("u_tint"), b.tint);
+    gl.uniformMatrix3fv(u("u_wbMat"), false, computeBradfordWbGlMat3(b.temperature, b.tint));
     gl.uniform1f(u("u_exposure"), b.exposure);
     gl.uniform1f(u("u_contrast"), b.contrast);
     gl.uniform1f(u("u_brightness"), b.brightness ?? 0);

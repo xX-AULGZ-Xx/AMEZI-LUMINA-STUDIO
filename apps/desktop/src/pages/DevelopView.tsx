@@ -48,6 +48,14 @@ import { computePortraitAutoTone } from "../engine/autoTone";
 import { packMasksToRgba } from "../engine/maskRasterizer";
 import { blendPresetSafely } from "../engine/presetBlend";
 import { WebGLDevelopEngine } from "../engine/webglDevelop";
+import {
+  computeAutoWbFromCanvas,
+  kelvinOffsetBetween,
+  kelvinToTempSlider,
+  offsetToDisplayKelvin,
+  solveWbFromSrgbSample,
+  tempSliderToKelvin,
+} from "../engine/whiteBalance";
 import { useZoomPan } from "../hooks/useZoomPan";
 import { useHistoryStore } from "../stores/historyStore";
 import { useLayoutStore } from "../stores/layoutStore";
@@ -210,12 +218,14 @@ const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
   );
 };
 
-const WB_PRESETS: Record<RawSettings["wbPreset"], { temp: number; tint: number } | null> = {
-  as_shot: { temp: 0, tint: 0 },
-  daylight: { temp: 8, tint: 2 },
-  cloudy: { temp: 22, tint: 5 },
-  tungsten: { temp: -35, tint: -4 },
-  fluorescent: { temp: -12, tint: 18 },
+const WB_PRESETS: Record<RawSettings["wbPreset"], { kelvin: number; tint: number } | null> = {
+  as_shot: { kelvin: 0, tint: 0 },
+  daylight: { kelvin: 5500, tint: 2 },
+  cloudy: { kelvin: 6500, tint: 5 },
+  shade: { kelvin: 7500, tint: 6 },
+  tungsten: { kelvin: 3200, tint: -2 },
+  fluorescent: { kelvin: 3800, tint: 20 },
+  flash: { kelvin: 5500, tint: 4 },
   custom: null,
 };
 
@@ -272,6 +282,9 @@ export const DevelopView: React.FC = () => {
   } = useStudioStore();
 
   const activeItem = items.find((i) => i.id === activeId) ?? null;
+  const isActiveRaw = Boolean(activeItem && RAW_EXT_RE.test(activeItem.fileName));
+  const [cameraWb, setCameraWb] = useState<{ kelvin: number; tint: number } | null>(null);
+  const effectiveRawWb = isActiveRaw ? (cameraWb ?? { kelvin: 5500, tint: 0 }) : null;
   const recipe: EditRecipe = activeItem?.recipe ?? defaultRecipe();
   const rawSettings: RawSettings = {
     ...defaultRawSettings(),
@@ -550,6 +563,7 @@ export const DevelopView: React.FC = () => {
   const autoRawCaptureSharpening = studioSettings.autoRawCaptureSharpening ?? true;
   const hdZoomLoadedRef = useRef<string | null>(null);
   const [hdZoomStatus, setHdZoomStatus] = useState<"idle" | "loading" | "ready">("idle");
+  const [loadedFitKey, setLoadedFitKey] = useState<string | null>(null);
 
   useEffect(() => {
     engineRef.current?.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
@@ -1323,6 +1337,7 @@ export const DevelopView: React.FC = () => {
     };
 
     const isRaw = RAW_EXT_RE.test(activeItem.fileName);
+    setCameraWb(null);
     if (!isRaw) {
       setRawLoading(false);
       setHdrFallbackReason(null);
@@ -1352,6 +1367,9 @@ export const DevelopView: React.FC = () => {
     // Phase 31 & 34: Progressive 2-Stage RAW Display (default 2048px crisp Fit preview)
     hdZoomLoadedRef.current = null;
     setHdZoomStatus("idle");
+    setLoadedFitKey(null);
+    sourceSizeRef.current = { width: 0, height: 0 };
+    const fitKey = `${activeItem.id}:${rawDecodeRev}`;
     const targetEdge = previewMaxEdge || 2048;
     const alreadyInRam = studioApi.hasCachedProxy16(
       activeItem.id,
@@ -1366,17 +1384,23 @@ export const DevelopView: React.FC = () => {
     setRawLoading(!alreadyInRam);
     studioApi
       .fetchProxy16(activeItem.id, targetEdge, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
-      .then(({ width, height, data, isLinear }) => {
+      .then(({ width, height, data, isLinear, channels, cameraWbKelvin, cameraWbTint }) => {
         if (cancelled || !canvasRef.current || !engineRef.current) return;
         loaded16Bit = true;
+        setCameraWb(
+          cameraWbKelvin !== null
+            ? { kelvin: cameraWbKelvin, tint: cameraWbTint ?? 0 }
+            : null
+        );
         sourceSizeRef.current = { width, height };
         canvasRef.current.width = width;
         canvasRef.current.height = height;
         setContentSize({ width, height });
         engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
-        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true);
+        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true, channels);
         setIs16BitActive(true);
         setHdrFallbackReason(null);
+        setLoadedFitKey(fitKey);
         renderViewport(getLatestRecipe());
       })
       .catch((err) => {
@@ -1396,12 +1420,43 @@ export const DevelopView: React.FC = () => {
     };
   }, [activeItem?.id, rawDecodeRev, previewMaxEdge]);
 
-  // Phase 64: Lightroom Classic 1:1 Progressive Zoom — when zooming in (>= 75% of proxy),
-  // seamlessly upgrade to Full-Sensor 1:1 16-bit texture (capped safely by GPU MAX_TEXTURE_SIZE & 6144px)
-  // with zero visual jump and "Loading 1:1..." -> "1:1 HD" HUD badge.
+  // Phase 67: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
+  // warm _FULL16_RAM_CACHE on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
+  const expectedFitKey = activeItem ? `${activeItem.id}:${rawDecodeRev}` : null;
+  const wants1to1 = zoomPan.zoom !== "fit" && zoomPan.effectiveScale >= 0.75;
+
   useEffect(() => {
-    if (!activeItem || !is16BitActive || aiBuffer16) return;
-    if (zoomPan.zoom === "fit" || zoomPan.effectiveScale < 0.75) return;
+    if (!activeItem || !is16BitActive || aiBuffer16 || loadedFitKey !== expectedFitKey) return;
+    const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
+    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
+    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 6144;
+    const target1to1 = Math.min(origLong > 0 ? origLong : 6144, gpuCap, 6144);
+    if (curLong >= target1to1 - 32 || target1to1 <= 3200) return;
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
+      void studioApi.warm1to1(
+        activeItem.id,
+        target1to1,
+        rawSettings.profile,
+        rawSettings.profileAmount ?? 1.0,
+        controller.signal
+      );
+    }, 400);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeItem?.id, activeItem?.width, activeItem?.height, is16BitActive, aiBuffer16, loadedFitKey, expectedFitKey]);
+
+  // Phase 64 + Phase 67: Lightroom Classic Ultra-Fast 1:1 Progressive Zoom —
+  // Triggered on boolean `wants1to1` so continuous wheel zooming (75% -> 120% -> 200%) NEVER aborts
+  // an in-flight 1:1 load, and cleanup always unlocks hdZoomLoadedRef if aborted before completion.
+  useEffect(() => {
+    if (!activeItem || !is16BitActive || aiBuffer16 || loadedFitKey !== expectedFitKey) return;
+    if (!wants1to1) return;
     const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
     const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
     const gpuCap = engineRef.current?.getMaxTextureSize() ?? 6144;
@@ -1414,44 +1469,56 @@ export const DevelopView: React.FC = () => {
     if (hdZoomLoadedRef.current === zoomKey) return;
 
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      hdZoomLoadedRef.current = zoomKey;
-      setHdZoomStatus("loading");
-      const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
-      studioApi
-        .fetchProxy16(activeItem.id, target1to1, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
-        .then(({ width, height, data, isLinear }) => {
-          if (cancelled || !canvasRef.current || !engineRef.current) return;
-          sourceSizeRef.current = { width, height };
-          canvasRef.current.width = width;
-          canvasRef.current.height = height;
-          setContentSize({ width, height });
-          engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
-          engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true);
-          renderViewport(getLatestRecipe());
-          setHdZoomStatus("ready");
-        })
-        .catch(() => {
-          if (!cancelled) {
-            hdZoomLoadedRef.current = null;
-            setHdZoomStatus("idle");
-          }
-        });
-    }, 160);
+    let completed = false;
+    const controller = new AbortController();
+
+    hdZoomLoadedRef.current = zoomKey;
+    setHdZoomStatus("loading");
+    const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
+    studioApi
+      .fetchProxy16(
+        activeItem.id,
+        target1to1,
+        rawSettings.profile,
+        rawSettings.profileAmount ?? 1.0,
+        controller.signal
+      )
+      .then(({ width, height, data, isLinear, channels }) => {
+        if (cancelled || !canvasRef.current || !engineRef.current) return;
+        completed = true;
+        sourceSizeRef.current = { width, height };
+        canvasRef.current.width = width;
+        canvasRef.current.height = height;
+        setContentSize({ width, height });
+        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true, channels);
+        renderViewport(getLatestRecipe());
+        setHdZoomStatus("ready");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          hdZoomLoadedRef.current = null;
+          setHdZoomStatus("idle");
+        }
+      });
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      controller.abort();
+      if (!completed && hdZoomLoadedRef.current === zoomKey) {
+        hdZoomLoadedRef.current = null;
+        setHdZoomStatus("idle");
+      }
     };
   }, [
     activeItem?.id,
     activeItem?.width,
     activeItem?.height,
-    zoomPan.zoom,
-    zoomPan.effectiveScale,
+    wants1to1,
     is16BitActive,
     aiBuffer16,
+    loadedFitKey,
+    expectedFitKey,
     rawDecodeRev,
     autoRawCaptureSharpening,
   ]);
@@ -1828,6 +1895,31 @@ export const DevelopView: React.FC = () => {
     void updateActiveRecipe(nextRec, true, "Auto Tone");
   };
 
+  const handleAutoWb = () => {
+    const glCanvas = canvasRef.current;
+    if (!glCanvas || glCanvas.width === 0) return;
+    const solved = computeAutoWbFromCanvas(
+      glCanvas,
+      recipe.basic.temperature,
+      recipe.basic.tint
+    );
+    if (!solved) return;
+    const latest = getLatestRecipe();
+    void updateActiveRecipe(
+      {
+        ...latest,
+        raw: { ...rawSettings, wbPreset: "custom" },
+        basic: {
+          ...latest.basic,
+          temperature: Math.round(solved.temperature),
+          tint: Math.round(solved.tint),
+        },
+      },
+      true,
+      "Auto White Balance"
+    );
+  };
+
   const getLatestRecipe = (): EditRecipe => {
     const st = useStudioStore.getState();
     const cur = st.items.find((i) => i.id === st.activeId);
@@ -1929,22 +2021,27 @@ export const DevelopView: React.FC = () => {
       return;
     }
 
-    const avg = (r + g + b) / 3;
+    // Phase 68: 5x5 noise-resistant patch sampling + exact 2D Gauss-Newton inverse Bradford WB solver
+    const patchRgb = engineRef.current.samplePatch5x5(nx, ny);
+    const avg = (patchRgb[0] + patchRgb[1] + patchRgb[2]) / 3;
     if (avg > 0.02) {
-      // Compute neutralizing temperature (Blue vs Red) and tint (Green vs Magenta) delta
-      const tempDelta = Math.max(-100, Math.min(100, recipe.basic.temperature + (b - r) * 140));
-      const tintDelta = Math.max(-100, Math.min(100, recipe.basic.tint + (g - avg) * 180));
+      const solved = solveWbFromSrgbSample(
+        patchRgb,
+        recipe.basic.temperature,
+        recipe.basic.tint
+      );
       void updateActiveRecipe(
         {
           ...recipe,
           raw: { ...rawSettings, wbPreset: "custom" },
           basic: {
             ...recipe.basic,
-            temperature: Math.round(tempDelta),
-            tint: Math.round(tintDelta),
+            temperature: Math.round(solved.temperature),
+            tint: Math.round(solved.tint),
           },
         },
-        true
+        true,
+        "WB Eyedropper"
       );
     }
     setEyedropperActive(false);
@@ -3935,6 +4032,7 @@ export const DevelopView: React.FC = () => {
                     mode={infoOverlayMode}
                     item={activeItem}
                     recipe={recipe}
+                    cameraWb={cameraWb}
                     zoomLabel={
                       zoomPan.zoom === "fit"
                         ? `Fit (${Math.round(zoomPan.effectiveScale * 100)}%)`
@@ -4306,11 +4404,21 @@ export const DevelopView: React.FC = () => {
                   const preset = e.target.value as RawSettings["wbPreset"];
                   const vals = WB_PRESETS[preset];
                   if (vals) {
+                    const nextTemp =
+                      preset === "as_shot"
+                        ? 0
+                        : Math.round(kelvinOffsetBetween(vals.kelvin, effectiveRawWb?.kelvin ?? 5500));
+                    const nextTint =
+                      preset === "as_shot"
+                        ? 0
+                        : Math.round(
+                            Math.max(-100, Math.min(100, vals.tint - (effectiveRawWb?.tint ?? 0)))
+                          );
                     void updateActiveRecipe(
                       {
                         ...recipe,
                         raw: { ...rawSettings, wbPreset: preset },
-                        basic: { ...recipe.basic, temperature: vals.temp, tint: vals.tint },
+                        basic: { ...recipe.basic, temperature: nextTemp, tint: nextTint },
                       },
                       true
                     );
@@ -4319,11 +4427,15 @@ export const DevelopView: React.FC = () => {
                   }
                 }}
               >
-                <option value="as_shot">As Shot</option>
-                <option value="daylight">Daylight</option>
-                <option value="cloudy">Cloudy</option>
-                <option value="tungsten">Tungsten</option>
-                <option value="fluorescent">Fluorescent</option>
+                <option value="as_shot">
+                  {effectiveRawWb ? `As Shot (${effectiveRawWb.kelvin}K)` : "As Shot"}
+                </option>
+                <option value="daylight">Daylight (5500K)</option>
+                <option value="cloudy">Cloudy (6500K)</option>
+                <option value="shade">Shade (7500K)</option>
+                <option value="tungsten">Tungsten (3200K)</option>
+                <option value="fluorescent">Fluorescent (3800K)</option>
+                <option value="flash">Flash (5500K)</option>
                 <option value="custom">Custom</option>
               </select>
             </div>
@@ -4378,39 +4490,88 @@ export const DevelopView: React.FC = () => {
             defaultOpen={true}
             modified={Object.values(recipe.basic).some((v) => Math.abs(Number(v)) > 1e-4)}
             rightSlot={
-              <button
-                className="btn"
-                style={{ padding: "1px 7px", fontSize: 10, color: "var(--accent)" }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleAutoTone();
-                }}
-                disabled={!activeItem}
-                title="Portrait-Safe 1-Click Auto Tone"
-              >
-                Auto
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                <button
+                  className="btn"
+                  style={{ padding: "1px 6px", fontSize: 10, color: "#93c5fd" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoWb();
+                  }}
+                  disabled={!activeItem}
+                  title="Neutral-Weighted Auto White Balance (Bradford)"
+                >
+                  Auto WB
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "1px 7px", fontSize: 10, color: "var(--accent)" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleAutoTone();
+                  }}
+                  disabled={!activeItem}
+                  title="Portrait-Safe 1-Click Auto Tone"
+                >
+                  Auto
+                </button>
+              </div>
             }
             onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), basic: defaultRecipe().basic }, true)}
           >
             <SliderControl
               label="Temp"
-              value={recipe.basic.temperature}
+              value={
+                effectiveRawWb
+                  ? kelvinToTempSlider(offsetToDisplayKelvin(recipe.basic.temperature, effectiveRawWb.kelvin))
+                  : recipe.basic.temperature
+              }
               min={-100}
               max={100}
+              step={effectiveRawWb ? 0.5 : 1}
+              defaultValue={effectiveRawWb ? kelvinToTempSlider(effectiveRawWb.kelvin) : 0}
               gradientClass="lr-grad-temp"
-              formatValue={(v) => `${Math.round(5500 + v * 35)}K`}
-              onChange={(v) => patchBasic("temperature", v)}
+              formatValue={(v) =>
+                effectiveRawWb
+                  ? `${offsetToDisplayKelvin(recipe.basic.temperature, effectiveRawWb.kelvin)}K`
+                  : v > 0
+                    ? `+${Math.round(v)}`
+                    : `${Math.round(v)}`
+              }
+              onChange={(v) => {
+                if (effectiveRawWb) {
+                  const asShotPos = kelvinToTempSlider(effectiveRawWb.kelvin);
+                  if (Math.abs(v - asShotPos) < 0.25) {
+                    patchBasic("temperature", 0);
+                  } else {
+                    const tgtK = tempSliderToKelvin(v);
+                    patchBasic("temperature", Math.round(kelvinOffsetBetween(tgtK, effectiveRawWb.kelvin)));
+                  }
+                } else {
+                  patchBasic("temperature", v);
+                }
+              }}
               onCommit={commitRecipe}
             />
             <SliderControl
               label="Tint"
-              value={recipe.basic.tint}
-              min={-100}
-              max={100}
+              value={
+                effectiveRawWb
+                  ? Math.max(-150, Math.min(150, effectiveRawWb.tint + recipe.basic.tint))
+                  : recipe.basic.tint
+              }
+              min={effectiveRawWb ? -150 : -100}
+              max={effectiveRawWb ? 150 : 100}
+              defaultValue={effectiveRawWb ? effectiveRawWb.tint : 0}
               gradientClass="lr-grad-tint"
               formatValue={(v) => (v > 0 ? `+${Math.round(v)}` : `${Math.round(v)}`)}
-              onChange={(v) => patchBasic("tint", v)}
+              onChange={(v) => {
+                if (effectiveRawWb) {
+                  patchBasic("tint", Math.round(Math.max(-100, Math.min(100, v - effectiveRawWb.tint))));
+                } else {
+                  patchBasic("tint", v);
+                }
+              }}
               onCommit={commitRecipe}
             />
             <SliderControl

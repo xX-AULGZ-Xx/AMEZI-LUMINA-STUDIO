@@ -3,6 +3,7 @@ import { Sparkles, X, CheckCircle2, SlidersHorizontal } from "lucide-react";
 import { studioApi } from "../api/client";
 import type { CatalogItem } from "../types/studio";
 import { useStudioStore } from "../stores/studioStore";
+import { useToastStore } from "../stores/toastStore";
 
 interface AiBatchMatchModalProps {
   open: boolean;
@@ -78,6 +79,13 @@ export const AiBatchMatchModal: React.FC<AiBatchMatchModalProps> = ({
       });
       setResults(res.summary);
       await refreshCatalog();
+      useToastStore.getState().pushToast({
+        kind: "success",
+        title: "AI Batch Match Complete",
+        message: `Matched ${res.summary.length} photo${res.summary.length === 1 ? "" : "s"} to ${anchorItem.fileName}`,
+        sound: true,
+        osNotify: true,
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {

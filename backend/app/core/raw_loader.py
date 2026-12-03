@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import io
+import json
 import sys
 import threading
 from collections import OrderedDict
@@ -22,6 +23,63 @@ from app.core.camera_profiles import (
     apply_camera_profile,
 )
 from app.core.recipe import RawSettings
+from app.pipeline.white_balance import estimate_kelvin_tint_from_camera_wb
+
+_CAMERA_WB_CACHE: dict[str, tuple[int, int] | None] = {}
+_CAMERA_WB_LOCK = threading.Lock()
+
+
+def extract_camera_as_shot_wb(
+    path: Path,
+    cache_dir: Path | None = None,
+    file_hash: str | None = None,
+) -> tuple[int, int] | None:
+    """Fast header-only extraction of in-camera As-Shot (Kelvin, Tint) for RAW files.
+    Returns None for non-RAW files (JPEG/PNG/etc.). Cached in RAM + tiny disk JSON.
+    """
+    if not is_raw_file(path) or rawpy is None or not path.exists():
+        return None
+    key = file_hash or str(path)
+    with _CAMERA_WB_LOCK:
+        if key in _CAMERA_WB_CACHE:
+            return _CAMERA_WB_CACHE[key]
+
+    disk_path = (cache_dir / f"{file_hash}_cam_wb.json") if (cache_dir and file_hash) else None
+    if disk_path is not None and disk_path.exists():
+        try:
+            data = json.loads(disk_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "kelvin" in data and "tint" in data:
+                res = (int(data["kelvin"]), int(data["tint"]))
+                with _CAMERA_WB_LOCK:
+                    _CAMERA_WB_CACHE[key] = res
+                return res
+        except Exception:
+            pass
+
+    res: tuple[int, int] | None = None
+    try:
+        with rawpy.imread(str(path)) as raw:
+            res = estimate_kelvin_tint_from_camera_wb(
+                list(raw.camera_whitebalance),
+                list(raw.daylight_whitebalance),
+            )
+    except Exception:
+        res = None
+
+    with _CAMERA_WB_LOCK:
+        if len(_CAMERA_WB_CACHE) > 2048:
+            _CAMERA_WB_CACHE.clear()
+        _CAMERA_WB_CACHE[key] = res
+
+    if res is not None and disk_path is not None:
+        try:
+            disk_path.write_text(
+                json.dumps({"kelvin": res[0], "tint": res[1]}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+    return res
 
 try:
     import rawpy
@@ -177,8 +235,21 @@ def _apply_iso_chroma_nr(img_lin: np.ndarray, iso: int | None) -> np.ndarray:
     cb = comp[..., 2] - y
 
     sigma = max(1.2, float(max(h, w)) * 0.0014 * (0.7 + 0.6 * strength))
-    cr_blur = cv2.GaussianBlur(cr, (0, 0), sigmaX=sigma)
-    cb_blur = cv2.GaussianBlur(cb, (0, 0), sigmaX=sigma)
+    # Phase 67: 12x faster chroma blur on >1600px images — Cr/Cb are low-frequency,
+    # so 1/4-res GaussianBlur + bilinear upsample is visually identical while Y stays 100% full-res!
+    if max(h, w) > 1600:
+        sw = max(32, w // 4)
+        sh = max(32, h // 4)
+        s_sigma = max(0.6, sigma * 0.25)
+        cr_small = cv2.resize(cr, (sw, sh), interpolation=cv2.INTER_AREA)
+        cb_small = cv2.resize(cb, (sw, sh), interpolation=cv2.INTER_AREA)
+        cr_small = cv2.GaussianBlur(cr_small, (0, 0), sigmaX=s_sigma)
+        cb_small = cv2.GaussianBlur(cb_small, (0, 0), sigmaX=s_sigma)
+        cr_blur = cv2.resize(cr_small, (w, h), interpolation=cv2.INTER_LINEAR)
+        cb_blur = cv2.resize(cb_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        cr_blur = cv2.GaussianBlur(cr, (0, 0), sigmaX=sigma)
+        cb_blur = cv2.GaussianBlur(cb, (0, 0), sigmaX=sigma)
 
     # Stronger chroma cleaning in dark shadows, gentler in bright skin & colored lights
     t = np.clip((y - 0.18) / 0.50, 0.0, 1.0)
@@ -615,11 +686,11 @@ def ensure_proxy_and_thumbnail(
 
 _PROXY16_CACHE_LOCK = threading.Lock()
 _PROXY16_MAX_ITEMS = 12
-_PROXY16_RAM_CACHE: OrderedDict[tuple[str, int, str], tuple[int, int, bytes, str]] = OrderedDict()
-# Phase 64: Separate 2-item RAM LRU for >3200px 1:1 Zoom buffers so 120-190MB buffers never evict
-# the fast 2048px Filmstrip browsing cache or bloat disk with 150MB .npy files.
+_PROXY16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes, str]] = OrderedDict()
+# Phase 64 + Phase 67: Separate 2-item RAM LRU for >3200px 1:1 Zoom buffers so 120-144MB buffers
+# never evict the fast 2048px Filmstrip browsing cache or bloat disk with 150MB .npy files.
 _FULL16_MAX_ITEMS = 2
-_FULL16_RAM_CACHE: OrderedDict[tuple[str, int, str], tuple[int, int, bytes, str]] = OrderedDict()
+_FULL16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes, str]] = OrderedDict()
 _PROXY16_STATS = {"hits": 0, "misses": 0}
 
 
@@ -743,6 +814,17 @@ def clear_proxy_cache(cache_dir: Path, *, clear_disk: bool = False) -> dict[str,
     return stats
 
 
+def _pack_float16_bytes(img_f32: np.ndarray, channels: int, clip_max: float = 65000.0) -> bytes:
+    """Pack RGB float32 array into contiguous float16 bytes (3-ch RGB16F = 25% smaller & zero 4-ch copy)."""
+    clipped = np.clip(img_f32, 0.0, clip_max)
+    if channels == 3:
+        return np.ascontiguousarray(clipped.astype(np.float16)).tobytes()
+    h, w = img_f32.shape[:2]
+    rgba = np.ones((h, w, 4), dtype=np.float16)
+    rgba[..., :3] = clipped.astype(np.float16)
+    return rgba.tobytes()
+
+
 def load_proxy16_rgba_float16(
     src_path: Path,
     cache_dir: Path,
@@ -750,19 +832,21 @@ def load_proxy16_rgba_float16(
     raw_settings: RawSettings | None = None,
     max_edge: int = 2048,
     force_redecode: bool = False,
+    channels: int = 4,
 ) -> tuple[int, int, bytes, str]:
     """
-    For RAW files: returns TRUE UNCLIPPED Scene-Referred Linear float16 RGBA [0.0 .. 4.0+]
-    cached in RAM LRU (12 items) + disk {file_hash}_linear16.npy so WebGL2 Develop switching is instant!
-    For standard images: returns sRGB float16 RGBA [0.0 .. 1.0].
-    Returns (width, height, rgba_float16_bytes, encoding: "linear" | "srgb").
+    For RAW files: returns TRUE UNCLIPPED Scene-Referred Linear float16 RGB/RGBA [0.0 .. 4.0+]
+    cached in RAM LRU (12 items) + disk {file_hash}_linear16_v3.npy so WebGL2 Develop switching is instant!
+    For standard images: returns sRGB float16 RGB/RGBA [0.0 .. 1.0].
+    Returns (width, height, float16_bytes, encoding: "linear" | "srgb").
     """
+    ch = 3 if int(channels) == 3 else 4
     profile_key = (
         f"{raw_settings.highlightMode}:{int(raw_settings.chromaticAberration)}:{int(raw_settings.hotPixelClean)}"
         if raw_settings is not None
         else "default"
     )
-    cache_key = (file_hash, int(max_edge), profile_key)
+    cache_key = (file_hash, int(max_edge), profile_key, ch)
     is_full_zoom = int(max_edge) > 3200
     target_cache = _FULL16_RAM_CACHE if is_full_zoom else _PROXY16_RAM_CACHE
     target_limit = _FULL16_MAX_ITEMS if is_full_zoom else _PROXY16_MAX_ITEMS
@@ -770,8 +854,19 @@ def load_proxy16_rgba_float16(
     if not force_redecode:
         with _PROXY16_CACHE_LOCK:
             cached = target_cache.get(cache_key)
+            if cached is None and is_full_zoom:
+                # Phase 67: Reuse piggybacked/pre-warmed 1:1 buffer if same photo+profile+channels
+                # and cached resolution already satisfies the requested max_edge!
+                for k, v in list(target_cache.items()):
+                    if k[0] == file_hash and k[2] == profile_key and k[3] == ch:
+                        cw, c_h = v[0], v[1]
+                        if max(cw, c_h) <= int(max_edge) and (k[1] >= int(max_edge) or max(cw, c_h) >= int(max_edge) - 32):
+                            cached = v
+                            target_cache.move_to_end(k)
+                            break
             if cached is not None:
-                target_cache.move_to_end(cache_key)
+                if cache_key in target_cache:
+                    target_cache.move_to_end(cache_key)
                 _PROXY16_STATS["hits"] += 1
                 return cached
             _PROXY16_STATS["misses"] += 1
@@ -787,7 +882,28 @@ def load_proxy16_rgba_float16(
             if max(loaded.shape[:2]) >= int(max_edge) - 8:
                 img_f32 = loaded
         if img_f32 is None:
-            img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
+            # Phase 67 Zero-Double-Decode Piggyback:
+            # Decode at up to 6144px once, store full-res RGB16F into _FULL16_RAM_CACHE, then downsample for Fit!
+            decode_edge = int(max_edge) if is_full_zoom else 6144
+            img_full = load_raw_linear_scene(src_path, max_edge=decode_edge, raw_settings=raw_settings)
+            fh, fw = img_full.shape[:2]
+            if not is_full_zoom and max(fh, fw) > int(max_edge) + 32:
+                full_bytes = _pack_float16_bytes(img_full, 3, clip_max=65000.0)
+                full_key = (file_hash, 6144, profile_key, 3)
+                with _PROXY16_CACHE_LOCK:
+                    _FULL16_RAM_CACHE[full_key] = (fw, fh, full_bytes, "linear")
+                    _FULL16_RAM_CACHE.move_to_end(full_key)
+                    while len(_FULL16_RAM_CACHE) > _FULL16_MAX_ITEMS:
+                        _FULL16_RAM_CACHE.popitem(last=False)
+            img_f32 = img_full
+            if max(fh, fw) > max_edge:
+                scale = max_edge / float(max(fh, fw))
+                interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
+                img_f32 = cv2.resize(
+                    img_full,
+                    (max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))),
+                    interpolation=interp,
+                )
             if not is_full_zoom:
                 np.save(lin_cache, img_f32.astype(np.float16))
         h, w = img_f32.shape[:2]
@@ -800,9 +916,7 @@ def load_proxy16_rgba_float16(
                 interpolation=interp,
             )
             h, w = img_f32.shape[:2]
-        rgba = np.ones((h, w, 4), dtype=np.float16)
-        rgba[..., :3] = np.clip(img_f32, 0.0, 65000.0).astype(np.float16)
-        result = (w, h, rgba.tobytes(), "linear")
+        result = (w, h, _pack_float16_bytes(img_f32, ch, clip_max=65000.0), "linear")
     else:
         # Phase 31: Load directly from source file (or cached proxy8) without bloated 16-bit PNGs
         load_src = src_path if src_path.exists() else (cache_dir / f"{file_hash}_proxy8.jpg")
@@ -811,9 +925,7 @@ def load_proxy16_rgba_float16(
             load_src = proxy_p
         img_f32 = load_image_float32(load_src, max_edge=max_edge)
         h, w = img_f32.shape[:2]
-        rgba = np.ones((h, w, 4), dtype=np.float16)
-        rgba[..., :3] = img_f32.astype(np.float16)
-        result = (w, h, rgba.tobytes(), "srgb")
+        result = (w, h, _pack_float16_bytes(img_f32, ch, clip_max=1.0), "srgb")
 
     with _PROXY16_CACHE_LOCK:
         target_cache[cache_key] = result
@@ -822,3 +934,22 @@ def load_proxy16_rgba_float16(
             target_cache.popitem(last=False)
 
     return result
+
+
+def warm_full_proxy16(
+    src_path: Path,
+    cache_dir: Path,
+    file_hash: str,
+    raw_settings: RawSettings | None = None,
+    max_edge: int = 6144,
+) -> tuple[int, int]:
+    """Phase 67: Silently pre-warm the 1:1 RGB16F buffer in backend RAM (zero HTTP transfer until zoom)."""
+    w, h, _, _ = load_proxy16_rgba_float16(
+        src_path,
+        cache_dir,
+        file_hash,
+        raw_settings=raw_settings,
+        max_edge=max(3201, int(max_edge)),
+        channels=3,
+    )
+    return w, h

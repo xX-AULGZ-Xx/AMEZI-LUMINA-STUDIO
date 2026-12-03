@@ -6,10 +6,12 @@ import { ShortcutsModal } from "./components/ShortcutsModal";
 import { SyncSettingsModal } from "./components/SyncSettingsModal";
 import { TetherHudBar } from "./components/TetherHudBar";
 import { TetherModal } from "./components/TetherModal";
+import { ToastContainer } from "./components/ToastContainer";
 import { UpdateModal } from "./components/UpdateModal";
 import { LibraryView } from "./pages/LibraryView";
 import { useLayoutStore } from "./stores/layoutStore";
 import { useStudioStore } from "./stores/studioStore";
+import { requestOsNotificationPermission, useToastStore } from "./stores/toastStore";
 import type { TetherStatus } from "./types/studio";
 import { getPhysicalKey, isEditableTarget } from "./utils/shortcuts";
 
@@ -128,6 +130,8 @@ export const App: React.FC = () => {
     }
   });
   const updateCheckedStartupRef = useRef(false);
+  const notifiedImportJobRef = useRef<string | null>(null);
+  const notifiedExportJobRef = useRef<string | null>(null);
   const { toggleSidePanels, toggleFilmstrip } = useLayoutStore();
   const {
     mode,
@@ -142,6 +146,7 @@ export const App: React.FC = () => {
     setExportModalOpen,
     setImportModalOpen,
     setImportJob,
+    setActiveJob,
     refreshCatalog,
     activeId,
     setActiveId,
@@ -361,6 +366,9 @@ export const App: React.FC = () => {
       .catch(() => {});
     const ws = studioApi.connectImportSocket((state) => {
       setImportJob(state);
+      if (state.status === "running") {
+        requestOsNotificationPermission();
+      }
       if (
         state.status === "completed" ||
         state.status === "completed_with_errors" ||
@@ -370,6 +378,58 @@ export const App: React.FC = () => {
       }
       if (state.status === "completed" || state.status === "completed_with_errors") {
         studioApi.getPreviewQueueStatus().then(setPreviewQueue).catch(() => {});
+        if (state.jobId && notifiedImportJobRef.current !== state.jobId) {
+          notifiedImportJobRef.current = state.jobId;
+          const parts: string[] = [
+            `${state.importedCount} photo${state.importedCount === 1 ? "" : "s"} imported`,
+          ];
+          if (state.skippedDuplicates > 0) {
+            parts.push(`${state.skippedDuplicates} skipped`);
+          }
+          if (state.errors.length > 0) {
+            parts.push(`${state.errors.length} failed`);
+          }
+          useToastStore.getState().pushToast({
+            kind: state.errors.length > 0 ? "warning" : "success",
+            title: state.errors.length > 0 ? "Import Completed with Warnings" : "Import Complete",
+            message: parts.join(" · "),
+            sound: true,
+            osNotify: true,
+          });
+        }
+      }
+    });
+
+    // Global Export WebSocket listener so Export completion toasts fire even if modal was closed
+    const exportWs = studioApi.connectJobSocket((job) => {
+      setActiveJob(job);
+      if (job.status === "running") {
+        requestOsNotificationPermission();
+      }
+      if (
+        job.jobId &&
+        job.status.startsWith("completed") &&
+        notifiedExportJobRef.current !== job.jobId
+      ) {
+        notifiedExportJobRef.current = job.jobId;
+        const okCount = job.outputs?.length ?? 0;
+        const errCount = job.errors?.length ?? 0;
+        const firstOut = job.outputs?.[0] ?? "";
+        const outDir = firstOut
+          ? firstOut.replace(/[\\/][^\\/]+$/, "")
+          : "";
+        useToastStore.getState().pushToast({
+          kind: errCount > 0 ? "warning" : "success",
+          title: errCount > 0 ? "Export Completed with Warnings" : "Export Complete",
+          message:
+            errCount > 0
+              ? `Exported ${okCount} file${okCount === 1 ? "" : "s"} · ${errCount} error${errCount === 1 ? "" : "s"}`
+              : `Successfully exported ${okCount} file${okCount === 1 ? "" : "s"}`,
+          actionLabel: outDir ? "Open Folder" : undefined,
+          onAction: outDir ? () => void studioApi.openExportFolder(outDir) : undefined,
+          sound: true,
+          osNotify: true,
+        });
       }
     });
 
@@ -393,9 +453,10 @@ export const App: React.FC = () => {
 
     return () => {
       ws.close();
+      exportWs.close();
       tetherWs.close();
     };
-  }, [backendStatus, setImportJob, refreshCatalog, setStudioSettings, setActiveId]);
+  }, [backendStatus, setImportJob, setActiveJob, refreshCatalog, setStudioSettings, setActiveId]);
 
   // Sync currently selected photo to backend when Next Capture = "Copy from Active Photo"
   useEffect(() => {
@@ -733,6 +794,7 @@ export const App: React.FC = () => {
         }}
         onClose={() => setTetherModalOpen(false)}
       />
+      <ToastContainer />
     </div>
   );
 };

@@ -7,6 +7,7 @@ import {
 } from "../engine/recipeClipboard";
 import { loadStudioSession, saveStudioSessionPatch } from "../utils/sessionStorage";
 import { useHistoryStore } from "./historyStore";
+import { useToastStore } from "./toastStore";
 import {
   defaultRecipe,
   type BatchJobState,
@@ -355,6 +356,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       history.pushStep(vid, rec, "Synchronize Settings");
     }
     await persistRecipesInBatches([...updatedMap.entries()]);
+    useToastStore.getState().pushToast({
+      kind: "success",
+      title: "Settings Synchronized",
+      message: `Synced settings from ${source.fileName} to ${updatedMap.size} photo${updatedMap.size === 1 ? "" : "s"}`,
+      sound: true,
+    });
     return updatedMap.size;
   },
   copySettingsFromActive: (mask) => {
@@ -400,6 +407,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await Promise.all(
       [...updatedMap.entries()].map(([id, rec]) => studioApi.updateRecipe(id, rec))
     );
+    useToastStore.getState().pushToast({
+      kind: "success",
+      title: "Settings Pasted",
+      message: `Applied from ${copiedSettings.sourceName} to ${updatedMap.size} photo${updatedMap.size === 1 ? "" : "s"}`,
+      sound: true,
+    });
     return updatedMap.size;
   },
   setImportJob: (importJob) => set({ importJob }),
@@ -759,6 +772,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
     const toPersist: [string, EditRecipe][] = [[id, recipe], ...syncedTargets.entries()];
     await persistRecipesInBatches(toPersist);
+
+    if (syncedTargets.size > 0) {
+      useToastStore.getState().pushToast({
+        replaceKey: "auto-sync",
+        kind: "info",
+        title: "Auto Synced",
+        message: `Updated ${syncedTargets.size + 1} selected photos`,
+        durationMs: 2400,
+        sound: false,
+      });
+    }
   },
 
   createVirtualCopy: async (vcId) => {

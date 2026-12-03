@@ -59,6 +59,7 @@ from app.core.job_queue import BatchJobManager
 from app.core.raw_loader import (
     clear_proxy_cache,
     ensure_proxy_and_thumbnail,
+    extract_camera_as_shot_wb,
     get_proxy_cache_stats,
     is_raw_file,
     is_supported_image,
@@ -66,6 +67,7 @@ from app.core.raw_loader import (
     linear16_cache_path,
     load_proxy16_rgba_float16,
     load_raw_linear_scene,
+    warm_full_proxy16,
 )
 from app.core.recipe import EditRecipe, ExportSettings, RawSettings
 from app.core.xmp_lut import (
@@ -415,7 +417,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "X-Image-Width",
             "X-Image-Height",
             "X-Bit-Depth",
+            "X-Channels",
             "X-Color-Encoding",
+            "X-Camera-Wb-Kelvin",
+            "X-Camera-Wb-Tint",
             "X-AI-Engine",
             "X-Lut-Size",
             "X-Domain-Min",
@@ -984,8 +989,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         maxEdge: int = Query(default=2048, ge=256, le=8192),
         profile: str | None = Query(default=None),
         amount: float | None = Query(default=None, ge=0.0, le=1.5),
+        format: str = Query(default="rgba16"),
     ) -> Response:
-        """Return true 16-bit half-float RGBA pixel buffer for WebGL2 RGBA16F Develop viewport."""
+        """Return true 16-bit half-float RGB/RGBA pixel buffer for WebGL2 Develop viewport."""
         try:
             item = catalog.get_virtual_copy(vc_id)
         except KeyError as exc:
@@ -998,24 +1004,66 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             recipe.raw.profile = "camera_match"
         if amount is not None:
             recipe.raw.profileAmount = amount
+        channels = 3 if format == "rgb16" else 4
         w, h, raw_bytes, encoding = load_proxy16_rgba_float16(
             Path(item["filePath"]),
             catalog.cache_dir,
             item["fileHash"],
             raw_settings=recipe.raw,
             max_edge=maxEdge,
+            channels=channels,
         )
+        cam_wb = extract_camera_as_shot_wb(
+            Path(item["filePath"]),
+            catalog.cache_dir,
+            item["fileHash"],
+        )
+        headers: dict[str, str] = {
+            "X-Image-Width": str(w),
+            "X-Image-Height": str(h),
+            "X-Bit-Depth": "16",
+            "X-Channels": str(channels),
+            "X-Color-Encoding": encoding,
+            "Cache-Control": "public, max-age=3600",
+        }
+        if cam_wb is not None:
+            headers["X-Camera-Wb-Kelvin"] = str(cam_wb[0])
+            headers["X-Camera-Wb-Tint"] = str(cam_wb[1])
         return Response(
             content=raw_bytes,
             media_type="application/octet-stream",
-            headers={
-                "X-Image-Width": str(w),
-                "X-Image-Height": str(h),
-                "X-Bit-Depth": "16",
-                "X-Color-Encoding": encoding,
-                "Cache-Control": "public, max-age=3600",
-            },
+            headers=headers,
         )
+
+    @app.post("/api/media/{vc_id}/warm-1to1")
+    def warm_media_1to1(
+        vc_id: str,
+        maxEdge: int = Query(default=6144, ge=3201, le=8192),
+        profile: str | None = Query(default=None),
+        amount: float | None = Query(default=None, ge=0.0, le=1.5),
+    ) -> dict[str, Any]:
+        """Phase 67: Silently pre-warm 1:1 RGB16F buffer in backend RAM (zero HTTP payload until zoom)."""
+        if job_manager.has_active_jobs():
+            return {"ok": False, "skipped": "export_active"}
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        recipe = EditRecipe.model_validate(item["recipe"])
+        if profile:
+            recipe.raw.profile = profile
+        elif recipe.raw.profile == "standard" and is_raw_file(Path(item["filePath"])):
+            recipe.raw.profile = "camera_match"
+        if amount is not None:
+            recipe.raw.profileAmount = amount
+        w, h = warm_full_proxy16(
+            Path(item["filePath"]),
+            catalog.cache_dir,
+            item["fileHash"],
+            raw_settings=recipe.raw,
+            max_edge=maxEdge,
+        )
+        return {"ok": True, "width": w, "height": h}
 
     @app.get("/api/media/{vc_id}/full-preview")
     def get_full_preview(

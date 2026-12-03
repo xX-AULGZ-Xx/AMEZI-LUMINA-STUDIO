@@ -3691,3 +3691,110 @@ def test_phase65_fit_2048_and_1to1_6144_color_parity(tmp_path: Path) -> None:
     rgb2 = np.frombuffer(b2, dtype=np.float16).reshape(h2, w2, 4)[..., :3].astype(np.float32)
     diff = np.abs(rgb1.mean(axis=(0, 1), dtype=np.float64) - rgb2.mean(axis=(0, 1), dtype=np.float64))
     assert float(diff.max()) < 0.005, f"Fit vs 1:1 mean RGB mismatch: {diff}"
+
+
+def test_phase67_rgb16_transfer_and_warm_1to1_endpoint(tmp_path: Path) -> None:
+    """Verify format=rgb16 returns 25% smaller 3-channel RGB16F buffer and warm-1to1 pre-populates RAM cache."""
+    from PIL import Image
+
+    src_img = tmp_path / "warm_test.jpg"
+    arr = np.full((2400, 3600, 3), 120, dtype=np.uint8)
+    arr[400:1800, 600:2800, 1] = 200
+    Image.fromarray(arr).save(src_img, quality=92)
+
+    app = create_app(data_dir=tmp_path / "data_p67")
+    client = TestClient(app)
+    imp = client.post("/api/catalog/import", json={"paths": [str(src_img)]})
+    assert imp.status_code == 200
+    vc_id = client.get("/api/catalog/items").json()["items"][0]["id"]
+
+    # 1. Pre-warm 1:1 into backend RAM without transferring pixels
+    warm_res = client.post(f"/api/media/{vc_id}/warm-1to1?maxEdge=6144")
+    assert warm_res.status_code == 200
+    body = warm_res.json()
+    assert body["ok"] is True
+    assert body["width"] == 3600 and body["height"] == 2400
+
+    # 2. Fetch format=rgb16 hits 3-channel RGB16F (25% smaller than RGBA16F)
+    rgb_res = client.get(f"/api/media/{vc_id}/proxy16?maxEdge=6144&format=rgb16")
+    assert rgb_res.status_code == 200
+    assert rgb_res.headers["x-channels"] == "3"
+    assert int(rgb_res.headers["x-image-width"]) == 3600
+    assert int(rgb_res.headers["x-image-height"]) == 2400
+    assert len(rgb_res.content) == 3600 * 2400 * 3 * 2
+
+
+def test_phase68_bradford_wb_luminance_preservation_and_direction() -> None:
+    """Verify Phase 68 Bradford LMS WB preserves Rec.709 luminance, shifts color in correct direction, and works end-to-end."""
+    from app.pipeline.white_balance import apply_bradford_wb, compute_bradford_wb_matrix
+
+    # 1. Identity at (0, 0)
+    ident = compute_bradford_wb_matrix(0.0, 0.0)
+    assert np.allclose(ident, np.eye(3, dtype=np.float32), atol=1e-6)
+
+    # 2. Exact Rec.709 luminance preservation on neutral mid-grey across extreme Temp/Tint
+    grey = np.full((8, 8, 3), 0.5, dtype=np.float32)
+    luma_w = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    for temp, tint in [(60.0, 0.0), (-60.0, 0.0), (0.0, 50.0), (0.0, -50.0), (45.0, -35.0)]:
+        out = apply_bradford_wb(grey, temp, tint)
+        out_luma = float(np.dot(out[0, 0], luma_w))
+        assert abs(out_luma - 0.5) < 1e-4, f"Luminance drifted for ({temp}, {tint}): {out_luma}"
+
+    # 3. Directional correctness
+    warm = apply_bradford_wb(grey, 40.0, 0.0)[0, 0]
+    cool = apply_bradford_wb(grey, -40.0, 0.0)[0, 0]
+    magenta = apply_bradford_wb(grey, 0.0, 40.0)[0, 0]
+    green = apply_bradford_wb(grey, 0.0, -40.0)[0, 0]
+    assert warm[0] > warm[2], f"Warm (+temp) should increase R over B: {warm}"
+    assert cool[2] > cool[0], f"Cool (-temp) should increase B over R: {cool}"
+    assert magenta[0] > magenta[1] and magenta[2] > magenta[1], f"Magenta (+tint) should lift R,B over G: {magenta}"
+    assert green[1] > green[0] and green[1] > green[2], f"Green (-tint) should lift G over R,B: {green}"
+
+    # 4. RawSettings supports shade & flash presets cleanly
+    rec = EditRecipe()
+    rec.raw.wbPreset = "shade"
+    assert rec.raw.wbPreset == "shade"
+    rec.raw.wbPreset = "flash"
+    assert rec.raw.wbPreset == "flash"
+
+
+def test_phase69_camera_as_shot_wb_extraction_and_headers(tmp_path: Path) -> None:
+    """Verify Phase 69 in-camera As-Shot Kelvin/Tint estimation and proxy16 header behavior."""
+    from PIL import Image
+    from app.core.raw_loader import extract_camera_as_shot_wb
+    from app.pipeline.white_balance import estimate_kelvin_tint_from_camera_wb
+
+    daylight = [2.10, 1.0, 1.55, 1.0]
+
+    # 1. Camera WB == Daylight WB -> D65 (~6500K, Tint 0)
+    k_day, t_day = estimate_kelvin_tint_from_camera_wb(daylight, daylight) or (0, 999)
+    assert 6350 <= k_day <= 6650, f"Expected D65 ~6500K, got {k_day}K"
+    assert abs(t_day) <= 3, f"Expected neutral tint ~0, got {t_day}"
+
+    # 2. Tungsten indoor light (low R multiplier, high B multiplier) -> < 3800K
+    tungsten_wb = [1.15, 1.0, 2.95, 1.0]
+    k_tung, _ = estimate_kelvin_tint_from_camera_wb(tungsten_wb, daylight) or (0, 0)
+    assert k_tung < 3800, f"Expected Tungsten < 3800K, got {k_tung}K"
+
+    # 3. Shade / cool light (high R multiplier, low B multiplier) -> > 7000K
+    shade_wb = [2.35, 1.0, 1.32, 1.0]
+    k_shade, _ = estimate_kelvin_tint_from_camera_wb(shade_wb, daylight) or (0, 0)
+    assert k_shade > 7000, f"Expected Shade > 7000K, got {k_shade}K"
+
+    # 4. Green Fluorescent light (camera boosts R & B over G -> positive Magenta tint)
+    fluor_wb = [2.35, 1.0, 1.75, 1.0]
+    _, t_fluor = estimate_kelvin_tint_from_camera_wb(fluor_wb, daylight) or (0, 0)
+    assert t_fluor > 5, f"Expected positive Magenta tint for green fluorescent, got {t_fluor}"
+
+    # 5. Non-RAW JPEG returns None and omits X-Camera-Wb-Kelvin header on /proxy16
+    jpg_path = tmp_path / "non_raw_wb.jpg"
+    Image.fromarray(np.full((128, 128, 3), 140, dtype=np.uint8)).save(jpg_path, quality=90)
+    assert extract_camera_as_shot_wb(jpg_path) is None
+
+    app = create_app(data_dir=tmp_path / "data_p69")
+    client = TestClient(app)
+    assert client.post("/api/catalog/import", json={"paths": [str(jpg_path)]}).status_code == 200
+    vc_id = client.get("/api/catalog/items").json()["items"][0]["id"]
+    res = client.get(f"/api/media/{vc_id}/proxy16?maxEdge=512&format=rgb16")
+    assert res.status_code == 200
+    assert "x-camera-wb-kelvin" not in res.headers

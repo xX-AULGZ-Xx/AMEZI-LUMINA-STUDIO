@@ -6,6 +6,7 @@ interface LoupeInfoOverlayProps {
   mode: InfoOverlayMode;
   item: CatalogItem | null;
   recipe?: EditRecipe | null;
+  cameraWb?: { kelvin: number; tint: number } | null;
   zoomLabel?: string;
   topOffset?: number;
   onCycle?: () => void;
@@ -84,6 +85,7 @@ export const LoupeInfoOverlay: React.FC<LoupeInfoOverlayProps> = ({
   mode,
   item,
   recipe,
+  cameraWb,
   zoomLabel,
   topOffset = 12,
   onCycle,
@@ -121,8 +123,7 @@ export const LoupeInfoOverlay: React.FC<LoupeInfoOverlayProps> = ({
 
   const gearParts = [item.cameraModel, item.lensModel].filter(Boolean);
 
-  const wbTemp = Math.round(5500 + (effRecipe?.basic?.temperature ?? 0) * 35);
-  const wbTint = Math.round(effRecipe?.basic?.tint ?? 0);
+  const isRaw = RAW_EXTS.has(ext);
   const expVal = effRecipe?.basic?.exposure ?? 0;
   const profLabel = formatProfileName(effRecipe?.raw?.profile);
 
@@ -233,9 +234,11 @@ export const LoupeInfoOverlay: React.FC<LoupeInfoOverlayProps> = ({
           )}
           <div style={{ fontSize: 10, color: "#94a3b8", display: "flex", flexWrap: "wrap", gap: 6, marginTop: 1 }}>
             {profLabel && <span>Profile: {profLabel}</span>}
-            <span>
-              • WB: {wbTemp}K {wbTint >= 0 ? `+${wbTint}` : wbTint}
-            </span>
+            {isRaw && cameraWb && (
+              <span>
+                • WB: {cameraWb.kelvin}K {cameraWb.tint >= 0 ? `+${cameraWb.tint}` : cameraWb.tint}
+              </span>
+            )}
             {Math.abs(expVal) > 0.005 && (
               <span>• Exp: {expVal > 0 ? `+${expVal.toFixed(2)}` : expVal.toFixed(2)} EV</span>
             )}

@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from app.core.recipe import LocalMaskLayer, MaskRangeSettings
+from app.pipeline.white_balance import apply_bradford_wb
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
@@ -262,17 +263,8 @@ def apply_local_masks(
         ):
             lin = np.power(np.clip(col, 0.0, 1.0), 2.2)
             if abs(adj.temperature) > 1e-4 or abs(adj.tint) > 1e-4:
-                t = adj.temperature / 100.0
-                ti = adj.tint / 100.0
-                gains = np.array(
-                    [
-                        float(2.0 ** (t * 0.40 + ti * 0.14)),
-                        float(2.0 ** (-ti * 0.24)),
-                        float(2.0 ** (-t * 0.40 + ti * 0.14)),
-                    ],
-                    dtype=np.float32,
-                )
-                lin *= gains
+                # Phase 68: Luminance-preserving Bradford LMS White Balance in Local Masks
+                lin = apply_bradford_wb(lin, adj.temperature, adj.tint)
             if abs(adj.exposure) > 1e-4:
                 lin *= float(2.0 ** adj.exposure)
             if any(abs(v) > 1e-4 for v in (adj.highlights, adj.shadows, whites, blacks)):

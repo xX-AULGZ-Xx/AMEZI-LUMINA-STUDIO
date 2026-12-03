@@ -85,7 +85,7 @@ export interface ColorTransferSettings {
 export interface RawSettings {
   profile: string;
   profileAmount?: number;
-  wbPreset: "as_shot" | "daylight" | "cloudy" | "tungsten" | "fluorescent" | "custom";
+  wbPreset: "as_shot" | "daylight" | "cloudy" | "shade" | "tungsten" | "fluorescent" | "flash" | "custom";
   highlightMode: "clip" | "blend" | "rebuild";
   chromaticAberration: boolean;
   hotPixelClean: boolean;

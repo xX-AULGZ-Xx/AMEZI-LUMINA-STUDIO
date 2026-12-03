@@ -150,7 +150,7 @@ class ColorTransferSettings(BaseModel):
 class RawSettings(BaseModel):
     profile: str = "camera_match"
     profileAmount: float = Field(default=1.0, ge=0.0, le=1.5)
-    wbPreset: Literal["as_shot", "daylight", "cloudy", "tungsten", "fluorescent", "custom"] = "as_shot"
+    wbPreset: Literal["as_shot", "daylight", "cloudy", "shade", "tungsten", "fluorescent", "flash", "custom"] = "as_shot"
     highlightMode: Literal["clip", "blend", "rebuild"] = "blend"
     chromaticAberration: bool = True
     hotPixelClean: bool = False
