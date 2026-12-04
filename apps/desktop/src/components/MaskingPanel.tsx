@@ -119,6 +119,12 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [rangeOpen, setRangeOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(masks.length === 0);
+
+  const pickMaskType = (type: LocalMaskLayer["type"]) => {
+    setPickerOpen(false);
+    onAddMask(type);
+  };
 
   const activeMask = masks.find((m) => m.id === activeMaskId) ?? null;
 
@@ -204,80 +210,126 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
         </div>
       </div>
 
-      {/* 8 Quick-Create Mask Buttons (5 AI + 3 Geometric/Brush) */}
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 4, marginBottom: 8 }}>
+      {/* Phase 71: Categorized Lightroom Classic "+ Create New Mask" Picker (18 Types) */}
+      <div style={{ marginBottom: 8 }}>
         <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8 || aiMaskLoading !== null}
-          onClick={() => onAddMask("ai_subject")}
-          title="1-Click AI Subject Mask (MODNet 1024px)"
-        >
-          <User size={11} /> {aiMaskLoading === "subject" ? "..." : "Subj"}
-        </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8 || aiMaskLoading !== null}
-          onClick={() => onAddMask("ai_background")}
-          title="1-Click AI Background Mask (MODNet Inverted)"
-        >
-          <Sparkles size={11} /> {aiMaskLoading === "background" ? "..." : "Bg"}
-        </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8 || aiMaskLoading !== null}
-          onClick={() => onAddMask("ai_skin")}
-          title="1-Click AI Skin / Face Mask (BiSeNet)"
-        >
-          {aiMaskLoading === "skin" ? "..." : "Skin"}
-        </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8 || aiMaskLoading !== null}
-          onClick={() => onAddMask("ai_hair")}
-          title="1-Click AI Hair Mask (BiSeNet)"
-        >
-          {aiMaskLoading === "hair" ? "..." : "Hair"}
-        </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8 || aiMaskLoading !== null}
-          onClick={() => onAddMask("ai_clothing")}
-          title="1-Click AI Clothing Mask (MODNet - Skin - Hair)"
-        >
-          {aiMaskLoading === "clothing" ? "..." : "Cloth"}
-        </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
+          type="button"
+          className={`btn ${pickerOpen ? "btn-primary" : ""}`}
+          style={{ width: "100%", justifyContent: "center", padding: "5px 8px", fontSize: 11, fontWeight: 600 }}
           disabled={masks.length >= 8}
-          onClick={() => onAddMask("radial")}
-          title="Radial Gradient Mask"
+          onClick={() => setPickerOpen((v) => !v)}
         >
-          <Circle size={11} /> Rad
+          {aiMaskLoading
+            ? `Generating AI ${aiMaskLoading} mask...`
+            : pickerOpen
+              ? "✕ Close Mask Picker"
+              : "+ Create New Mask"}
         </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8}
-          onClick={() => onAddMask("linear")}
-          title="Linear Gradient Mask"
-        >
-          <Minus size={11} /> Lin
-        </button>
-        <button
-          className="btn"
-          style={{ padding: "5px 3px", fontSize: 10, justifyContent: "center" }}
-          disabled={masks.length >= 8}
-          onClick={() => onAddMask("brush")}
-          title="Freehand Brush Mask (Paint / Erase)"
-        >
-          <Brush size={11} /> Brsh
-        </button>
+
+        {pickerOpen && masks.length < 8 && (
+          <div
+            style={{
+              marginTop: 6,
+              padding: 7,
+              borderRadius: 6,
+              background: "rgba(15,23,42,0.72)",
+              border: "1px solid var(--border)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 7,
+            }}
+          >
+            {/* Quick AI */}
+            <div>
+              <div style={{ fontSize: 9.5, fontWeight: 700, color: "#38bdf8", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
+                Quick AI
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+                <button className="btn" style={{ padding: "4px 6px", fontSize: 10, justifyContent: "flex-start" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_subject")}>
+                  <User size={11} /> Subject
+                </button>
+                <button className="btn" style={{ padding: "4px 6px", fontSize: 10, justifyContent: "flex-start" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_sky")}>
+                  <Sparkles size={11} /> Sky
+                </button>
+                <button className="btn" style={{ padding: "4px 6px", fontSize: 10, justifyContent: "flex-start" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_background")}>
+                  <Layers size={11} /> Background
+                </button>
+                <button className="btn" style={{ padding: "4px 6px", fontSize: 10, justifyContent: "flex-start" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_object")}>
+                  <Pipette size={11} /> Objects (Box)
+                </button>
+              </div>
+            </div>
+
+            {/* Portrait People (AI) */}
+            <div>
+              <div style={{ fontSize: 9.5, fontWeight: 700, color: "#f472b6", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
+                Portrait People (AI)
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 3 }}>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_face_skin")} title="Facial Skin Only">
+                  Face
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_skin")} title="Face & Body Skin">
+                  Skin
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_eyes")} title="Eyes / Iris">
+                  Eyes
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_eyebrows")} title="Eyebrows">
+                  Brows
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_lips")} title="Lips">
+                  Lips
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_teeth")} title="Teeth">
+                  Teeth
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_hair")} title="Hair">
+                  Hair
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_clothing")} title="Clothing">
+                  Cloth
+                </button>
+              </div>
+            </div>
+
+            {/* Manual */}
+            <div>
+              <div style={{ fontSize: 9.5, fontWeight: 700, color: "#4ade80", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
+                Manual
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                <button className="btn" style={{ padding: "4px 4px", fontSize: 10, justifyContent: "center" }} onClick={() => pickMaskType("brush")}>
+                  <Brush size={11} /> Brush
+                </button>
+                <button className="btn" style={{ padding: "4px 4px", fontSize: 10, justifyContent: "center" }} onClick={() => pickMaskType("linear")}>
+                  <Minus size={11} /> Linear
+                </button>
+                <button className="btn" style={{ padding: "4px 4px", fontSize: 10, justifyContent: "center" }} onClick={() => pickMaskType("radial")}>
+                  <Circle size={11} /> Radial
+                </button>
+              </div>
+            </div>
+
+            {/* Range Masks */}
+            <div>
+              <div style={{ fontSize: 9.5, fontWeight: 700, color: "#fbbf24", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
+                Range
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} onClick={() => pickMaskType("color_range")}>
+                  Color
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} onClick={() => pickMaskType("luminance_range")}>
+                  Luma
+                </button>
+                <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_depth")}>
+                  Depth
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Mask Layer Stack */}
@@ -568,20 +620,114 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
             />
           </div>
 
-          {/* Collapsible Intersect Range Mask (Luminance / Color) */}
-          {(() => {
-            const rm = { ...defaultMaskRange(), ...(activeMask.rangeMask ?? {}) };
-            const isExpanded = rangeOpen || rm.mode !== "off";
-            return (
-              <div
-                style={{
-                  marginBottom: 8,
-                  padding: "6px 7px",
-                  borderRadius: 6,
-                  background: "rgba(255,255,255,0.03)",
-                  border: `1px solid ${rm.mode !== "off" ? "rgba(56,189,248,0.45)" : "var(--border)"}`,
-                }}
-              >
+          {/* Phase 71: Object Select Box Hint */}
+          {activeMask.type === "ai_object" && (
+            <div
+              style={{
+                marginBottom: 8,
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "rgba(56,189,248,0.1)",
+                border: "1px solid rgba(56,189,248,0.35)",
+                fontSize: 10.5,
+                color: "#bae6fd",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+              }}
+            >
+              <span>
+                {activeMask.objectBox && activeMask.objectBox.w > 0.01
+                  ? "Object selected! Drag a new box or refine with Brush."
+                  : "Drag a box around any object on the photo."}
+              </span>
+              {brushMode !== "off" && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "2px 6px", fontSize: 9.5, flexShrink: 0 }}
+                  onClick={() => onBrushModeChange("off")}
+                >
+                  Box Tool
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Phase 71: Dedicated AI Depth Range Controls */}
+          {activeMask.type === "ai_depth" ? (
+            (() => {
+              const rm = { ...defaultMaskRange(), ...(activeMask.rangeMask ?? {}) };
+              return (
+                <div
+                  style={{
+                    marginBottom: 8,
+                    padding: "6px 7px",
+                    borderRadius: 6,
+                    background: "rgba(251,191,36,0.06)",
+                    border: "1px solid rgba(251,191,36,0.35)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11, fontWeight: 600, marginBottom: 6 }}>
+                    <span>Depth Range</span>
+                    <div style={{ display: "inline-flex", gap: 3 }}>
+                      <button type="button" className="btn" style={{ padding: "1px 5px", fontSize: 9 }} onClick={() => patchRange({ lumaMin: 0.55, lumaMax: 1.0, lumaSmooth: 0.14 }, true)}>
+                        Near
+                      </button>
+                      <button type="button" className="btn" style={{ padding: "1px 5px", fontSize: 9 }} onClick={() => patchRange({ lumaMin: 0.25, lumaMax: 0.65, lumaSmooth: 0.15 }, true)}>
+                        Mid
+                      </button>
+                      <button type="button" className="btn" style={{ padding: "1px 5px", fontSize: 9 }} onClick={() => patchRange({ lumaMin: 0.0, lumaMax: 0.42, lumaSmooth: 0.14 }, true)}>
+                        Far
+                      </button>
+                    </div>
+                  </div>
+                  <MaskSlider
+                    label="Depth Min (Far)"
+                    value={Math.round(rm.lumaMin * 100)}
+                    min={0}
+                    max={100}
+                    onChange={(v) => patchRange({ lumaMin: Math.min(v / 100, rm.lumaMax) }, false)}
+                    onCommit={() => onUpdateMask(activeMask, true)}
+                    onReset={() => patchRange({ lumaMin: 0.5 }, true)}
+                  />
+                  <MaskSlider
+                    label="Depth Max (Near)"
+                    value={Math.round(rm.lumaMax * 100)}
+                    min={0}
+                    max={100}
+                    onChange={(v) => patchRange({ lumaMax: Math.max(v / 100, rm.lumaMin) }, false)}
+                    onCommit={() => onUpdateMask(activeMask, true)}
+                    onReset={() => patchRange({ lumaMax: 1.0 }, true)}
+                  />
+                  <MaskSlider
+                    label="Smoothness"
+                    value={Math.round(rm.lumaSmooth * 100)}
+                    min={2}
+                    max={50}
+                    onChange={(v) => patchRange({ lumaSmooth: v / 100 }, false)}
+                    onCommit={() => onUpdateMask(activeMask, true)}
+                    onReset={() => patchRange({ lumaSmooth: 0.15 }, true)}
+                  />
+                </div>
+              );
+            })()
+          ) : (
+            /* Collapsible Intersect Range Mask (Luminance / Color) */
+            (() => {
+              const rm = { ...defaultMaskRange(), ...(activeMask.rangeMask ?? {}) };
+              const isExpanded = rangeOpen || rm.mode !== "off";
+              return (
+                <div
+                  style={{
+                    marginBottom: 8,
+                    padding: "6px 7px",
+                    borderRadius: 6,
+                    background: "rgba(255,255,255,0.03)",
+                    border: `1px solid ${rm.mode !== "off" ? "rgba(56,189,248,0.45)" : "var(--border)"}`,
+                  }}
+                >
                 <div
                   style={{ display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer", fontSize: 11, fontWeight: 600 }}
                   onClick={() => setRangeOpen((v) => !v)}
@@ -697,7 +843,7 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
                 )}
               </div>
             );
-          })()}
+          })())}
 
           <MaskSlider
             label="Exposure"

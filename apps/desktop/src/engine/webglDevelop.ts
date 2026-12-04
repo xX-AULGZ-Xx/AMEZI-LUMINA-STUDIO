@@ -1547,6 +1547,9 @@ export class WebGLDevelopEngine {
     this.hasLut3d = true;
   }
 
+  private maskTexW = 0;
+  private maskTexH = 0;
+
   uploadMaskPacks(
     pack0: Uint8Array,
     pack1: Uint8Array,
@@ -1561,6 +1564,24 @@ export class WebGLDevelopEngine {
     gl.activeTexture(gl.TEXTURE6);
     gl.bindTexture(gl.TEXTURE_2D, this.maskTex1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pack1);
+    this.maskTexW = width;
+    this.maskTexH = height;
+  }
+
+  uploadMaskSubRect(
+    packIndex: 0 | 1,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    subRgba: Uint8Array
+  ): void {
+    if (w <= 0 || h <= 0 || this.maskTexW <= 0 || this.maskTexH <= 0) return;
+    const gl = this.gl;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.activeTexture(packIndex === 0 ? gl.TEXTURE5 : gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, packIndex === 0 ? this.maskTex0 : this.maskTex1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, subRgba);
   }
 
   setMaskOverlayIndex(idx: number): void {
@@ -1901,7 +1922,8 @@ export class WebGLDevelopEngine {
     compareMode: "off" | "split" | "before",
     split: number,
     cropEditing = false,
-    sourceAspect = 1.0
+    sourceAspect = 1.0,
+    fastInteractive = false
   ): void {
     const gl = this.gl;
     this.updateCurveLut(recipe);
@@ -1968,7 +1990,7 @@ export class WebGLDevelopEngine {
       this.maskAdjCBuf[i * 4 + 3] = adj.sharpness ?? 0;
       this.maskAdjDBuf[i * 4 + 0] = adj.texture ?? 0;
       const rm = m.rangeMask;
-      if (rm && rm.mode !== "off") {
+      if (rm && rm.mode !== "off" && m.type !== "ai_depth") {
         this.maskRangeABuf[i * 4 + 0] = rm.mode === "luminance" ? 1 : 2;
         this.maskRangeABuf[i * 4 + 1] = rm.lumaMin ?? 0;
         this.maskRangeABuf[i * 4 + 2] = rm.lumaMax ?? 1;
@@ -2126,7 +2148,9 @@ export class WebGLDevelopEngine {
       Math.abs(structVal) > 0.001 ||
       Math.abs(clarVal) > 0.001;
     const needOptical =
-      !cropEditing && (glowAmt > 0.001 || halAmt > 0.001 || flareAmt > 0.001 || needDetail);
+      !cropEditing &&
+      !fastInteractive &&
+      (glowAmt > 0.001 || halAmt > 0.001 || flareAmt > 0.001 || needDetail);
 
     gl.uniform4f(
       u("u_vigParams"),

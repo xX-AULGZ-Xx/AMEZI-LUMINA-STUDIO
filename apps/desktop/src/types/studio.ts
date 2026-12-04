@@ -515,15 +515,26 @@ export interface LocalMaskLayer {
     | "brush"
     | "ai_subject"
     | "ai_background"
+    | "ai_sky"
     | "ai_skin"
+    | "ai_face_skin"
+    | "ai_eyes"
+    | "ai_eyebrows"
+    | "ai_lips"
+    | "ai_teeth"
     | "ai_hair"
-    | "ai_clothing";
+    | "ai_clothing"
+    | "ai_depth"
+    | "ai_object"
+    | "color_range"
+    | "luminance_range";
   enabled: boolean;
   invert: boolean;
   opacity: number;
   feather: number;
   radial: { cx: number; cy: number; rx: number; ry: number; angleDeg: number };
   linear: { x0: number; y0: number; x1: number; y1: number };
+  objectBox?: { x: number; y: number; w: number; h: number };
   strokes: LocalMaskBrushStroke[];
   rangeMask?: LocalMaskRangeSettings;
   adjustments: LocalMaskAdjustments;

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   FolderOpen,
+  RotateCcw,
   Save,
   Square,
   Upload,
@@ -448,6 +449,42 @@ const ExportSection: React.FC<{
   );
 };
 
+const LAST_EXPORT_STORAGE_KEY = "amezi_last_export_settings_v1";
+
+interface PersistedExportState {
+  settings: ExportSettings;
+  activePresetId: string;
+  checkedRecipeIds: string[];
+  rightTab: "dest" | "format" | "finish";
+}
+
+function loadPersistedExportState(): PersistedExportState | null {
+  try {
+    const raw = localStorage.getItem(LAST_EXPORT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedExportState>;
+    if (!parsed || typeof parsed !== "object" || !parsed.settings) return null;
+    return {
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ...parsed.settings,
+        watermark: {
+          ...DEFAULT_SETTINGS.watermark,
+          ...(parsed.settings.watermark ?? {}),
+        },
+      },
+      activePresetId: typeof parsed.activePresetId === "string" ? parsed.activePresetId : "exp_client",
+      checkedRecipeIds: Array.isArray(parsed.checkedRecipeIds) ? parsed.checkedRecipeIds : [],
+      rightTab:
+        parsed.rightTab === "dest" || parsed.rightTab === "format" || parsed.rightTab === "finish"
+          ? parsed.rightTab
+          : "dest",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const BatchExportModal: React.FC = () => {
   const {
     exportModalOpen,
@@ -460,10 +497,19 @@ export const BatchExportModal: React.FC = () => {
     studioSettings,
   } = useStudioStore();
 
-  const [settings, setSettings] = useState<ExportSettings>(DEFAULT_SETTINGS);
-  const [activePresetId, setActivePresetId] = useState<string>("exp_client");
-  const [checkedRecipeIds, setCheckedRecipeIds] = useState<string[]>([]);
-  const [rightTab, setRightTab] = useState<"dest" | "format" | "finish">("dest");
+  const initialPersistedRef = useRef<PersistedExportState | null>(loadPersistedExportState());
+  const [settings, setSettings] = useState<ExportSettings>(
+    () => initialPersistedRef.current?.settings ?? DEFAULT_SETTINGS
+  );
+  const [activePresetId, setActivePresetId] = useState<string>(
+    () => initialPersistedRef.current?.activePresetId ?? "exp_client"
+  );
+  const [checkedRecipeIds, setCheckedRecipeIds] = useState<string[]>(
+    () => initialPersistedRef.current?.checkedRecipeIds ?? []
+  );
+  const [rightTab, setRightTab] = useState<"dest" | "format" | "finish">(
+    () => initialPersistedRef.current?.rightTab ?? "dest"
+  );
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [previewIdx, setPreviewIdx] = useState(0);
   const autoOpenedJobRef = useRef<string | null>(null);
@@ -479,22 +525,66 @@ export const BatchExportModal: React.FC = () => {
   const [logoUploading, setLogoUploading] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Auto-save last-used Export settings to localStorage whenever anything changes
+  useEffect(() => {
+    try {
+      const payload: PersistedExportState = {
+        settings,
+        activePresetId,
+        checkedRecipeIds,
+        rightTab,
+      };
+      localStorage.setItem(LAST_EXPORT_STORAGE_KEY, JSON.stringify(payload));
+      initialPersistedRef.current = payload;
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [settings, activePresetId, checkedRecipeIds, rightTab]);
+
+  const handleResetDefaults = () => {
+    try {
+      localStorage.removeItem(LAST_EXPORT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    initialPersistedRef.current = null;
+    setSettings({
+      ...DEFAULT_SETTINGS,
+      outputDir: studioSettings.defaultExportDir?.trim() || DEFAULT_SETTINGS.outputDir,
+      format: studioSettings.defaultExportFormat || DEFAULT_SETTINGS.format,
+      quality: studioSettings.defaultExportQuality || DEFAULT_SETTINGS.quality,
+      concurrency: studioSettings.defaultExportConcurrency || DEFAULT_SETTINGS.concurrency,
+      creator: studioSettings.defaultCreator || DEFAULT_SETTINGS.creator,
+      copyright: studioSettings.defaultCopyright || DEFAULT_SETTINGS.copyright,
+      watermark: {
+        ...DEFAULT_SETTINGS.watermark,
+        text: studioSettings.defaultWatermarkText || DEFAULT_SETTINGS.watermark.text,
+      },
+    });
+    setActivePresetId("exp_client");
+    setCheckedRecipeIds([]);
+    setRightTab("dest");
+  };
+
   useEffect(() => {
     if (!exportModalOpen) return;
     setPreviewIdx(0);
-    setSettings((prev) => ({
-      ...prev,
-      outputDir: studioSettings.defaultExportDir?.trim() || prev.outputDir,
-      format: studioSettings.defaultExportFormat || prev.format,
-      quality: studioSettings.defaultExportQuality || prev.quality,
-      concurrency: studioSettings.defaultExportConcurrency || prev.concurrency,
-      creator: studioSettings.defaultCreator || prev.creator,
-      copyright: studioSettings.defaultCopyright || prev.copyright,
-      watermark: {
-        ...prev.watermark,
-        text: studioSettings.defaultWatermarkText || prev.watermark.text,
-      },
-    }));
+    // Only seed from Studio Defaults if the user has never saved custom Export settings yet
+    if (!initialPersistedRef.current) {
+      setSettings((prev) => ({
+        ...prev,
+        outputDir: studioSettings.defaultExportDir?.trim() || prev.outputDir,
+        format: studioSettings.defaultExportFormat || prev.format,
+        quality: studioSettings.defaultExportQuality || prev.quality,
+        concurrency: studioSettings.defaultExportConcurrency || prev.concurrency,
+        creator: studioSettings.defaultCreator || prev.creator,
+        copyright: studioSettings.defaultCopyright || prev.copyright,
+        watermark: {
+          ...prev.watermark,
+          text: studioSettings.defaultWatermarkText || prev.watermark.text,
+        },
+      }));
+    }
     const ws = studioApi.connectJobSocket((state) => setActiveJob(state));
     return () => ws.close();
   }, [exportModalOpen, setActiveJob, studioSettings]);
@@ -701,13 +791,23 @@ export const BatchExportModal: React.FC = () => {
               16-bit Linear RAW → Resize → Sharpen → Color Space → Watermark → Metadata
             </div>
           </div>
-          <button
-            className="btn"
-            onClick={() => setExportModalOpen(false)}
-            title="Close Export Studio (Esc)"
-          >
-            <X size={14} /> Close
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button
+              className="btn"
+              onClick={handleResetDefaults}
+              title="Reset all Export settings back to Studio Defaults"
+              style={{ fontSize: 11 }}
+            >
+              <RotateCcw size={12} /> Reset Defaults
+            </button>
+            <button
+              className="btn"
+              onClick={() => setExportModalOpen(false)}
+              title="Close Export Studio (Esc)"
+            >
+              <X size={14} /> Close
+            </button>
+          </div>
         </div>
 
         {/* Full-Screen 3-Column Workspace */}

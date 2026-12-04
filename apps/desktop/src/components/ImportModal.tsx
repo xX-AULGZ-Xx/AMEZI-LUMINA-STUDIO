@@ -47,6 +47,19 @@ const fmtBytes = (b: number) => {
   return `${b} B`;
 };
 
+const normPathKey = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
+
+const getFolderBaseName = (p: string) => {
+  const trimmed = p.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || p;
+};
+
+const getParentFolderName = (filePath: string) => {
+  const parts = filePath.split(/[\\/]/).filter(Boolean);
+  return parts.length >= 2 ? parts[parts.length - 2] : "";
+};
+
 export const ImportModal: React.FC = () => {
   const {
     importModalOpen,
@@ -62,14 +75,44 @@ export const ImportModal: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Left: Local Filesystem Roots & Expandable Tree
+  // Left: Local Filesystem Roots & Expandable Tree (Phase 72: Ctrl/Shift Multi-Select Folders)
   const [quickAccess, setQuickAccess] = useState<FsRootItem[]>([]);
   const [drives, setDrives] = useState<FsRootItem[]>([]);
   const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
   const [childrenByPath, setChildrenByPath] = useState<Record<string, FsDirNode[]>>({});
-  const [activePath, setActivePath] = useState<string>("");
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [anchorPath, setAnchorPath] = useState<string>("");
   const [manualPath, setManualPath] = useState<string>("");
   const [includeSubfolders, setIncludeSubfolders] = useState(false);
+  const scanSeqRef = useRef(0);
+
+  const activePath = selectedPaths[selectedPaths.length - 1] ?? "";
+  const selectedPathSet = useMemo(
+    () => new Set(selectedPaths.map(normPathKey)),
+    [selectedPaths]
+  );
+
+  // Ordered flat list of currently visible tree folders for exact Shift+Click range selection
+  const visibleTreePaths = useMemo(() => {
+    const out: string[] = [];
+    const walk = (parentPath: string) => {
+      const nodes = childrenByPath[parentPath];
+      if (!nodes) return;
+      for (const n of nodes) {
+        out.push(n.path);
+        if (expandedPaths[n.path]) walk(n.path);
+      }
+    };
+    for (const q of quickAccess) {
+      out.push(q.path);
+      if (expandedPaths[q.path]) walk(q.path);
+    }
+    for (const d of drives) {
+      out.push(d.path);
+      if (expandedPaths[d.path]) walk(d.path);
+    }
+    return out;
+  }, [quickAccess, drives, childrenByPath, expandedPaths]);
 
   // Center: Scanned Preview Grid
   const [scanning, setScanning] = useState(false);
@@ -99,22 +142,43 @@ export const ImportModal: React.FC = () => {
     }
   }, []);
 
-  const scanFolder = useCallback(async (path: string, sub: boolean) => {
-    if (!path) return;
+  const scanFolders = useCallback(async (paths: string[], sub: boolean) => {
+    const cleanPaths = paths.filter(Boolean);
+    if (cleanPaths.length === 0) {
+      setScannedFiles([]);
+      setCheckedPaths({});
+      return;
+    }
+    const seq = ++scanSeqRef.current;
     setScanning(true);
     try {
-      const res = await studioApi.scanFsFolder(path, sub);
-      setScannedFiles(res.files);
+      const results = await Promise.all(
+        cleanPaths.map((p) => studioApi.scanFsFolder(p, sub).catch(() => ({ files: [] as ScannedMediaFile[] })))
+      );
+      if (seq !== scanSeqRef.current) return;
+      const seen = new Set<string>();
+      const merged: ScannedMediaFile[] = [];
+      for (const res of results) {
+        for (const f of res.files) {
+          const k = f.path.toLowerCase();
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(f);
+          }
+        }
+      }
+      setScannedFiles(merged);
       const nextChecked: Record<string, boolean> = {};
-      for (const f of res.files) {
+      for (const f of merged) {
         nextChecked[f.path] = !f.alreadyImported;
       }
       setCheckedPaths(nextChecked);
     } catch {
+      if (seq !== scanSeqRef.current) return;
       setScannedFiles([]);
       setCheckedPaths({});
     } finally {
-      setScanning(false);
+      if (seq === scanSeqRef.current) setScanning(false);
     }
   }, []);
 
@@ -129,7 +193,10 @@ export const ImportModal: React.FC = () => {
       }
       const startPath = importInitialPath || activePath || pics?.path || "";
       if (startPath) {
-        setActivePath(startPath);
+        setSelectedPaths((prev) =>
+          importInitialPath || prev.length === 0 ? [startPath] : prev
+        );
+        setAnchorPath(startPath);
         setManualPath(startPath);
         setExpandedPaths((prev) => ({ ...prev, [startPath]: true }));
         void loadDirs(startPath);
@@ -147,11 +214,13 @@ export const ImportModal: React.FC = () => {
     }
   }, [importModalOpen, importInitialPath, studioSettings.defaultImportMode, studioSettings.defaultOrganizeBy]);
 
+  const selectedPathsKey = useMemo(() => selectedPaths.join("|"), [selectedPaths]);
+
   useEffect(() => {
-    if (importModalOpen && activePath) {
-      void scanFolder(activePath, includeSubfolders);
+    if (importModalOpen && selectedPaths.length > 0) {
+      void scanFolders(selectedPaths, includeSubfolders);
     }
-  }, [importModalOpen, activePath, includeSubfolders, scanFolder]);
+  }, [importModalOpen, selectedPathsKey, includeSubfolders, scanFolders]);
 
   useEffect(() => {
     if (!importModalOpen) return;
@@ -179,12 +248,56 @@ export const ImportModal: React.FC = () => {
 
   if (!importModalOpen) return null;
 
-  const selectFolder = (path: string) => {
-    setActivePath(path);
+  const selectFolder = (path: string, e?: React.MouseEvent) => {
+    const key = normPathKey(path);
+    if (e && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      setSelectedPaths((prev) => {
+        const exists = prev.some((p) => normPathKey(p) === key);
+        if (exists) {
+          return prev.length > 1 ? prev.filter((p) => normPathKey(p) !== key) : prev;
+        }
+        return [...prev, path];
+      });
+      setAnchorPath(path);
+    } else if (e && e.shiftKey && anchorPath) {
+      e.preventDefault();
+      const aIdx = visibleTreePaths.findIndex((p) => normPathKey(p) === normPathKey(anchorPath));
+      const bIdx = visibleTreePaths.findIndex((p) => normPathKey(p) === key);
+      if (aIdx >= 0 && bIdx >= 0) {
+        const lo = Math.min(aIdx, bIdx);
+        const hi = Math.max(aIdx, bIdx);
+        const slice = visibleTreePaths.slice(lo, hi + 1);
+        const dedup: string[] = [];
+        const seen = new Set<string>();
+        for (const p of slice) {
+          const pk = normPathKey(p);
+          if (!seen.has(pk)) {
+            seen.add(pk);
+            dedup.push(p);
+          }
+        }
+        setSelectedPaths(dedup);
+      } else {
+        setSelectedPaths([path]);
+        setAnchorPath(path);
+      }
+    } else {
+      setSelectedPaths([path]);
+      setAnchorPath(path);
+    }
     setManualPath(path);
     if (!childrenByPath[path]) {
       void loadDirs(path);
     }
+  };
+
+  const removeSelectedFolder = (path: string) => {
+    const key = normPathKey(path);
+    setSelectedPaths((prev) => {
+      const next = prev.filter((p) => normPathKey(p) !== key);
+      return next.length > 0 ? next : prev;
+    });
   };
 
   const toggleExpand = (path: string, e: React.MouseEvent) => {
@@ -219,7 +332,7 @@ export const ImportModal: React.FC = () => {
       await startPathImport(selectedList, buildOptions());
       window.setTimeout(() => {
         void refreshCatalog();
-        if (activePath) void scanFolder(activePath, includeSubfolders);
+        if (selectedPaths.length > 0) void scanFolders(selectedPaths, includeSubfolders);
       }, 900);
     } finally {
       setBusy(false);
@@ -253,11 +366,12 @@ export const ImportModal: React.FC = () => {
     if (!nodes || nodes.length === 0) return null;
     return nodes.map((node) => {
       const isExp = !!expandedPaths[node.path];
-      const isAct = activePath.toLowerCase() === node.path.toLowerCase();
+      const isSel = selectedPathSet.has(normPathKey(node.path));
+      const isPrimary = normPathKey(activePath) === normPathKey(node.path);
       return (
         <React.Fragment key={node.path}>
           <div
-            onClick={() => selectFolder(node.path)}
+            onClick={(e) => selectFolder(node.path, e)}
             style={{
               display: "flex",
               alignItems: "center",
@@ -266,9 +380,14 @@ export const ImportModal: React.FC = () => {
               paddingLeft: 8 + depth * 14,
               borderRadius: 5,
               cursor: "pointer",
+              userSelect: "none",
               fontSize: 11.5,
-              background: isAct ? "rgba(56, 189, 248, 0.16)" : "transparent",
-              color: isAct ? "var(--text-0)" : "var(--text-1)",
+              background: isPrimary
+                ? "rgba(56, 189, 248, 0.22)"
+                : isSel
+                  ? "rgba(56, 189, 248, 0.13)"
+                  : "transparent",
+              color: isSel ? "var(--text-0)" : "var(--text-1)",
             }}
             title={node.path}
           >
@@ -400,8 +519,13 @@ export const ImportModal: React.FC = () => {
               gap: 10,
             }}
           >
-            <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: "var(--text-2)" }}>
-              From (Source)
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+              <span style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: "var(--text-2)" }}>
+                From (Source)
+              </span>
+              <span style={{ fontSize: 9.5, color: "var(--text-2)", opacity: 0.85 }} title="Hold Ctrl or Shift while clicking folders to select multiple">
+                Ctrl / Shift+Click
+              </span>
             </div>
 
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
@@ -417,11 +541,12 @@ export const ImportModal: React.FC = () => {
               <div style={{ fontSize: 10, fontWeight: 700, color: "var(--text-2)", marginBottom: 4 }}>QUICK ACCESS</div>
               {quickAccess.map((q) => {
                 const isExp = !!expandedPaths[q.path];
-                const isAct = activePath.toLowerCase() === q.path.toLowerCase();
+                const isSel = selectedPathSet.has(normPathKey(q.path));
+                const isPrimary = normPathKey(activePath) === normPathKey(q.path);
                 return (
                   <React.Fragment key={q.path}>
                     <div
-                      onClick={() => selectFolder(q.path)}
+                      onClick={(e) => selectFolder(q.path, e)}
                       style={{
                         display: "flex",
                         alignItems: "center",
@@ -429,8 +554,13 @@ export const ImportModal: React.FC = () => {
                         padding: "4px 6px",
                         borderRadius: 5,
                         cursor: "pointer",
+                        userSelect: "none",
                         fontSize: 11.5,
-                        background: isAct ? "rgba(56, 189, 248, 0.16)" : "transparent",
+                        background: isPrimary
+                          ? "rgba(56, 189, 248, 0.22)"
+                          : isSel
+                            ? "rgba(56, 189, 248, 0.13)"
+                            : "transparent",
                       }}
                     >
                       <span
@@ -454,12 +584,13 @@ export const ImportModal: React.FC = () => {
               </div>
               {drives.map((d) => {
                 const isExp = !!expandedPaths[d.path];
-                const isAct = activePath.toLowerCase() === d.path.toLowerCase();
+                const isSel = selectedPathSet.has(normPathKey(d.path));
+                const isPrimary = normPathKey(activePath) === normPathKey(d.path);
                 const isRemovable = d.driveType === "removable";
                 return (
                   <React.Fragment key={d.path}>
                     <div
-                      onClick={() => selectFolder(d.path)}
+                      onClick={(e) => selectFolder(d.path, e)}
                       style={{
                         display: "flex",
                         alignItems: "center",
@@ -467,8 +598,13 @@ export const ImportModal: React.FC = () => {
                         padding: "5px 6px",
                         borderRadius: 5,
                         cursor: "pointer",
+                        userSelect: "none",
                         fontSize: 11.5,
-                        background: isAct ? "rgba(56, 189, 248, 0.16)" : "transparent",
+                        background: isPrimary
+                          ? "rgba(56, 189, 248, 0.22)"
+                          : isSel
+                            ? "rgba(56, 189, 248, 0.13)"
+                            : "transparent",
                       }}
                     >
                       <span
@@ -563,11 +699,68 @@ export const ImportModal: React.FC = () => {
               </button>
             </div>
 
+            {/* Phase 72: Selected Multi-Folder Chip Bar */}
+            {selectedPaths.length > 1 && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 5,
+                  padding: "6px 10px",
+                  borderBottom: "1px solid var(--border)",
+                  background: "rgba(56, 189, 248, 0.06)",
+                  fontSize: 11,
+                }}
+              >
+                <span style={{ fontWeight: 600, color: "var(--accent)", marginRight: 2 }}>
+                  {selectedPaths.length} folders selected:
+                </span>
+                {selectedPaths.map((p) => (
+                  <span
+                    key={p}
+                    title={p}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      padding: "2px 6px",
+                      borderRadius: 4,
+                      background: "rgba(56, 189, 248, 0.16)",
+                      border: "1px solid rgba(56, 189, 248, 0.32)",
+                      color: "var(--text-0)",
+                      fontSize: 10.5,
+                    }}
+                  >
+                    <Folder size={10} color="var(--accent)" />
+                    <span>{getFolderBaseName(p)}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeSelectedFolder(p)}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "var(--text-2)",
+                        cursor: "pointer",
+                        padding: 0,
+                        display: "inline-flex",
+                      }}
+                      title="Remove folder from selection"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
             {/* Thumbnail Grid */}
             <div style={{ flex: 1, overflowY: "auto", padding: 12 }}>
               {scanning ? (
                 <div style={{ textAlign: "center", padding: 48, color: "var(--text-2)", fontSize: 12.5 }}>
-                  Scanning local folder...
+                  {selectedPaths.length > 1
+                    ? `Scanning ${selectedPaths.length} selected folders...`
+                    : "Scanning local folder..."}
                 </div>
               ) : visibleFiles.length === 0 ? (
                 <div style={{ textAlign: "center", padding: 48, color: "var(--text-2)", fontSize: 12.5 }}>
@@ -687,6 +880,21 @@ export const ImportModal: React.FC = () => {
                           <div style={{ fontSize: 9.5, color: "var(--text-2)", marginTop: 1 }}>
                             {fmtBytes(f.sizeBytes)} · {f.captureDate}
                           </div>
+                          {selectedPaths.length > 1 && (
+                            <div
+                              style={{
+                                fontSize: 9,
+                                color: "#7dd3fc",
+                                marginTop: 1,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={f.path}
+                            >
+                              {getParentFolderName(f.path)}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );

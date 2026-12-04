@@ -1,13 +1,17 @@
-# AMEZI Lumina Studio (v2.5.2)
+# AMEZI Lumina Studio (v2.5.4)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, and Local GPU AI portrait & outdoor retouching suite — combining **Adobe Lightroom Classic** and **Capture One Pro** workflows with **Local ONNX AI** (DirectML / NVIDIA CUDA GPU).
 
 ---
 
-## Key Highlights (v2.5.2)
+## Key Highlights (v2.5.4)
 
-### 16-bit RAW Develop & Capture One Pro 4-Zone HDR Engine
-- **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
+### 16-bit RAW Develop, Pro Bradford WB & Capture One Pro 4-Zone HDR
+- **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGB16F / RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
+- **Pro White Balance Engine (Bradford LMS Chromatic Adaptation + Camera As-Shot Kelvin):**
+  - Luminance-preserving **Bradford LMS 3×3 Matrix** (zero brightness shift when dragging Temp/Tint) shared across Global WB, Local Masks, and 16-bit Python Export.
+  - Reads true **In-Camera As-Shot Kelvin & Tint** directly from RAW metadata (`2100K–25000K` Mired scale for RAW, relative `-100..+100` for JPEG/PNG, and immutable As-Shot WB readout in `INFO 2`).
+  - Upgraded **5×5 Patch WB Eyedropper (`W`)** with 2D Gauss-Newton Inverse Bradford solver, **Auto WB**, and calibrated WB Presets (`As Shot`, `Daylight`, `Cloudy`, `Shade`, `Tungsten`, `Fluorescent`, `Flash`).
 - **Capture One Pro 4-Zone HDR (Highlights, Shadows, Whites, Blacks):**
   - Halo-free **Edge-Aware Base Illumination** preserves crisp local micro-contrast and cloud/dress texture when recovering Highlights (`-100`) or lifting Shadows (`+100`).
   - **Peak Specular Guard** & clean **Whites** separation (zero bleed onto portrait skin midtones).
@@ -17,16 +21,22 @@
 - **16-bit ICC Color Management:** Analytical 16-bit conversion for **ProPhoto RGB / ROMM RGB**, **Adobe RGB (1998)**, and **Display P3** into sRGB (with LittleCMS fallback for custom ICC profiles).
 - **Capture One-Style Detail & Film Lab:** Halo-suppressed Sharpening, Structure, Clarity, Texture, 6 Film Grain styles (including Color Negative dye-cloud grain), Filmic 3-Way Color Grading, Point Color, Camera Calibration, and Optical Glow / Halation / Lens Flare.
 
-### Lightroom Classic 1:1 Progressive Zoom (Develop & Library Loupe)
-- Zooming in (`>= 75%` of proxy) automatically upgrades from the fast `2048px` Fit proxy to **Full-Sensor 1:1 resolution** (up to `6144px` / GPU `MAX_TEXTURE_SIZE`) with a seamless **Zero-Jump** swap.
-- Displays subtle **`Loading 1:1...`** → **`1:1 HD · W×H`** HUD badge in both Develop (16-bit WebGL2) and Library Loupe (fast camera embedded JPEG / full-RAW decode).
-- Dedicated 2-item RAM-safe 1:1 cache keeps Filmstrip browsing instant without writing 150MB `.npy` files to disk.
+### Ultra-Fast 1:1 Progressive Zoom (`RGB16F` + Idle Pre-Warm)
+- Zooming in (`>= 75%` of proxy) automatically upgrades from `2048px` Fit to **Full-Sensor 1:1 resolution** (up to `6144px` / GPU `MAX_TEXTURE_SIZE`) via **3-channel `RGB16F` Zero-Copy transfer** (25% smaller), 4× faster 1/4-res Chroma NR, **Piggyback 1:1 Cache**, and background **Idle Pre-Warm**.
+- Displays subtle **`Loading 1:1...`** → **`1:1 HD · W×H`** HUD badge in both Develop (16-bit WebGL2) and Library Loupe.
 
-### Pro Brush & Local Masking
-- 60fps aspect-correct cached brush rasterizer with **Flow**, **Density**, **Edge-Aware Auto-Mask**, Dual-Ring Cursor (`[ / ]` size, `Shift + [ / ]` feather, `Shift + Click` straight lines), and Undo Stroke.
-- **Intersect Luminance & Color Range Mask** with Eyedropper, AI Subject / Sky / Background / Face masks, 13 local sliders (including Capture One 4-Zone HDR `Highlights / Shadows / Whites / Blacks`, `Clarity`, `Texture`, `Sharpness`), plus Duplicate & Rename layers.
+### 60–120fps Incremental Brush & 18-Type Lightroom Masking Suite
+- **Zero-Lag 60–120fps Incremental Brush Engine:** Pure-math analytical soft-capsule stamping, dirty-rect `gl.texSubImage2D` GPU updates, DOM-ref Dual-Ring Cursor (`[ / ]` size, `Shift + [ / ]` feather, `Shift + Click` straight lines), `requestAnimationFrame` coalescing, **Flow**, **Density**, and **Edge-Aware Auto-Mask**.
+- **Complete 18-Type Categorized Mask Picker (100% Offline, WebGL2 + 16-bit Export WYSIWYG):**
+  - **Quick AI:** `Subject`, `Sky`, `Background`, `Object Select (Box → GrabCut)`
+  - **Portrait People (AI):** `Face Skin`, `Skin`, `Eyes`, `Eyebrows`, `Lips`, `Teeth`, `Hair`, `Clothing`
+  - **Manual:** `Brush`, `Linear Gradient`, `Radial Gradient`
+  - **Range:** Standalone `Color Range`, `Luminance Range`, and `AI Depth Range` (`Near / Mid / Far`)
+  - Full 13 local sliders per layer (including Bradford WB, Capture One 4-Zone HDR, Clarity, Texture, Sharpness) + Duplicate & Rename.
 
-### Lightroom Classic Workflow, Multi-Select & Auto Sync (ON/OFF)
+### Lightroom Classic Workflow, Filmstrip Filter Bar, Multi-Select & Auto Sync
+- **Develop Filmstrip Filter Bar (`Ctrl+L` reset):** Inline Lightroom Classic filter bar directly above the Filmstrip for **Flag (Pick/Unflag/Reject)**, **1–5★ Rating**, **5 Color Labels**, **Edited / Unedited**, **RAW / JPG**, **Filename Search**, **Sort + Direction**, and filtered count badge — globally synced with Library.
+- **Studio Toast Notifications & Chime:** Non-intrusive toast notifications with Web Audio chime & Windows Desktop Notification for Import, Batch Export (with `Open Folder`), Sync/Paste, Auto Sync, Folder Sync, and AI Batch Match.
 - **Pro Multi-Select:** `Ctrl+A` (preserves active Primary photo), `Ctrl+D`, `Shift+Click` range select, `Ctrl+Click` toggle, Marquee Drag-Box, top-left card checkboxes, **Primary ("Most Selected") preservation** on click like Capture One & Lightroom, Batch Culling (`0–5`, `6–9`, `P / X / U`), and Floating Multi-Select Action Bar.
 - **Auto Sync (ON/OFF) & Synchronize Settings:** Diff-based real-time Auto Sync (`Ctrl+Alt+Shift+A`) in Develop's bottom-right sticky footer with active safety banner (syncs only changed properties without overwriting independent WB/Crop/Local Masks), plus 19-module **Synchronize Settings** dialog (`Ctrl+Shift+S`).
 - **3-State Info Overlay (`I`):** Cycles `Off → Info 1 → Info 2 → Off` in Library Loupe & Develop.
@@ -44,9 +54,9 @@
 - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB Guard**, **Direct USB WPD/MTP Pull**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
 - Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
 
-### Instant Import, Smart Auto-RAM Export & Auto-Updater
-- **Instant `Add` Import & Background Preview Queue:** Single-open RAW thumbnail + C++ `cv2.imwrite` import with background 16-bit preview generation that auto-pauses during Batch Export.
-- **Pro Batch Export Studio v2:** Smart Auto-RAM concurrency, single-pass multi-recipe export, Same Folder as Original, live WYSIWYG preview, watermarks, and KB file-size limiter.
+### Multi-Folder Import, Persistent Export Studio & Auto-Updater
+- **Multi-Select Folders Import (`Ctrl+Click` / `Shift+Click`) & Instant `Add` Queue:** Select multiple folders simultaneously in Import Studio with combined deduplicated previews, removable folder chips, single-open RAW thumbnails, and background 16-bit preview generation.
+- **Pro Batch Export Studio v2 (Auto-Saved Settings):** Automatically remembers your last-used export settings (folder, format, quality, resize, rename template, watermark, metadata, multi-recipes) across restarts with 1-click **Reset Defaults**, Smart Auto-RAM concurrency, single-pass multi-recipe export, and KB file-size limiter.
 - **Built-in Auto-Update Checker & 1-Click Installer:** Offline-safe silent startup check via GitHub Releases (+ Tags fallback), Top Bar update pill, Release Notes modal, live `.exe` download progress bar, and Settings → About update controls.
 
 ### Local GPU AI Studio (DirectML / CUDA / CPU)

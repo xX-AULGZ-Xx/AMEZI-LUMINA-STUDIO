@@ -100,6 +100,7 @@ def _fallback_skin_masks(img_rgb: np.ndarray) -> dict[str, np.ndarray]:
     empty = np.zeros((h, w), dtype=np.float32)
     return {
         "skin": skin,
+        "face_skin": skin,
         "eyes": empty,
         "under_eye": empty,
         "teeth": empty,
@@ -130,6 +131,7 @@ def _run_bisenet_crop(session, crop_rgb: np.ndarray) -> dict[str, np.ndarray]:
         return np.clip(m, 0.0, 1.0)
 
     skin = _class_mask((1, 10, 14), feather=3.5)
+    face_skin = _class_mask((1, 10), feather=2.5)
     brows = _class_mask((2, 3), feather=1.5)
     eyes = _class_mask((4, 5), feather=1.8)
     teeth = _class_mask((11,), feather=1.5)
@@ -138,6 +140,7 @@ def _run_bisenet_crop(session, crop_rgb: np.ndarray) -> dict[str, np.ndarray]:
     under_eye = _derive_under_eye_mask(eyes, skin)
     return {
         "skin": skin,
+        "face_skin": face_skin,
         "brows": brows,
         "eyes": eyes,
         "under_eye": under_eye,

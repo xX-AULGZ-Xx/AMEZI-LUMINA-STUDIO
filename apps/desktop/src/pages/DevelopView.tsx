@@ -32,6 +32,7 @@ import {
   type CropRect,
 } from "../components/CropOverlay";
 import { Filmstrip } from "../components/Filmstrip";
+import { FilmstripFilterBar } from "../components/FilmstripFilterBar";
 import { FlarePinOverlay } from "../components/FlarePinOverlay";
 import { Histogram } from "../components/Histogram";
 import { LoupeInfoOverlay } from "../components/LoupeInfoOverlay";
@@ -45,7 +46,13 @@ import { SpotHealOverlay } from "../components/SpotHealOverlay";
 import { SpotHealPanel } from "../components/SpotHealPanel";
 import { ToneCurveEditor } from "../components/ToneCurveEditor";
 import { computePortraitAutoTone } from "../engine/autoTone";
-import { packMasksToRgba } from "../engine/maskRasterizer";
+import {
+  beginLiveBrushStroke,
+  consumeLiveBrushDirtyRect,
+  finishLiveBrushStroke,
+  packMasksToRgba,
+  paintLiveBrushSegment,
+} from "../engine/maskRasterizer";
 import { blendPresetSafely } from "../engine/presetBlend";
 import { WebGLDevelopEngine } from "../engine/webglDevelop";
 import {
@@ -403,10 +410,54 @@ export const DevelopView: React.FC = () => {
   const recipeMasks: LocalMaskLayer[] = recipe.masks ?? [];
   const activeMaskObj = recipeMasks.find((m) => m.id === activeMaskId) ?? null;
 
-  const loadAiMaskKind = (
-    photoId: string,
-    kind: "subject" | "background" | "skin" | "hair" | "clothing"
-  ) => {
+  type AiMaskKind =
+    | "subject"
+    | "background"
+    | "sky"
+    | "skin"
+    | "face_skin"
+    | "eyes"
+    | "eyebrows"
+    | "lips"
+    | "teeth"
+    | "hair"
+    | "clothing"
+    | "depth";
+
+  const ALL_AI_MASK_KINDS: AiMaskKind[] = [
+    "subject",
+    "background",
+    "sky",
+    "skin",
+    "face_skin",
+    "eyes",
+    "eyebrows",
+    "lips",
+    "teeth",
+    "hair",
+    "clothing",
+    "depth",
+  ];
+
+  const maskTypeToAiKind = (type: LocalMaskLayer["type"]): AiMaskKind | null => {
+    switch (type) {
+      case "ai_subject": return "subject";
+      case "ai_background": return "background";
+      case "ai_sky": return "sky";
+      case "ai_skin": return "skin";
+      case "ai_face_skin": return "face_skin";
+      case "ai_eyes": return "eyes";
+      case "ai_eyebrows": return "eyebrows";
+      case "ai_lips": return "lips";
+      case "ai_teeth": return "teeth";
+      case "ai_hair": return "hair";
+      case "ai_clothing": return "clothing";
+      case "ai_depth": return "depth";
+      default: return null;
+    }
+  };
+
+  const loadAiMaskKind = (photoId: string, kind: AiMaskKind) => {
     const cacheKey = `${photoId}:${kind}`;
     if (aiMaskImagesRef.current[cacheKey]?.complete) return;
     setAiMaskLoading(kind);
@@ -423,6 +474,26 @@ export const DevelopView: React.FC = () => {
     };
   };
 
+  const loadObjectMask = (
+    photoId: string,
+    maskId: string,
+    box: { x: number; y: number; w: number; h: number }
+  ) => {
+    if (box.w <= 0.01 || box.h <= 0.01) return;
+    const cacheKey = `${photoId}:object:${maskId}`;
+    setAiMaskLoading("object");
+    void studioApi
+      .fetchObjectMask(photoId, box)
+      .then((img) => {
+        aiMaskImagesRef.current[cacheKey] = img;
+        setAiMaskLoading((cur) => (cur === "object" ? null : cur));
+        setAiMaskRev((r) => r + 1);
+      })
+      .catch(() => {
+        setAiMaskLoading((cur) => (cur === "object" ? null : cur));
+      });
+  };
+
   const handleAddMask = (type: LocalMaskLayer["type"]) => {
     if (!activeItem) return;
     const latest = getLatestRecipe();
@@ -435,10 +506,56 @@ export const DevelopView: React.FC = () => {
       brush: "Brush",
       ai_subject: "AI Subject",
       ai_background: "AI Background",
+      ai_sky: "AI Sky",
       ai_skin: "AI Skin",
+      ai_face_skin: "AI Face Skin",
+      ai_eyes: "AI Eyes",
+      ai_eyebrows: "AI Eyebrows",
+      ai_lips: "AI Lips",
+      ai_teeth: "AI Teeth",
       ai_hair: "AI Hair",
       ai_clothing: "AI Clothing",
+      ai_depth: "Depth Range",
+      ai_object: "Object Select",
+      color_range: "Color Range",
+      luminance_range: "Luma Range",
     };
+    const initRange =
+      type === "color_range"
+        ? {
+            mode: "color" as const,
+            lumaMin: 0,
+            lumaMax: 1,
+            lumaSmooth: 0.15,
+            colorHue: 30,
+            colorSat: 0.5,
+            colorTolerance: 0.35,
+            colorSmooth: 0.2,
+          }
+        : type === "luminance_range"
+          ? {
+              mode: "luminance" as const,
+              lumaMin: 0.25,
+              lumaMax: 1.0,
+              lumaSmooth: 0.15,
+              colorHue: 30,
+              colorSat: 0.5,
+              colorTolerance: 0.35,
+              colorSmooth: 0.2,
+            }
+          : type === "ai_depth"
+            ? {
+                mode: "off" as const,
+                lumaMin: 0.5,
+                lumaMax: 1.0,
+                lumaSmooth: 0.15,
+                colorHue: 30,
+                colorSat: 0.5,
+                colorTolerance: 0.35,
+                colorSmooth: 0.2,
+              }
+            : undefined;
+
     const newMask: LocalMaskLayer = {
       id: `mask_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name: `${labelMap[type]} ${curMasks.length + 1}`,
@@ -449,21 +566,21 @@ export const DevelopView: React.FC = () => {
       feather: type === "radial" ? 0.55 : type === "brush" ? 0.45 : 0.12,
       radial: { cx: 0.5, cy: 0.45, rx: 0.25, ry: 0.3, angleDeg: 0 },
       linear: { x0: 0.5, y0: 0.12, x1: 0.5, y1: 0.68 },
+      objectBox: { x: 0, y: 0, w: 0, h: 0 },
       strokes: [],
+      ...(initRange ? { rangeMask: initRange } : {}),
       adjustments: defaultMaskAdjustments(),
     };
 
-    if (type === "ai_subject") loadAiMaskKind(activeItem.id, "subject");
-    else if (type === "ai_background") loadAiMaskKind(activeItem.id, "background");
-    else if (type === "ai_skin") loadAiMaskKind(activeItem.id, "skin");
-    else if (type === "ai_hair") loadAiMaskKind(activeItem.id, "hair");
-    else if (type === "ai_clothing") loadAiMaskKind(activeItem.id, "clothing");
+    const aiKind = maskTypeToAiKind(type);
+    if (aiKind) loadAiMaskKind(activeItem.id, aiKind);
 
     setMaskMode(true);
     setCropMode(false);
     setEyedropperActive(false);
     setActiveMaskId(newMask.id);
     setMaskBrushMode(type === "brush" ? "add" : "off");
+    setMaskColorPicking(type === "color_range");
     setShowMaskRedOverlay(true);
     void updateActiveRecipe(
       { ...latest, masks: [...curMasks, newMask] },
@@ -1123,6 +1240,11 @@ export const DevelopView: React.FC = () => {
         setEyedropperActive((a) => !a);
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && k === "l") {
+        e.preventDefault();
+        useStudioStore.getState().resetFilters();
+        return;
+      }
       if (k === "arrowright" && items.length > 0) {
         e.preventDefault();
         useStudioStore.getState().stepSelection(1, e.shiftKey);
@@ -1246,7 +1368,8 @@ export const DevelopView: React.FC = () => {
     mode: "off" | "split" | "side-by-side" | "before" = effectiveCompare,
     sp: number = split,
     editingCrop: boolean = cropMode,
-    draftCrop: CropRect | null = cropDraft
+    draftCrop: CropRect | null = cropDraft,
+    fastInteractive = false
   ) => {
     const engine = engineRef.current;
     const glCanvas = canvasRef.current;
@@ -1281,16 +1404,18 @@ export const DevelopView: React.FC = () => {
         const bCtx = bCanvas.getContext("2d");
         if (bCtx) bCtx.drawImage(glCanvas, 0, 0);
       }
-      engine.render(effectiveRec, "off", sp, false, srcAspect);
+      engine.render(effectiveRec, "off", sp, false, srcAspect, fastInteractive);
     } else {
       engine.render(
         effectiveRec,
         editingCrop || mode === "side-by-side" ? "off" : mode,
         sp,
         editingCrop,
-        srcAspect
+        srcAspect,
+        fastInteractive
       );
     }
+    if (fastInteractive) return;
     // Debounce Histogram/Vectorscope state bump so rapid photo switches never trigger 6x React re-renders
     if (histTimerRef.current !== null) {
       window.clearTimeout(histTimerRef.current);
@@ -1634,6 +1759,8 @@ export const DevelopView: React.FC = () => {
       feather: m.feather,
       radial: m.radial,
       linear: m.linear,
+      objectBox: m.objectBox,
+      depthRange: m.type === "ai_depth" ? m.rangeMask : undefined,
       strokes: m.strokes,
     }))
   );
@@ -1645,18 +1772,30 @@ export const DevelopView: React.FC = () => {
       return;
     }
     hadMasksRef.current = recipeMasks.length > 0;
-    // Ensure any AI mask layers on this photo have their cached grayscale matte loaded
+    // Ensure any AI / Object mask layers on this photo have their cached grayscale matte loaded
     for (const m of recipeMasks.slice(0, 8)) {
-      if (m.type === "ai_subject") loadAiMaskKind(activeItem.id, "subject");
-      else if (m.type === "ai_background") loadAiMaskKind(activeItem.id, "background");
-      else if (m.type === "ai_skin") loadAiMaskKind(activeItem.id, "skin");
-      else if (m.type === "ai_hair") loadAiMaskKind(activeItem.id, "hair");
-      else if (m.type === "ai_clothing") loadAiMaskKind(activeItem.id, "clothing");
+      const k = maskTypeToAiKind(m.type);
+      if (k) loadAiMaskKind(activeItem.id, k);
+      else if (
+        m.type === "ai_object" &&
+        m.objectBox &&
+        m.objectBox.w > 0.01 &&
+        m.objectBox.h > 0.01 &&
+        !aiMaskImagesRef.current[`${activeItem.id}:object:${m.id}`]
+      ) {
+        loadObjectMask(activeItem.id, m.id, m.objectBox);
+      }
     }
     const aiMap: Record<string, HTMLImageElement> = {};
-    for (const kind of ["subject", "background", "skin", "hair", "clothing"] as const) {
+    for (const kind of ALL_AI_MASK_KINDS) {
       const img = aiMaskImagesRef.current[`${activeItem.id}:${kind}`];
       if (img) aiMap[kind] = img;
+    }
+    for (const m of recipeMasks.slice(0, 8)) {
+      if (m.type === "ai_object") {
+        const img = aiMaskImagesRef.current[`${activeItem.id}:object:${m.id}`];
+        if (img) aiMap[`object:${m.id}`] = img;
+      }
     }
     const maskImgW = canvasRef.current?.width || activeItem.width || 1024;
     const maskImgH = canvasRef.current?.height || activeItem.height || 1024;
@@ -1672,6 +1811,104 @@ export const DevelopView: React.FC = () => {
       renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
     }
   }, [activeItem?.id, maskGeoSignature, aiMaskRev]);
+
+  // Phase 70: 60-120fps Live Incremental Brush Painting (0 React re-renders during drag, 1 texSubImage2D per VSync)
+  const liveBrushRafRef = useRef<number | null>(null);
+
+  const flushLiveBrushFrame = () => {
+    liveBrushRafRef.current = null;
+    const engine = engineRef.current;
+    if (!engine) return;
+    const dirty = consumeLiveBrushDirtyRect();
+    if (dirty) {
+      engine.uploadMaskSubRect(dirty.packIndex, dirty.x, dirty.y, dirty.w, dirty.h, dirty.subRgba);
+    }
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft, true);
+    }
+  };
+
+  const handleLiveBrushStart = (
+    strokeConfig: Omit<import("../types/studio").LocalMaskBrushStroke, "points">,
+    initialPts: [number, number][]
+  ) => {
+    if (!activeItem || !engineRef.current || !activeMaskObj) return;
+    const latestRec = getLatestRecipe();
+    const masks = latestRec.masks ?? [];
+    const idx = masks.findIndex((m) => m.id === activeMaskObj.id);
+    if (idx < 0) return;
+
+    const aiMap: Record<string, HTMLImageElement> = {};
+    for (const kind of ALL_AI_MASK_KINDS) {
+      const img = aiMaskImagesRef.current[`${activeItem.id}:${kind}`];
+      if (img) aiMap[kind] = img;
+    }
+    for (const m of masks.slice(0, 8)) {
+      if (m.type === "ai_object") {
+        const img = aiMaskImagesRef.current[`${activeItem.id}:object:${m.id}`];
+        if (img) aiMap[`object:${m.id}`] = img;
+      }
+    }
+    const maskImgW = canvasRef.current?.width || activeItem.width || 1024;
+    const maskImgH = canvasRef.current?.height || activeItem.height || 1024;
+
+    const init = beginLiveBrushStroke(
+      masks,
+      idx,
+      aiMap,
+      maskImgW,
+      maskImgH,
+      canvasRef.current,
+      strokeConfig,
+      initialPts
+    );
+    if (!init) return;
+    engineRef.current.setMaskOverlayIndex(idx);
+    engineRef.current.uploadMaskPacks(init.pack0, init.pack1, init.width, init.height);
+    // Clear initial dirty rect since full pack was just uploaded
+    consumeLiveBrushDirtyRect();
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      renderViewport(latestRec, effectiveCompare, split, cropMode, cropDraft, true);
+    }
+  };
+
+  const handleLiveBrushSegment = (prevPt: [number, number], curPt: [number, number]) => {
+    const updated = paintLiveBrushSegment(prevPt[0], prevPt[1], curPt[0], curPt[1]);
+    if (updated && liveBrushRafRef.current === null) {
+      liveBrushRafRef.current = window.requestAnimationFrame(flushLiveBrushFrame);
+    }
+  };
+
+  const handleLiveBrushEnd = (completedStroke: import("../types/studio").LocalMaskBrushStroke) => {
+    if (liveBrushRafRef.current !== null) {
+      window.cancelAnimationFrame(liveBrushRafRef.current);
+      liveBrushRafRef.current = null;
+    }
+    const engine = engineRef.current;
+    const dirty = consumeLiveBrushDirtyRect();
+    if (dirty && engine) {
+      engine.uploadMaskSubRect(dirty.packIndex, dirty.x, dirty.y, dirty.w, dirty.h, dirty.subRgba);
+    }
+    const latestRec = getLatestRecipe();
+    const masks = latestRec.masks ?? [];
+    const target = masks.find((m) => m.id === activeMaskObj?.id);
+    if (!target) {
+      finishLiveBrushStroke();
+      return;
+    }
+    const nextLayer = { ...target, strokes: [...target.strokes, completedStroke] };
+    // Pre-populate WeakMap layerCache so React effect after commit hits cache in 0ms!
+    finishLiveBrushStroke(nextLayer);
+    handleUpdateMask(nextLayer, true);
+    // Immediately restore full-quality Optical / Sharpening render on mouseup
+    if (canvasRef.current && canvasRef.current.width > 0) {
+      const nextRec: EditRecipe = {
+        ...latestRec,
+        masks: masks.map((m) => (m.id === nextLayer.id ? nextLayer : m)),
+      };
+      renderViewport(nextRec, effectiveCompare, split, cropMode, cropDraft, false);
+    }
+  };
 
   // Update Ruby Red / B&W Matte mask overlay index & mode in WebGL2
   useEffect(() => {
@@ -3841,8 +4078,17 @@ export const DevelopView: React.FC = () => {
                           setShowMaskRedOverlay(true);
                         }}
                         onBrushStrokeStart={() => setShowMaskRedOverlay(true)}
+                        onObjectBoxSelect={(box) => {
+                          if (!activeItem || !activeMaskObj) return;
+                          handleUpdateMask({ ...activeMaskObj, objectBox: box }, true);
+                          loadObjectMask(activeItem.id, activeMaskObj.id, box);
+                          setShowMaskRedOverlay(true);
+                        }}
                         onBrushRadiusChange={setBrushRadius}
                         onUpdateMask={handleUpdateMask}
+                        onLiveBrushStart={handleLiveBrushStart}
+                        onLiveBrushSegment={handleLiveBrushSegment}
+                        onLiveBrushEnd={handleLiveBrushEnd}
                       />
                     )}
 
@@ -7599,9 +7845,11 @@ export const DevelopView: React.FC = () => {
         onResetSize={() => setFilmstripHeight(112)}
       />
 
-      {/* Pro Bottom Filmstrip (Wheel -> Horizontal, Drag-to-Scroll, Auto-Center) */}
+      {/* Pro Bottom Filmstrip + Lightroom Classic Filter Bar */}
       {filmstripOpen && (
-        <Filmstrip
+        <>
+          <FilmstripFilterBar />
+          <Filmstrip
           items={items}
           activeId={activeId}
           selectedIds={selectedIds}
@@ -7614,6 +7862,7 @@ export const DevelopView: React.FC = () => {
             setCtxMenu({ x: e.clientX, y: e.clientY, item, surface: "filmstrip" });
           }}
         />
+        </>
       )}
 
       <PhotoContextMenu

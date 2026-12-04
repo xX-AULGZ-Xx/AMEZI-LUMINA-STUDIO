@@ -1,6 +1,6 @@
 import React, { useRef, useState } from "react";
 import { usePhotoshopBrushResize } from "../hooks/usePhotoshopBrushResize";
-import type { LocalMaskLayer } from "../types/studio";
+import type { LocalMaskLayer, LocalMaskBrushStroke } from "../types/studio";
 
 interface MaskCanvasOverlayProps {
   activeMask: LocalMaskLayer | null;
@@ -12,9 +12,16 @@ interface MaskCanvasOverlayProps {
   brushAutoMask?: boolean;
   colorPicking?: boolean;
   onPickColorRange?: (nx: number, ny: number) => void;
+  onObjectBoxSelect?: (box: { x: number; y: number; w: number; h: number }) => void;
   onBrushStrokeStart?: () => void;
   onBrushRadiusChange?: (r: number) => void;
   onUpdateMask: (next: LocalMaskLayer, commit: boolean) => void;
+  onLiveBrushStart?: (
+    strokeConfig: Omit<LocalMaskBrushStroke, "points">,
+    initialPts: [number, number][]
+  ) => void;
+  onLiveBrushSegment?: (prevPt: [number, number], curPt: [number, number]) => void;
+  onLiveBrushEnd?: (completedStroke: LocalMaskBrushStroke) => void;
 }
 
 /**
@@ -36,14 +43,21 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
   brushAutoMask = false,
   colorPicking = false,
   onPickColorRange,
+  onObjectBoxSelect,
   onBrushStrokeStart,
   onBrushRadiusChange,
   onUpdateMask,
+  onLiveBrushStart,
+  onLiveBrushSegment,
+  onLiveBrushEnd,
 }) => {
   const boxRef = useRef<HTMLDivElement | null>(null);
-  const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const cursorRef = useRef<HTMLDivElement | null>(null);
   const strokePointsRef = useRef<[number, number][]>([]);
+  const activeStrokeConfigRef = useRef<Omit<LocalMaskBrushStroke, "points"> | null>(null);
   const drawingRef = useRef(false);
+  const objStartRef = useRef<[number, number] | null>(null);
+  const [objDragBox, setObjDragBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
 
   const psResize = usePhotoshopBrushResize({
     radius: brushRadius,
@@ -124,8 +138,7 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
         }
       }
       strokePointsRef.current = [...initialPts];
-      const newStroke = {
-        points: initialPts,
+      const strokeConfig: Omit<LocalMaskBrushStroke, "points"> = {
         radius: brushRadius,
         feather: activeMask.feather,
         erase: useErase,
@@ -133,34 +146,55 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
         density: brushDensity,
         autoMask: brushAutoMask,
       };
-      onUpdateMask({ ...activeMask, strokes: [...activeMask.strokes, newStroke] }, false);
+      activeStrokeConfigRef.current = strokeConfig;
+      if (onLiveBrushStart) {
+        onLiveBrushStart(strokeConfig, initialPts);
+      } else {
+        const newStroke: LocalMaskBrushStroke = { ...strokeConfig, points: initialPts };
+        onUpdateMask({ ...activeMask, strokes: [...activeMask.strokes, newStroke] }, false);
+      }
     };
 
     const handleMouseMove = (e: React.MouseEvent) => {
       if (psResize.resizing) return;
       const pt = getNormPos(e.clientX, e.clientY);
-      if (pt) setCursorPos({ x: pt[0], y: pt[1] });
+      if (pt && cursorRef.current) {
+        cursorRef.current.style.left = `${pt[0] * 100}%`;
+        cursorRef.current.style.top = `${pt[1] * 100}%`;
+        cursorRef.current.style.display = "flex";
+      }
       if (!drawingRef.current || !pt) return;
       e.stopPropagation();
       const pts = strokePointsRef.current;
       const last = pts[pts.length - 1];
-      if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.004) return;
+      if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0025) return;
       pts.push(pt);
-      const strokes = [...activeMask.strokes];
-      if (strokes.length > 0) {
-        strokes[strokes.length - 1] = {
-          ...strokes[strokes.length - 1],
-          points: [...pts],
-        };
-        onUpdateMask({ ...activeMask, strokes }, false);
+      if (onLiveBrushSegment && last) {
+        onLiveBrushSegment(last, pt);
+      } else if (!onLiveBrushStart) {
+        const strokes = [...activeMask.strokes];
+        if (strokes.length > 0) {
+          strokes[strokes.length - 1] = {
+            ...strokes[strokes.length - 1],
+            points: [...pts],
+          };
+          onUpdateMask({ ...activeMask, strokes }, false);
+        }
       }
     };
 
     const finishStroke = () => {
       if (!drawingRef.current) return;
       drawingRef.current = false;
+      const pts = strokePointsRef.current;
+      const cfg = activeStrokeConfigRef.current;
       strokePointsRef.current = [];
-      onUpdateMask(activeMask, true);
+      activeStrokeConfigRef.current = null;
+      if (onLiveBrushEnd && cfg && pts.length > 0) {
+        onLiveBrushEnd({ ...cfg, points: pts });
+      } else {
+        onUpdateMask(activeMask, true);
+      }
     };
 
     const boxEl = boxRef.current;
@@ -169,7 +203,6 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
       : 500;
     const brushDiamPx = Math.max(6, brushRadius * 2 * minUnscaled);
     const innerDiamPx = Math.max(2, brushDiamPx * Math.max(0.05, 1 - activeMask.feather));
-    const activeCenter = psResize.resizing && psResize.anchor ? psResize.anchor : cursorPos;
     const hardStopPct = Math.round(Math.max(0, 1 - activeMask.feather) * 100);
     const ringColor = psResize.resizing ? "#f87171" : isErase ? "#f87171" : "#4ade80";
 
@@ -188,67 +221,69 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
         onMouseMove={handleMouseMove}
         onMouseUp={finishStroke}
         onMouseLeave={() => {
-          if (!psResize.resizing) setCursorPos(null);
+          if (!psResize.resizing && cursorRef.current) {
+            cursorRef.current.style.display = "none";
+          }
           finishStroke();
         }}
       >
-        {activeCenter && (
-          <div
-            style={{
-              position: "absolute",
-              left: `${activeCenter.x * 100}%`,
-              top: `${activeCenter.y * 100}%`,
-              width: brushDiamPx,
-              height: brushDiamPx,
-              transform: "translate(-50%, -50%)",
-              borderRadius: "50%",
-              background: psResize.resizing
-                ? `radial-gradient(circle, rgba(239,68,68,0.68) 0%, rgba(239,68,68,0.52) ${hardStopPct}%, rgba(239,68,68,0.0) 100%)`
-                : "transparent",
-              border: `${strokeW}px ${activeMask.feather > 0.08 && !psResize.resizing ? "dashed" : "solid"} ${ringColor}`,
-              boxShadow: "0 0 0 1px rgba(0,0,0,0.6)",
-              pointerEvents: "none",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: ringColor,
-              fontSize: 12 * invScale,
-              fontWeight: 700,
-            }}
-          >
-            {/* Inner Hard-Core Ring (Lightroom Dual-Ring Cursor) */}
-            {!psResize.resizing && activeMask.feather > 0.08 && (
-              <div
-                style={{
-                  position: "absolute",
-                  width: innerDiamPx,
-                  height: innerDiamPx,
-                  borderRadius: "50%",
-                  border: `${Math.max(1, strokeW * 0.85)}px solid ${ringColor}`,
-                  opacity: 0.9,
-                  pointerEvents: "none",
-                }}
-              />
-            )}
-            {!psResize.resizing && (isErase ? "−" : "+")}
-            {!psResize.resizing && brushAutoMask && (
-              <span
-                style={{
-                  position: "absolute",
-                  bottom: -14 * invScale,
-                  fontSize: 8 * invScale,
-                  background: "rgba(15,23,42,0.85)",
-                  color: "#38bdf8",
-                  padding: `${1 * invScale}px ${4 * invScale}px`,
-                  borderRadius: 3 * invScale,
-                  letterSpacing: 0.4,
-                }}
-              >
-                AUTO
-              </span>
-            )}
-          </div>
-        )}
+        <div
+          ref={cursorRef}
+          style={{
+            position: "absolute",
+            left: psResize.resizing && psResize.anchor ? `${psResize.anchor.x * 100}%` : "-9999px",
+            top: psResize.resizing && psResize.anchor ? `${psResize.anchor.y * 100}%` : "-9999px",
+            width: brushDiamPx,
+            height: brushDiamPx,
+            transform: "translate(-50%, -50%)",
+            borderRadius: "50%",
+            background: psResize.resizing
+              ? `radial-gradient(circle, rgba(239,68,68,0.68) 0%, rgba(239,68,68,0.52) ${hardStopPct}%, rgba(239,68,68,0.0) 100%)`
+              : "transparent",
+            border: `${strokeW}px ${activeMask.feather > 0.08 && !psResize.resizing ? "dashed" : "solid"} ${ringColor}`,
+            boxShadow: "0 0 0 1px rgba(0,0,0,0.6)",
+            pointerEvents: "none",
+            display: psResize.resizing && psResize.anchor ? "flex" : "none",
+            alignItems: "center",
+            justifyContent: "center",
+            color: ringColor,
+            fontSize: 12 * invScale,
+            fontWeight: 700,
+            willChange: "left, top",
+          }}
+        >
+          {/* Inner Hard-Core Ring (Lightroom Dual-Ring Cursor) */}
+          {!psResize.resizing && activeMask.feather > 0.08 && (
+            <div
+              style={{
+                position: "absolute",
+                width: innerDiamPx,
+                height: innerDiamPx,
+                borderRadius: "50%",
+                border: `${Math.max(1, strokeW * 0.85)}px solid ${ringColor}`,
+                opacity: 0.9,
+                pointerEvents: "none",
+              }}
+            />
+          )}
+          {!psResize.resizing && (isErase ? "−" : "+")}
+          {!psResize.resizing && brushAutoMask && (
+            <span
+              style={{
+                position: "absolute",
+                bottom: -14 * invScale,
+                fontSize: 8 * invScale,
+                background: "rgba(15,23,42,0.85)",
+                color: "#38bdf8",
+                padding: `${1 * invScale}px ${4 * invScale}px`,
+                borderRadius: 3 * invScale,
+                letterSpacing: 0.4,
+              }}
+            >
+              AUTO
+            </span>
+          )}
+        </div>
         {psResize.resizing && psResize.anchor && (
           <div
             style={{
@@ -450,6 +485,80 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
           }}
           title="Drag Linear Gradient End (0% strength)"
         />
+      </div>
+    );
+  }
+
+  // --- OBJECT SELECT BOX DRAG MODE (Phase 71: Drag rectangle -> GrabCut AI cutout) ---
+  if (activeMask.type === "ai_object" && !isBrushActive) {
+    const shownBox =
+      objDragBox ??
+      (activeMask.objectBox && activeMask.objectBox.w > 0.01 && activeMask.objectBox.h > 0.01
+        ? activeMask.objectBox
+        : null);
+
+    return (
+      <div
+        ref={boxRef}
+        style={{
+          position: "absolute",
+          inset: 0,
+          zIndex: 10,
+          cursor: "crosshair",
+          pointerEvents: "auto",
+        }}
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          e.stopPropagation();
+          const pt = getNormPos(e.clientX, e.clientY);
+          if (!pt) return;
+          objStartRef.current = pt;
+          setObjDragBox({ x: pt[0], y: pt[1], w: 0, h: 0 });
+        }}
+        onMouseMove={(e) => {
+          if (!objStartRef.current) return;
+          const pt = getNormPos(e.clientX, e.clientY);
+          if (!pt) return;
+          const [sx, sy] = objStartRef.current;
+          setObjDragBox({
+            x: Math.min(sx, pt[0]),
+            y: Math.min(sy, pt[1]),
+            w: Math.abs(pt[0] - sx),
+            h: Math.abs(pt[1] - sy),
+          });
+        }}
+        onMouseUp={() => {
+          if (!objStartRef.current) return;
+          const finalBox = objDragBox;
+          objStartRef.current = null;
+          setObjDragBox(null);
+          if (finalBox && finalBox.w > 0.015 && finalBox.h > 0.015) {
+            onObjectBoxSelect?.(finalBox);
+          }
+        }}
+        onMouseLeave={() => {
+          if (objStartRef.current) {
+            objStartRef.current = null;
+            setObjDragBox(null);
+          }
+        }}
+      >
+        {shownBox && shownBox.w > 0.005 && shownBox.h > 0.005 && (
+          <div
+            style={{
+              position: "absolute",
+              left: `${shownBox.x * 100}%`,
+              top: `${shownBox.y * 100}%`,
+              width: `${shownBox.w * 100}%`,
+              height: `${shownBox.h * 100}%`,
+              border: `${strokeW * 1.2}px dashed #38bdf8`,
+              background: objDragBox ? "rgba(56,189,248,0.14)" : "transparent",
+              boxShadow: "0 0 0 1px rgba(0,0,0,0.55)",
+              pointerEvents: "none",
+              borderRadius: 3 * invScale,
+            }}
+          />
+        )}
       </div>
     );
   }

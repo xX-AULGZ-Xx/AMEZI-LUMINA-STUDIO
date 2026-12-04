@@ -270,8 +270,45 @@ export const studioApi = {
     return params;
   },
 
-  aiMaskUrl: (vcId: string, kind: "subject" | "background" | "skin" | "hair" | "clothing") =>
-    `${API_BASE}/api/develop/${vcId}/ai-mask?kind=${kind}&v=2`,
+  aiMaskUrl: (
+    vcId: string,
+    kind:
+      | "subject"
+      | "background"
+      | "sky"
+      | "skin"
+      | "face_skin"
+      | "eyes"
+      | "eyebrows"
+      | "lips"
+      | "teeth"
+      | "hair"
+      | "clothing"
+      | "depth"
+  ) => `${API_BASE}/api/develop/${vcId}/ai-mask?kind=${kind}&v=2`,
+
+  fetchObjectMask: async (
+    vcId: string,
+    box: { x: number; y: number; w: number; h: number }
+  ): Promise<HTMLImageElement> => {
+    const res = await fetch(`${API_BASE}/api/develop/${vcId}/object-mask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(box),
+    });
+    if (!res.ok) throw new Error(`Object mask failed (${res.status})`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = (err) => {
+        URL.revokeObjectURL(url);
+        reject(err);
+      };
+      img.src = url;
+    });
+  },
 
   redecodeRaw: (vcId: string, rawSettings: RawSettings) =>
     req<{ ok: boolean; width: number; height: number }>(`/api/develop/${vcId}/redecode-raw`, {

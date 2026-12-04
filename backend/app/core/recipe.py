@@ -208,6 +208,13 @@ class MaskRangeSettings(BaseModel):
     colorSmooth: float = Field(default=0.20, ge=0.01, le=0.5)
 
 
+class MaskObjectBox(BaseModel):
+    x: float = Field(default=0.0, ge=0.0, le=1.0)
+    y: float = Field(default=0.0, ge=0.0, le=1.0)
+    w: float = Field(default=0.0, ge=0.0, le=1.0)
+    h: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
 class LocalMaskLayer(BaseModel):
     id: str
     name: str = "Mask"
@@ -217,9 +224,19 @@ class LocalMaskLayer(BaseModel):
         "brush",
         "ai_subject",
         "ai_background",
+        "ai_sky",
         "ai_skin",
+        "ai_face_skin",
+        "ai_eyes",
+        "ai_eyebrows",
+        "ai_lips",
+        "ai_teeth",
         "ai_hair",
         "ai_clothing",
+        "ai_depth",
+        "ai_object",
+        "color_range",
+        "luminance_range",
     ] = "radial"
     enabled: bool = True
     invert: bool = False
@@ -227,6 +244,7 @@ class LocalMaskLayer(BaseModel):
     feather: float = Field(default=0.5, ge=0.0, le=1.0)
     radial: MaskRadialGeometry = Field(default_factory=MaskRadialGeometry)
     linear: MaskLinearGeometry = Field(default_factory=MaskLinearGeometry)
+    objectBox: MaskObjectBox = Field(default_factory=MaskObjectBox)
     strokes: list[MaskBrushStroke] = Field(default_factory=list)
     rangeMask: MaskRangeSettings = Field(default_factory=MaskRangeSettings)
     adjustments: MaskAdjustments = Field(default_factory=MaskAdjustments)

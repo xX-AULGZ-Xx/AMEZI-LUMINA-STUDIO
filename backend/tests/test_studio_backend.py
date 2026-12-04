@@ -3798,3 +3798,72 @@ def test_phase69_camera_as_shot_wb_extraction_and_headers(tmp_path: Path) -> Non
     res = client.get(f"/api/media/{vc_id}/proxy16?maxEdge=512&format=rgb16")
     assert res.status_code == 200
     assert "x-camera-wb-kelvin" not in res.headers
+
+
+def test_phase71_pro_masking_types_sky_portrait_depth_range_and_object(tmp_path: Path) -> None:
+    """Verify Phase 71 18-type Lightroom Masking Suite (Sky, Portrait People, Depth, Range, GrabCut Object)."""
+    import io
+    from PIL import Image
+    from app.core.recipe import LocalMaskLayer, MaskObjectBox, MaskRangeSettings
+    from app.pipeline.local_masks import apply_local_masks, rasterize_mask_layer
+
+    # Create a clear synthetic scene: blue sky top, dark background, bright orange center object
+    arr = np.zeros((256, 256, 3), dtype=np.uint8)
+    arr[:80, :, :] = [110, 175, 245]  # sky
+    arr[80:, :, :] = [28, 32, 38]  # dark studio ground
+    arr[110:210, 88:168, :] = [235, 130, 60]  # distinct center object
+    img_path = tmp_path / "phase71_mask_scene.jpg"
+    Image.fromarray(arr).save(img_path, quality=94)
+
+    app = create_app(data_dir=tmp_path / "data_p71")
+    client = TestClient(app)
+    assert client.post("/api/catalog/import", json={"paths": [str(img_path)]}).status_code == 200
+    vc_id = client.get("/api/catalog/items").json()["items"][0]["id"]
+
+    # 1. Verify all new /ai-mask kinds return 200 PNG
+    for kind in ("sky", "depth", "face_skin", "eyes", "eyebrows", "lips", "teeth"):
+        r = client.get(f"/api/develop/{vc_id}/ai-mask?kind={kind}")
+        assert r.status_code == 200, f"ai-mask kind={kind} failed: {r.status_code}"
+        assert r.headers["content-type"].startswith("image/png")
+
+    # 2. Verify POST /object-mask GrabCut segments the bright center object cleanly
+    obj_res = client.post(
+        f"/api/develop/{vc_id}/object-mask",
+        json={"x": 0.30, "y": 0.39, "w": 0.40, "h": 0.47},
+    )
+    assert obj_res.status_code == 200
+    assert obj_res.headers["content-type"].startswith("image/png")
+    obj_img = np.asarray(Image.open(io.BytesIO(obj_res.content)).convert("L"), dtype=np.float32) / 255.0
+    center_cov = float(obj_img[130:190, 108:148].mean())
+    corner_bleed = float(obj_img[10:40, 10:40].mean())
+    assert center_cov > 0.65, f"Expected GrabCut foreground > 0.65, got {center_cov}"
+    assert corner_bleed < 0.15, f"Expected GrabCut background bleed < 0.15, got {corner_bleed}"
+
+    # 3. Verify standalone color_range, luminance_range, ai_depth & ai_object in Python 16-bit pipeline
+    img_f = arr.astype(np.float32) / 255.0
+    depth_map = np.linspace(0.0, 1.0, 256, dtype=np.float32)[:, None] * np.ones((1, 256), dtype=np.float32)
+    m_depth = LocalMaskLayer(
+        id="m_depth",
+        type="ai_depth",
+        rangeMask=MaskRangeSettings(mode="off", lumaMin=0.6, lumaMax=1.0, lumaSmooth=0.1),
+    )
+    m_depth.adjustments.exposure = 1.0
+    dm = rasterize_mask_layer(m_depth, 256, 256, ctx_masks={"depth": depth_map}, guide_rgb=img_f)
+    assert float(dm[220:, :].mean()) > 0.8 and float(dm[:50, :].mean()) < 0.1
+
+    m_luma = LocalMaskLayer(
+        id="m_luma",
+        type="luminance_range",
+        rangeMask=MaskRangeSettings(mode="luminance", lumaMin=0.5, lumaMax=1.0, lumaSmooth=0.1),
+    )
+    m_luma.adjustments.exposure = -0.8
+    out_luma = apply_local_masks(img_f, [m_luma])
+    assert float(out_luma[:50, :].mean()) < float(img_f[:50, :].mean()) - 0.05
+
+    m_obj = LocalMaskLayer(
+        id="m_obj",
+        type="ai_object",
+        objectBox=MaskObjectBox(x=0.30, y=0.39, w=0.40, h=0.47),
+    )
+    om = rasterize_mask_layer(m_obj, 256, 256, guide_rgb=img_f)
+    assert float(om[130:190, 108:148].mean()) > 0.65

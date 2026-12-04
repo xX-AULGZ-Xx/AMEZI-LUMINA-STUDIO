@@ -1311,11 +1311,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/develop/{vc_id}/ai-mask")
     def get_ai_mask(
         vc_id: str,
-        kind: str = Query(default="subject", pattern="^(subject|background|skin|hair|clothing)$"),
+        kind: str = Query(
+            default="subject",
+            pattern="^(subject|background|sky|skin|face_skin|eyes|eyebrows|lips|teeth|hair|clothing|depth)$",
+        ),
     ) -> Response:
         """
         Generate & cache a crisp 1024px grayscale AI matte (MODNet Subject/Background,
-        BiSeNet Skin/Hair, or Derived Clothing) for 1-Click Local Masking in WebGL2.
+        BiSeNet Skin/Face/Eyes/Eyebrows/Lips/Teeth/Hair, Derived Clothing, U-2-Net Sky,
+        or Depth Anything V2 Depth) for 1-Click Local Masking in WebGL2.
         """
         try:
             item = catalog.get_virtual_copy(vc_id)
@@ -1328,30 +1332,60 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         img = load_image_float32(Path(item["proxyPath"]), max_edge=1024)
         dummy_recipe = EditRecipe()
-        dummy_recipe.retouch.enabled = True
-        if kind in ("subject", "background", "clothing"):
-            dummy_recipe.retouch.backdropClean = 0.5
-        if kind == "clothing":
-            dummy_recipe.retouch.clothingDeWrinkle = 0.5
         ctx = PipelineContext(
             image_hash=item["fileHash"],
             metadata={"src_path": item["filePath"]},
         )
-        stage_registry._stages["face_parse"].run(img, dummy_recipe, ctx)
-
         h, w = img.shape[:2]
-        if kind == "skin":
-            matte = ctx.masks.get("skin")
-        elif kind == "hair":
-            matte = ctx.masks.get("hair")
-        elif kind == "clothing":
-            matte = ctx.masks.get("clothing")
+
+        if kind == "sky":
+            dummy_recipe.retouch.enabled = True
+            dummy_recipe.retouch.backdropClean = 0.5
+            stage_registry._stages["face_parse"].run(img, dummy_recipe, ctx)
+            dummy_recipe.skyReplace.enabled = True
+            dummy_recipe.skyReplace.opacity = 0.0
+            stage_registry._stages["sky_replace"].run(img, dummy_recipe, ctx)
+            matte = ctx.masks.get("sky")
+        elif kind == "depth":
+            dummy_recipe.retouch.enabled = True
+            dummy_recipe.retouch.backdropClean = 0.5
+            stage_registry._stages["face_parse"].run(img, dummy_recipe, ctx)
+            lb_stage = stage_registry._stages.get("lens_blur")
+            if lb_stage is not None and hasattr(lb_stage, "_estimate_depth_map"):
+                matte = lb_stage._estimate_depth_map(img, ctx)
+            else:
+                matte = ctx.masks.get("depth")
         else:
-            matte = ctx.masks.get("subject")
-            if matte is None and "backdrop" in ctx.masks:
-                matte = np.clip(1.0 - ctx.masks["backdrop"], 0.0, 1.0)
-            if matte is not None and kind == "background":
-                matte = 1.0 - matte
+            dummy_recipe.retouch.enabled = True
+            if kind in ("subject", "background", "clothing"):
+                dummy_recipe.retouch.backdropClean = 0.5
+            if kind == "clothing":
+                dummy_recipe.retouch.clothingDeWrinkle = 0.5
+            stage_registry._stages["face_parse"].run(img, dummy_recipe, ctx)
+            if kind == "skin":
+                matte = ctx.masks.get("skin")
+            elif kind == "face_skin":
+                matte = ctx.masks.get("face_skin")
+                if matte is None:
+                    matte = ctx.masks.get("skin")
+            elif kind == "eyes":
+                matte = ctx.masks.get("eyes")
+            elif kind == "eyebrows":
+                matte = ctx.masks.get("brows")
+            elif kind == "lips":
+                matte = ctx.masks.get("lips")
+            elif kind == "teeth":
+                matte = ctx.masks.get("teeth")
+            elif kind == "hair":
+                matte = ctx.masks.get("hair")
+            elif kind == "clothing":
+                matte = ctx.masks.get("clothing")
+            else:
+                matte = ctx.masks.get("subject")
+                if matte is None and "backdrop" in ctx.masks:
+                    matte = np.clip(1.0 - ctx.masks["backdrop"], 0.0, 1.0)
+                if matte is not None and kind == "background":
+                    matte = 1.0 - matte
 
         if matte is None:
             matte = np.zeros((h, w), dtype=np.float32)
@@ -1359,6 +1393,34 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         u8 = np.clip(matte * 255.0, 0, 255).astype(np.uint8)
         pil_m = Image.fromarray(u8, mode="L")
         pil_m.save(cache_path, format="PNG")
+        return FileResponse(str(cache_path), media_type="image/png")
+
+    @app.post("/api/develop/{vc_id}/object-mask")
+    def generate_object_mask(
+        vc_id: str,
+        body: dict[str, float],
+    ) -> Response:
+        """Phase 71: Lightroom-style Object Select (GrabCut + edge refinement) from normalized box {x,y,w,h}."""
+        from app.pipeline.local_masks import segment_object_grabcut
+
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        bx = float(np.clip(body.get("x", 0.0), 0.0, 1.0))
+        by = float(np.clip(body.get("y", 0.0), 0.0, 1.0))
+        bw = float(np.clip(body.get("w", 0.0), 0.0, 1.0))
+        bh = float(np.clip(body.get("h", 0.0), 0.0, 1.0))
+        box_key = f"{int(round(bx * 1000))}_{int(round(by * 1000))}_{int(round(bw * 1000))}_{int(round(bh * 1000))}"
+        cache_path = catalog.cache_dir / f"{item['fileHash']}_objmask_{box_key}.png"
+        if cache_path.exists():
+            return FileResponse(str(cache_path), media_type="image/png")
+
+        img = load_image_float32(Path(item["proxyPath"]), max_edge=1024)
+        matte = segment_object_grabcut(img, (bx, by, bw, bh))
+        u8 = np.clip(matte * 255.0, 0, 255).astype(np.uint8)
+        Image.fromarray(u8, mode="L").save(cache_path, format="PNG")
         return FileResponse(str(cache_path), media_type="image/png")
 
     @app.get("/api/develop/{vc_id}/profile-params")

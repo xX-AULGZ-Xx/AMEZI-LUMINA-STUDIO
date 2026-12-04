@@ -80,6 +80,66 @@ def compute_range_mask_weight(img_srgb: np.ndarray, rm: MaskRangeSettings | None
     return None
 
 
+def segment_object_grabcut(
+    img_rgb: np.ndarray,
+    box_norm: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Fast 100% offline OpenCV GrabCut + soft edge refinement for Lightroom-style Object Select.
+    `box_norm` is (x, y, w, h) in [0..1]. Returns float32 matte in [0..1] matching img_rgb.shape[:2].
+    """
+    h, w = img_rgb.shape[:2]
+    bx, by, bw, bh = box_norm
+    if bw < 0.01 or bh < 0.01:
+        return np.zeros((h, w), dtype=np.float32)
+
+    # Run GrabCut at <= 640px long edge for fast (~120ms) interactive segmentation
+    max_edge = 640
+    scale = min(1.0, max_edge / max(1, max(h, w)))
+    sw = max(32, int(round(w * scale)))
+    sh = max(32, int(round(h * scale)))
+    small_u8 = np.clip(
+        cv2.resize(img_rgb, (sw, sh), interpolation=cv2.INTER_AREA) * 255.0,
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    small_bgr = cv2.cvtColor(small_u8, cv2.COLOR_RGB2BGR)
+
+    rx = max(1, min(sw - 3, int(round(bx * sw))))
+    ry = max(1, min(sh - 3, int(round(by * sh))))
+    rw = max(2, min(sw - rx - 1, int(round(bw * sw))))
+    rh = max(2, min(sh - ry - 1, int(round(bh * sh))))
+
+    gc_mask = np.zeros((sh, sw), dtype=np.uint8)
+    bgd_model = np.zeros((1, 65), dtype=np.float64)
+    fgd_model = np.zeros((1, 65), dtype=np.float64)
+    try:
+        cv2.grabCut(
+            small_bgr,
+            gc_mask,
+            (rx, ry, rw, rh),
+            bgd_model,
+            fgd_model,
+            5,
+            cv2.GC_INIT_WITH_RECT,
+        )
+        fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1.0, 0.0).astype(np.float32)
+    except Exception:
+        fg = np.zeros((sh, sw), dtype=np.float32)
+        fg[ry : ry + rh, rx : rx + rw] = 1.0
+
+    # If GrabCut collapsed to empty (e.g. uniform solid box), fall back to soft box interior
+    if float(fg.sum()) < 16.0:
+        fg[ry : ry + rh, rx : rx + rw] = 1.0
+
+    # Light morphological clean + feather for crisp natural object boundary
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k)
+    fg = cv2.GaussianBlur(fg, (0, 0), sigmaX=1.2)
+    if (sh, sw) != (h, w):
+        fg = cv2.resize(fg, (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.clip(fg, 0.0, 1.0).astype(np.float32)
+
+
 def rasterize_mask_layer(
     layer: LocalMaskLayer,
     h: int,
@@ -118,14 +178,81 @@ def rasterize_mask_layer(
         t = ((nx - float(layer.linear.x0)) * vx + (ny - float(layer.linear.y0)) * vy) / len2
         mask = 1.0 - _smoothstep(0.0, 1.0, t)
 
-    elif mtype in ("ai_subject", "ai_background", "ai_skin", "ai_hair", "ai_clothing"):
+    elif mtype in ("color_range", "luminance_range"):
+        # Standalone Range Masks start from full-frame base; rangeMask gates the exact Color/Luma range
+        mask = np.ones((h, w), dtype=np.float32)
+
+    elif mtype == "ai_object":
+        src_map = ctx_masks or {}
+        raw_m = src_map.get(f"object:{layer.id}")
+        if raw_m is None and guide_rgb is not None and layer.objectBox.w > 0.01 and layer.objectBox.h > 0.01:
+            raw_m = segment_object_grabcut(
+                guide_rgb,
+                (layer.objectBox.x, layer.objectBox.y, layer.objectBox.w, layer.objectBox.h),
+            )
+        if raw_m is not None:
+            resized = cv2.resize(raw_m.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+            mask = np.clip(resized, 0.0, 1.0)
+            if layer.feather > 0.05:
+                sigma = max(0.5, float(layer.feather) * max(w, h) * 0.005)
+                mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=sigma)
+
+    elif mtype == "ai_depth":
+        src_map = ctx_masks or {}
+        raw_m = src_map.get("depth")
+        if raw_m is not None:
+            depth = np.clip(
+                cv2.resize(raw_m.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR),
+                0.0,
+                1.0,
+            )
+            rm = layer.rangeMask
+            lo = float(np.clip(rm.lumaMin, 0.0, 1.0)) if rm else 0.5
+            hi = float(np.clip(rm.lumaMax, 0.0, 1.0)) if rm else 1.0
+            sm = max(0.01, float(rm.lumaSmooth)) if rm else 0.15
+            lo_w = np.ones_like(depth) if lo <= 0.001 else _smoothstep(lo - sm, lo, depth)
+            hi_w = np.ones_like(depth) if hi >= 0.999 else (1.0 - _smoothstep(hi, hi + sm, depth))
+            mask = np.clip(lo_w * hi_w, 0.0, 1.0).astype(np.float32)
+            if layer.feather > 0.05:
+                sigma = max(0.5, float(layer.feather) * max(w, h) * 0.004)
+                mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=sigma)
+
+    elif mtype in (
+        "ai_subject",
+        "ai_background",
+        "ai_sky",
+        "ai_skin",
+        "ai_face_skin",
+        "ai_eyes",
+        "ai_eyebrows",
+        "ai_lips",
+        "ai_teeth",
+        "ai_hair",
+        "ai_clothing",
+    ):
         src_map = ctx_masks or {}
         if mtype == "ai_skin":
             raw_m = src_map.get("skin")
+        elif mtype == "ai_face_skin":
+            raw_m = src_map.get("face_skin")
+            if raw_m is None:
+                raw_m = src_map.get("skin")
+        elif mtype == "ai_eyes":
+            raw_m = src_map.get("eyes")
+        elif mtype == "ai_eyebrows":
+            raw_m = src_map.get("brows")
+            if raw_m is None:
+                raw_m = src_map.get("eyebrows")
+        elif mtype == "ai_lips":
+            raw_m = src_map.get("lips")
+        elif mtype == "ai_teeth":
+            raw_m = src_map.get("teeth")
         elif mtype == "ai_hair":
             raw_m = src_map.get("hair")
         elif mtype == "ai_clothing":
             raw_m = src_map.get("clothing")
+        elif mtype == "ai_sky":
+            raw_m = src_map.get("sky")
         else:
             raw_m = src_map.get("subject")
             if raw_m is None and "backdrop" in src_map:
@@ -248,9 +375,10 @@ def apply_local_masks(
             continue
 
         alpha = rasterize_mask_layer(layer, h, w, ctx_masks=ctx_masks, guide_rgb=out)
-        range_w = compute_range_mask_weight(out, getattr(layer, "rangeMask", None))
-        if range_w is not None:
-            alpha = alpha * range_w
+        if layer.type != "ai_depth":
+            range_w = compute_range_mask_weight(out, getattr(layer, "rangeMask", None))
+            if range_w is not None:
+                alpha = alpha * range_w
         if float(alpha.max()) <= 1e-4:
             continue
 

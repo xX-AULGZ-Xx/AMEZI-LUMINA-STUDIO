@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { studioApi } from "../api/client";
+import { getRecipeEditStatus } from "../utils/recipeBadges";
 import {
   applyRecipeDiff,
   mergeCopiedRecipe,
@@ -22,6 +23,41 @@ import {
 export type StudioMode = "library" | "develop" | "print" | "backdrop";
 export type CatalogSortBy = "added" | "filename" | "rating" | "captured";
 export type CatalogSortDir = "asc" | "desc";
+export type FilterEditedMode = "all" | "edited" | "unedited";
+export type FilterFileTypeMode = "all" | "raw" | "jpg";
+
+const RAW_EXT_RE = /\.(cr2|cr3|nef|arw|dng|raf|orf|rw2|pef)$/i;
+
+function mapBothLists(
+  s: { items: CatalogItem[]; allFetchedItems: CatalogItem[] },
+  fn: (it: CatalogItem) => CatalogItem
+): { items: CatalogItem[]; allFetchedItems: CatalogItem[] } {
+  return {
+    items: s.items.map(fn),
+    allFetchedItems: s.allFetchedItems.map(fn),
+  };
+}
+
+function applyLocalCatalogFilters(
+  rawItems: CatalogItem[],
+  filterEdited: FilterEditedMode,
+  filterFileType: FilterFileTypeMode
+): CatalogItem[] {
+  if (filterEdited === "all" && filterFileType === "all") return rawItems;
+  return rawItems.filter((it) => {
+    if (filterEdited !== "all") {
+      const edited = getRecipeEditStatus(it.recipe).anyEdited;
+      if (filterEdited === "edited" && !edited) return false;
+      if (filterEdited === "unedited" && edited) return false;
+    }
+    if (filterFileType !== "all") {
+      const isRaw = RAW_EXT_RE.test(it.fileName);
+      if (filterFileType === "raw" && !isRaw) return false;
+      if (filterFileType === "jpg" && isRaw) return false;
+    }
+    return true;
+  });
+}
 
 export interface FolderEntry {
   path: string;
@@ -89,7 +125,9 @@ interface StudioState {
   catalogs: string[];
   activeCatalog: string;
   folders: FolderEntry[];
+  allFetchedItems: CatalogItem[];
   items: CatalogItem[];
+  totalCatalogCount: number;
   collections: CollectionItem[];
   presets: PresetItem[];
   selectedIds: string[];
@@ -100,6 +138,8 @@ interface StudioState {
   filterRating: number;
   filterFlag: string;
   filterColor: string;
+  filterEdited: FilterEditedMode;
+  filterFileType: FilterFileTypeMode;
   sortBy: CatalogSortBy;
   sortDir: CatalogSortDir;
   searchQuery: string;
@@ -149,12 +189,15 @@ interface StudioState {
     rating?: number;
     flag?: string;
     color?: string;
+    edited?: FilterEditedMode;
+    fileType?: FilterFileTypeMode;
     search?: string;
     collectionId?: string | null;
     folder?: string | null;
     sortBy?: CatalogSortBy;
     sortDir?: CatalogSortDir;
   }) => void;
+  resetFilters: () => void;
 
   bootstrap: () => Promise<void>;
   refreshCatalog: () => Promise<void>;
@@ -213,7 +256,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   catalogs: [_initSession.activeCatalog || "Default"],
   activeCatalog: _initSession.activeCatalog || "Default",
   folders: [],
+  allFetchedItems: [],
   items: [],
+  totalCatalogCount: 0,
   collections: [],
   presets: [],
   selectedIds: _initActiveId ? [_initActiveId] : [],
@@ -224,6 +269,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   filterRating: _initSession.filterRating,
   filterFlag: _initSession.filterFlag,
   filterColor: _initSession.filterColor,
+  filterEdited: "all",
+  filterFileType: "all",
   sortBy: _initSession.sortBy,
   sortDir: _initSession.sortDir,
   searchQuery: _initSession.searchQuery,
@@ -269,12 +316,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       updatedMap.set(id, nextRec);
     }
     if (updatedMap.size === 0) return;
-    set((s) => ({
-      items: s.items.map((it) => {
+    set((s) =>
+      mapBothLists(s, (it) => {
         const nextRec = updatedMap.get(it.id);
         return nextRec ? { ...it, recipe: nextRec } : it;
-      }),
-    }));
+      })
+    );
     if (activeId && updatedMap.has(activeId)) {
       useHistoryStore
         .getState()
@@ -292,12 +339,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       updatedMap.set(id, defaultRecipe());
     }
     if (updatedMap.size === 0) return;
-    set((s) => ({
-      items: s.items.map((it) => {
+    set((s) =>
+      mapBothLists(s, (it) => {
         const nextRec = updatedMap.get(it.id);
         return nextRec ? { ...it, recipe: nextRec } : it;
-      }),
-    }));
+      })
+    );
     if (activeId && updatedMap.has(activeId)) {
       useHistoryStore.getState().pushStep(activeId, updatedMap.get(activeId)!, "Reset All Settings");
     }
@@ -345,12 +392,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     if (updatedMap.size === 0) return 0;
 
-    set((s) => ({
-      items: s.items.map((it) => {
+    set((s) =>
+      mapBothLists(s, (it) => {
         const nextRec = updatedMap.get(it.id);
         return nextRec ? { ...it, recipe: nextRec } : it;
-      }),
-    }));
+      })
+    );
     const history = useHistoryStore.getState();
     for (const [vid, rec] of updatedMap.entries()) {
       history.pushStep(vid, rec, "Synchronize Settings");
@@ -391,12 +438,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     if (updatedMap.size === 0) return 0;
 
-    set((s) => ({
-      items: s.items.map((it) => {
+    set((s) =>
+      mapBothLists(s, (it) => {
         const nextRec = updatedMap.get(it.id);
         return nextRec ? { ...it, recipe: nextRec } : it;
-      }),
-    }));
+      })
+    );
 
     if (activeId && updatedMap.has(activeId)) {
       useHistoryStore
@@ -520,14 +567,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (unique.length === 0) return;
     const idSet = new Set(unique);
     // Optimistic UI update across all selected photos instantly
-    set((s) => ({
-      items: s.items.map((it) => (idSet.has(it.id) ? { ...it, ...patch } : it)),
-    }));
+    set((s) => mapBothLists(s, (it) => (idSet.has(it.id) ? { ...it, ...patch } : it)));
     await Promise.all(unique.map((vid) => studioApi.updateCulling(vid, patch).catch(() => {})));
   },
   setFilter: (patch) => {
+    const needsBackendRefresh =
+      patch.rating !== undefined ||
+      patch.flag !== undefined ||
+      patch.color !== undefined ||
+      patch.search !== undefined ||
+      patch.collectionId !== undefined ||
+      patch.folder !== undefined ||
+      patch.sortBy !== undefined ||
+      patch.sortDir !== undefined;
+
     set((s) => {
-      const next = {
+      const nextEdited = patch.edited !== undefined ? patch.edited : s.filterEdited;
+      const nextFileType = patch.fileType !== undefined ? patch.fileType : s.filterFileType;
+      const persisted = {
         filterRating: patch.rating !== undefined ? patch.rating : s.filterRating,
         filterFlag: patch.flag !== undefined ? patch.flag : s.filterFlag,
         filterColor: patch.color !== undefined ? patch.color : s.filterColor,
@@ -537,10 +594,44 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         sortBy: patch.sortBy !== undefined ? patch.sortBy : s.sortBy,
         sortDir: patch.sortDir !== undefined ? patch.sortDir : s.sortDir,
       };
-      saveStudioSessionPatch(next);
-      return next;
+      saveStudioSessionPatch(persisted);
+
+      if (!needsBackendRefresh) {
+        const filtered = applyLocalCatalogFilters(s.allFetchedItems, nextEdited, nextFileType);
+        const validIds = new Set(filtered.map((i) => i.id));
+        const nextSelected = s.selectedIds.filter((id) => validIds.has(id));
+        const nextActive =
+          s.activeId && validIds.has(s.activeId) ? s.activeId : (filtered[0]?.id ?? null);
+        return {
+          ...persisted,
+          filterEdited: nextEdited,
+          filterFileType: nextFileType,
+          items: filtered,
+          activeId: nextActive,
+          selectedIds: nextSelected.length > 0 ? nextSelected : nextActive ? [nextActive] : [],
+        };
+      }
+
+      return {
+        ...persisted,
+        filterEdited: nextEdited,
+        filterFileType: nextFileType,
+      };
     });
-    void get().refreshCatalog();
+    if (needsBackendRefresh) {
+      void get().refreshCatalog();
+    }
+  },
+
+  resetFilters: () => {
+    get().setFilter({
+      rating: 0,
+      flag: "",
+      color: "",
+      edited: "all",
+      fileType: "all",
+      search: "",
+    });
   },
 
   bootstrap: async () => {
@@ -622,7 +713,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       });
     }
 
-    const validIds = new Set(res.items.map((i) => i.id));
+    const filteredItems = applyLocalCatalogFilters(res.items, s.filterEdited, s.filterFileType);
+    const totalFromFolders = fRes.folders.reduce((acc, f) => acc + (f.count ?? 0), 0);
+    const validIds = new Set(filteredItems.map((i) => i.id));
     const nextSelected = s.selectedIds.filter((id) => validIds.has(id));
     const savedForCat = loadStudioSession().lastActiveByCatalog[s.activeCatalog] ?? null;
     const nextActive =
@@ -630,13 +723,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         ? s.activeId
         : savedForCat && validIds.has(savedForCat)
           ? savedForCat
-          : res.items[0]?.id ?? null;
+          : filteredItems[0]?.id ?? null;
 
     if (nextActive) {
       saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: nextActive } });
     }
     set({
-      items: res.items,
+      allFetchedItems: res.items,
+      items: filteredItems,
+      totalCatalogCount: Math.max(totalFromFolders, res.items.length),
       folders: fRes.folders,
       activeFolder: nextFolder,
       activeId: nextActive,
@@ -706,7 +801,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   updateCulling: async (vcId, patch) => {
     const updated = await studioApi.updateCulling(vcId, patch);
-    set((s) => ({ items: s.items.map((it) => (it.id === vcId ? updated : it)) }));
+    set((s) => mapBothLists(s, (it) => (it.id === vcId ? updated : it)));
   },
 
   updateActiveRecipe: async (recipe, persist = true, historyLabel) => {
@@ -727,9 +822,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           recipe: JSON.parse(JSON.stringify(prevRecipe)) as EditRecipe,
         };
       }
-      set((s) => ({
-        items: s.items.map((it) => (it.id === id ? { ...it, recipe } : it)),
-      }));
+      set((s) => mapBothLists(s, (it) => (it.id === id ? { ...it, recipe } : it)));
       return;
     }
 
@@ -753,13 +846,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
     }
 
-    set((s) => ({
-      items: s.items.map((it) => {
+    set((s) =>
+      mapBothLists(s, (it) => {
         if (it.id === id) return { ...it, recipe };
         const synced = syncedTargets.get(it.id);
         return synced ? { ...it, recipe: synced } : it;
-      }),
-    }));
+      })
+    );
 
     const history = useHistoryStore.getState();
     if (historyLabel !== false) {
