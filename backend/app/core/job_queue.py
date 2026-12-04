@@ -512,7 +512,11 @@ def _finalize_and_save_recipe(
     # 5. Encode & Save
     if settings.format == "tiff16":
         u16_bgr = cv2.cvtColor(np.clip(out * 65535.0, 0, 65535).astype(np.uint16), cv2.COLOR_RGB2BGR)
-        cv2.imwrite(str(out_path), u16_bgr)
+        ok_enc, enc_buf = cv2.imencode(".tif", u16_bgr)
+        if ok_enc:
+            out_path.write_bytes(enc_buf.tobytes())
+        else:
+            cv2.imwrite(str(out_path), u16_bgr)
         del u16_bgr
     elif settings.format == "tiff8":
         u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
@@ -735,7 +739,10 @@ class BatchJobManager:
                     )
                 except Exception as exc:
                     for _ in active_targets:
-                        state["errors"].append({"id": vc_id, "error": str(exc)})
+                        msg = str(exc)
+                        if msg.startswith("b'") and msg.endswith("'"):
+                            msg = msg[2:-1]
+                        state["errors"].append({"id": vc_id, "error": f"{item.get('fileName', vc_id)}: {msg}"})
                         await _advance_progress()
                     gc.collect()
                     return
@@ -759,7 +766,10 @@ class BatchJobManager:
                             )
                             state["outputs"].append(str(saved))
                         except Exception as exc:
-                            state["errors"].append({"id": vc_id, "error": str(exc)})
+                            msg = str(exc)
+                            if msg.startswith("b'") and msg.endswith("'"):
+                                msg = msg[2:-1]
+                            state["errors"].append({"id": vc_id, "error": f"{item.get('fileName', vc_id)}: {msg}"})
                         finally:
                             await _advance_progress()
                 finally:

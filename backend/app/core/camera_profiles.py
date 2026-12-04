@@ -346,7 +346,7 @@ def _extract_embedded_raw_preview(raw_path: Path) -> np.ndarray | None:
     if rawpy is None:
         return None
     try:
-        with rawpy.imread(str(raw_path)) as raw:
+        with raw_path.open("rb") as _rf, rawpy.imread(_rf) as raw:
             thumb = raw.extract_thumb()
         if thumb.format == rawpy.ThumbFormat.JPEG:
             with Image.open(io.BytesIO(thumb.data)) as pil_img:

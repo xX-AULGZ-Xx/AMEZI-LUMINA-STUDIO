@@ -8,9 +8,11 @@ import io
 import json
 import sys
 import threading
+import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import cv2
 import exifread
@@ -27,6 +29,49 @@ from app.pipeline.white_balance import estimate_kelvin_tint_from_camera_wb
 
 _CAMERA_WB_CACHE: dict[str, tuple[int, int] | None] = {}
 _CAMERA_WB_LOCK = threading.Lock()
+
+
+@contextmanager
+def open_raw_safe(path: Path) -> Iterator[Any]:
+    """Windows Unicode-safe & transient-I/O-resilient rawpy opener.
+    Passes a Python binary file handle (`path.open('rb')`) to `rawpy.imread()` so paths with
+    Thai / Unicode characters, spaces, or long paths NEVER hit LibRaw's ANSI `b'Input/output error'`,
+    and retries briefly on transient USB/SD/NAS read glitches during parallel Batch Export.
+    """
+    last_exc: Exception | None = None
+    f = None
+    raw = None
+    for attempt in range(3):
+        try:
+            f = path.open("rb")
+            raw = rawpy.imread(f)
+            break
+        except Exception as exc:
+            last_exc = exc
+            if raw is not None:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+                raw = None
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+                f = None
+            if attempt < 2:
+                time.sleep(0.15 * (attempt + 1))
+    if raw is None:
+        raise last_exc if last_exc is not None else RuntimeError(f"Failed to open RAW: {path}")
+    try:
+        yield raw
+    finally:
+        try:
+            raw.close()
+        finally:
+            if f is not None:
+                f.close()
 
 
 def extract_camera_as_shot_wb(
@@ -58,7 +103,7 @@ def extract_camera_as_shot_wb(
 
     res: tuple[int, int] | None = None
     try:
-        with rawpy.imread(str(path)) as raw:
+        with open_raw_safe(path) as raw:
             res = estimate_kelvin_tint_from_camera_wb(
                 list(raw.camera_whitebalance),
                 list(raw.daylight_whitebalance),
@@ -298,7 +343,7 @@ def load_raw_linear_scene(
     use_fbdd = bool(rs.hotPixelClean) or (exif_iso is not None and exif_iso >= 1600)
     fbdd = rawpy.FBDDNoiseReductionMode.Light if use_fbdd else rawpy.FBDDNoiseReductionMode.Off
     embedded: np.ndarray | None = None
-    with rawpy.imread(str(path)) as raw:
+    with open_raw_safe(path) as raw:
         # Phase 65: Always use Full AHD demosaic (half_size=False) for 100% color, highlight-rebuild,
         # CA, and exposure parity between Fit (2048px), 1:1 Zoom (6144px), and Full-Res Batch Export.
         # (2048px results are cached on disk & RAM LRU after first decode, so browsing stays instant.)
@@ -510,7 +555,7 @@ def load_image_float32(
             "rebuild": rawpy.HighlightMode.ReconstructDefault,
         }
         fbdd = rawpy.FBDDNoiseReductionMode.Light if rs.hotPixelClean else rawpy.FBDDNoiseReductionMode.Off
-        with rawpy.imread(str(path)) as raw:
+        with open_raw_safe(path) as raw:
             rgb16 = raw.postprocess(
                 demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
                 output_bps=16,
@@ -537,7 +582,7 @@ def load_image_float32(
             icc_bytes = None
 
         # Use OpenCV IMREAD_UNCHANGED first to preserve 16-bit PNG / TIFF proxies!
-        cv_img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        cv_img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if cv_img is not None and cv_img.dtype == np.uint16:
             if cv_img.ndim == 2:
                 cv_img = np.stack([cv_img, cv_img, cv_img], axis=-1)
@@ -653,7 +698,7 @@ def ensure_proxy_and_thumbnail(
     if is_raw_file(src_path) and rawpy is not None:
         # Single-open fast path: extract embedded JPEG + sensor dimensions in ONE rawpy.imread!
         try:
-            with rawpy.imread(str(src_path)) as raw:
+            with open_raw_safe(src_path) as raw:
                 orig_w = int(raw.sizes.width) or 0
                 orig_h = int(raw.sizes.height) or 0
                 thumb = raw.extract_thumb()
