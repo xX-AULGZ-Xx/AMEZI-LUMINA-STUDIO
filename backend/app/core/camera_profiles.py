@@ -341,9 +341,12 @@ def list_profiles_for_camera(camera_model: str | None = None) -> dict[str, Any]:
     }
 
 
+_RAW_EXTS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef"}
+
+
 def _extract_embedded_raw_preview(raw_path: Path) -> np.ndarray | None:
     """Extract the camera's own embedded JPEG preview from a RAW file as RGB float32 [0, 1]."""
-    if rawpy is None:
+    if rawpy is None or raw_path.suffix.lower() not in _RAW_EXTS:
         return None
     try:
         with raw_path.open("rb") as _rf, rawpy.imread(_rf) as raw:
@@ -623,7 +626,7 @@ def get_camera_profile_params(
                     return params
             except Exception:
                 pass
-        if src_path is not None and src_path.exists():
+        if src_path is not None and src_path.exists() and src_path.suffix.lower() in _RAW_EXTS:
             embedded = _extract_embedded_raw_preview(src_path)
             if embedded is not None:
                 ref_neutral = neutral_srgb
@@ -632,11 +635,15 @@ def get_camera_profile_params(
                     if lin_cache.exists():
                         ref_neutral = _filmic_to_srgb_np(np.load(lin_cache))
                 if ref_neutral is None:
-                    from app.core.raw_loader import load_raw_linear_scene
+                    try:
+                        from app.core.raw_loader import load_raw_linear_scene
 
-                    ref_neutral = _filmic_to_srgb_np(load_raw_linear_scene(src_path, max_edge=512))
-                lut256 = fit_camera_match_curve256(ref_neutral, embedded, cache_path=cache_path)
-                params["lut256"] = lut256.tolist()
+                        ref_neutral = _filmic_to_srgb_np(load_raw_linear_scene(src_path, max_edge=512))
+                    except Exception:
+                        ref_neutral = None
+                if ref_neutral is not None:
+                    lut256 = fit_camera_match_curve256(ref_neutral, embedded, cache_path=cache_path)
+                    params["lut256"] = lut256.tolist()
         return params
 
     # 2. Adobe / Custom .dcp Profile

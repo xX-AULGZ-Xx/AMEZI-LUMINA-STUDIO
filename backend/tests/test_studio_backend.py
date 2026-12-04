@@ -3867,3 +3867,16 @@ def test_phase71_pro_masking_types_sky_portrait_depth_range_and_object(tmp_path:
     )
     om = rasterize_mask_layer(m_obj, 256, 256, guide_rgb=img_f)
     assert float(om[130:190, 108:148].mean()) > 0.65
+
+
+def test_jpeg_camera_match_export_never_calls_rawpy(tmp_path: Path) -> None:
+    """Regression: Exporting a camera JPEG with profile='camera_match' must never invoke rawpy/LibRaw."""
+    from PIL import Image
+    from app.core.camera_profiles import _extract_embedded_raw_preview, get_camera_profile_params
+
+    jpg_path = tmp_path / "_DSC8121.JPG"
+    Image.fromarray(np.full((128, 128, 3), 150, dtype=np.uint8)).save(jpg_path, quality=92)
+
+    assert _extract_embedded_raw_preview(jpg_path) is None
+    params = get_camera_profile_params("camera_match", src_path=jpg_path)
+    assert params["lut256"] is None
