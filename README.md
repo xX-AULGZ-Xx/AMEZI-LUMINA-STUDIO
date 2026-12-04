@@ -1,10 +1,10 @@
-# AMEZI Lumina Studio (v2.5.4)
+# AMEZI Lumina Studio (v2.5.7)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, and Local GPU AI portrait & outdoor retouching suite — combining **Adobe Lightroom Classic** and **Capture One Pro** workflows with **Local ONNX AI** (DirectML / NVIDIA CUDA GPU).
 
 ---
 
-## Key Highlights (v2.5.4)
+## Key Highlights (v2.5.7)
 
 ### 16-bit RAW Develop, Pro Bradford WB & Capture One Pro 4-Zone HDR
 - **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGB16F / RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
@@ -54,12 +54,17 @@
 - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB Guard**, **Direct USB WPD/MTP Pull**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
 - Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
 
-### Multi-Folder Import, Persistent Export Studio & Auto-Updater
-- **Multi-Select Folders Import (`Ctrl+Click` / `Shift+Click`) & Instant `Add` Queue:** Select multiple folders simultaneously in Import Studio with combined deduplicated previews, removable folder chips, single-open RAW thumbnails, and background 16-bit preview generation.
-- **Pro Batch Export Studio v2 (Auto-Saved Settings):** Automatically remembers your last-used export settings (folder, format, quality, resize, rename template, watermark, metadata, multi-recipes) across restarts with 1-click **Reset Defaults**, Smart Auto-RAM concurrency, single-pass multi-recipe export, and KB file-size limiter.
+### Pro Copy & Move Import Engine, Persistent Export Studio & Auto-Updater
+- **Lightroom Classic-Style Copy & Move Import:**
+  - **Multi-Select Folders (`Ctrl+Click` / `Shift+Click`)**, **Browse Folder Picker**, and **Auto-Saved Settings** (`localStorage`) for destination, organization, renaming, conflict, and backup preferences.
+  - **Safe Verified Move:** Cross-drive moves write to `.amezi_tmp` → verify exact byte size → atomic replace → unlink source (prevents data loss on SD card/drive disconnect).
+  - **Auto `.xmp` Sidecar & Second Copy Backup:** Automatically copies/moves matching `.xmp` sidecars (renamed alongside custom-renamed photos) and supports **Make a Second Copy To...** (`BackupRoot/Imported_YYYY-MM-DD/<original>`) before Move deletes originals.
+  - **Preserve Source Folder**, **EXIF Capture Date Organization (`YYYY/YYYY-MM-DD`, `YYYY-MM-DD`)**, **Conflict Handling** (`Auto-Rename _1`, `Skip`, `Overwrite`), and **Live Destination Path + Total Size (MB/GB) Preview**.
+- **Pro Batch Export Studio v2 (Auto-Saved Settings):** Automatically remembers your last-used export settings (folder, format, quality, resize, rename template, watermark, metadata, multi-recipes) across restarts with 1-click **Reset Defaults**, Smart Auto-RAM concurrency, single-pass multi-recipe export, KB file-size limiter, and **Windows Thai/Unicode RAW + Camera JPEG export reliability**.
 - **Built-in Auto-Update Checker & 1-Click Installer:** Offline-safe silent startup check via GitHub Releases (+ Tags fallback), Top Bar update pill, Release Notes modal, live `.exe` download progress bar, and Settings → About update controls.
 
-### Local GPU AI Studio (DirectML / CUDA / CPU)
+### Local GPU AI Studio & Balanced GPU VRAM Engine (DirectML / CUDA / CPU)
+- **Balanced GPU VRAM Optimization:** Max-2 ONNX LRU session cache, 60-second idle auto-unload, automatic VRAM release after Batch Export, CUDA `kSameAsRequested` + `HEURISTIC` arena tuning, and full WebGL2 texture/FBO/context cleanup on view unmount.
 - Face Parsing + Full-Body Skin Extension + Frequency Separation Skin/Blemish Retouching.
 - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
 - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
@@ -115,7 +120,7 @@ npm run dev
 
 ### 3. Tests & Verification
 ```powershell
-# Backend test suite (70 unit & integration tests)
+# Backend test suite (77 unit & integration tests)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 
