@@ -799,11 +799,13 @@ export interface ImportOptions {
   keywords: string[];
   importMode?: "add" | "copy" | "move";
   destinationDir?: string | null;
-  organizeBy?: "flat" | "date_ymd" | "date_flat" | "custom";
+  organizeBy?: "flat" | "date_ymd" | "date_flat" | "source_folder" | "custom";
   customSubfolder?: string | null;
   renameMode?: "original" | "custom";
   renameTemplate?: string;
   customName?: string;
+  conflictMode?: "unique" | "skip" | "overwrite";
+  backupDir?: string | null;
 }
 
 export interface ImportJobState {

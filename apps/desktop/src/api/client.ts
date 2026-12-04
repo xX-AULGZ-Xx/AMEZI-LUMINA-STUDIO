@@ -357,6 +357,8 @@ export const studioApi = {
         renameMode: options.renameMode ?? "original",
         renameTemplate: options.renameTemplate ?? "{custom}_{seq}",
         customName: options.customName ?? "Shoot",
+        conflictMode: options.conflictMode ?? "unique",
+        backupDir: options.backupDir ?? null,
       }),
     }),
 

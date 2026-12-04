@@ -138,6 +138,8 @@ class AsyncImportRequest(BaseModel):
     renameMode: str = "original"  # "original" | "custom"
     renameTemplate: str = "{custom}_{seq}"
     customName: str = "Shoot"
+    conflictMode: str = "unique"  # "unique" | "skip" | "overwrite"
+    backupDir: str | None = None
 
 
 class FolderSyncReq(BaseModel):
@@ -507,6 +509,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             rename_mode=req.renameMode,
             rename_template=req.renameTemplate,
             custom_name=req.customName,
+            conflict_mode=req.conflictMode,
+            backup_dir=req.backupDir,
         )
         return state
 

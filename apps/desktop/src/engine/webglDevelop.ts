@@ -1703,6 +1703,38 @@ export class WebGLDevelopEngine {
     resizeTex(this.fboHalATex, bw, bh);
   }
 
+  /** Phase 75: Shrink optical FBO textures back to 2x2 when unused to return GPU VRAM immediately. */
+  releaseOpticalFbos(): void {
+    if (this.fboWidth <= 2 && this.fboHeight <= 2) return;
+    const gl = this.gl;
+    this.fboWidth = 2;
+    this.fboHeight = 2;
+    const shrink = (tex: WebGLTexture) => {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    };
+    shrink(this.fboMainTex);
+    shrink(this.fboBloomATex);
+    shrink(this.fboBloomBTex);
+    shrink(this.fboHalATex);
+  }
+
+  /** Phase 75: Shrink local mask textures back to 1x1 when a photo has no active local masks. */
+  clearMaskTextures(): void {
+    if (this.maskTexW <= 1 && this.maskTexH <= 1) return;
+    const gl = this.gl;
+    const empty = new Uint8Array([0, 0, 0, 0]);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, empty);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, empty);
+    this.maskTexW = 1;
+    this.maskTexH = 1;
+  }
+
   private runSeparableBlur(
     srcTex: WebGLTexture,
     dstFbo: WebGLFramebuffer,
@@ -1793,6 +1825,13 @@ export class WebGLDevelopEngine {
   }
 
   clearAiTexture(): void {
+    if (this.hasAiTexture) {
+      const gl = this.gl;
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    }
     this.hasAiTexture = false;
     this.isLinear = this.origIsLinear;
   }
@@ -2183,6 +2222,9 @@ export class WebGLDevelopEngine {
     gl.uniform2f(u("u_canvasSize"), Math.max(1, gl.canvas.width), Math.max(1, gl.canvas.height));
 
     if (!needOptical) {
+      if (!fastInteractive && !cropEditing && this.fboWidth > 2) {
+        this.releaseOpticalFbos();
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return;
@@ -2347,5 +2389,43 @@ export class WebGLDevelopEngine {
   getMaxTextureSize(): number {
     const raw = Number(this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) || 4096);
     return Math.max(2048, Math.min(8192, raw));
+  }
+
+  /** Phase 75: Release all GPU textures, FBOs, programs & WebGL2 context on unmount. */
+  dispose(): void {
+    const gl = this.gl;
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindVertexArray(null);
+      gl.useProgram(null);
+      for (const tex of [
+        this.texture,
+        this.origTexture,
+        this.curveTex,
+        this.profileTex,
+        this.beforeMatchTex,
+        this.maskTex0,
+        this.maskTex1,
+        this.lut3dTex,
+        this.fboMainTex,
+        this.fboBloomATex,
+        this.fboBloomBTex,
+        this.fboHalATex,
+      ]) {
+        if (tex) gl.deleteTexture(tex);
+      }
+      for (const fbo of [this.fboMain, this.fboBloomA, this.fboBloomB, this.fboHalA]) {
+        if (fbo) gl.deleteFramebuffer(fbo);
+      }
+      if (this.vao) gl.deleteVertexArray(this.vao);
+      if (this.postVao) gl.deleteVertexArray(this.postVao);
+      for (const prog of [this.program, this.extractProg, this.blurProg, this.opticalProg]) {
+        if (prog) gl.deleteProgram(prog);
+      }
+      const loseExt = gl.getExtension("WEBGL_lose_context");
+      loseExt?.loseContext();
+    } catch {
+      // ignore cleanup errors if context is already lost
+    }
   }
 }

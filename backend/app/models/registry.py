@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import os
 import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -117,7 +120,13 @@ def get_default_models_dir() -> Path:
 
 
 class ModelRegistry:
-    def __init__(self, models_dir: Path | None = None, config_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        models_dir: Path | None = None,
+        config_dir: Path | None = None,
+        max_loaded_sessions: int = 2,
+        idle_unload_seconds: float = 60.0,
+    ) -> None:
         preload_nvidia_cuda_dlls()
         self.models_dir = models_dir or get_default_models_dir()
         self.models_dir.mkdir(parents=True, exist_ok=True)
@@ -126,9 +135,56 @@ class ModelRegistry:
         self.gpu_config_path = self.config_dir / "gpu_config.json"
         self.trt_cache_dir = self.config_dir / "trt_cache"
         self.gpu_config: GpuConfig = load_gpu_config(self.gpu_config_path)
-        self._sessions: dict[str, Any] = {}
+        self.max_loaded_sessions = max(1, int(max_loaded_sessions))
+        self.idle_unload_seconds = max(5.0, float(idle_unload_seconds))
+        self._sessions: OrderedDict[str, tuple[Any, float]] = OrderedDict()
         self._failed_providers: set[str] = set()
         self._lock = threading.Lock()
+        self._idle_timer: threading.Timer | None = None
+
+    def _schedule_idle_unload_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        if not self._sessions:
+            return
+        timer = threading.Timer(self.idle_unload_seconds, self.unload_idle_sessions)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def unload_idle_sessions(self) -> int:
+        """Evict ONNX GPU sessions idle longer than `idle_unload_seconds` and release VRAM."""
+        now = time.monotonic()
+        removed = 0
+        with self._lock:
+            stale_keys = [
+                k for k, (_, ts) in self._sessions.items()
+                if (now - ts) >= self.idle_unload_seconds
+            ]
+            for k in stale_keys:
+                self._sessions.pop(k, None)
+                removed += 1
+            if self._sessions:
+                self._schedule_idle_unload_locked()
+            elif self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        if removed > 0:
+            gc.collect()
+        return removed
+
+    def release_all_sessions(self) -> int:
+        """Immediately release all cached ONNX GPU sessions and return VRAM to the OS."""
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        if count > 0:
+            gc.collect()
+        return count
 
     def raw_available_providers(self) -> list[str]:
         if ort is None:
@@ -231,20 +287,41 @@ class ModelRegistry:
             return None
         with self._lock:
             if model_id in self._sessions:
-                return self._sessions[model_id]
+                sess, _ = self._sessions[model_id]
+                self._sessions[model_id] = (sess, time.monotonic())
+                self._sessions.move_to_end(model_id)
+                self._schedule_idle_unload_locked()
+                return sess
         path = self.model_path(model_id)
         if not self.is_installed(model_id):
             return None
 
+        # Pre-evict oldest GPU session(s) BEFORE allocating the new model so peak VRAM stays bounded!
+        evicted_before = False
+        with self._lock:
+            while len(self._sessions) >= self.max_loaded_sessions:
+                self._sessions.popitem(last=False)
+                evicted_before = True
+        if evicted_before:
+            gc.collect()
+
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_opts.log_severity_level = 3  # Suppress noisy non-fatal EP warnings
+        try:
+            sess_opts.add_session_config_entry(
+                "session.memory.enable_memory_arena_shrinkage", "cpu:0;gpu:0"
+            )
+        except Exception:
+            pass
 
         chain = self.configured_provider_chain()
         chain_names = [p[0] if isinstance(p, tuple) else p for p in chain]
         if "DmlExecutionProvider" in chain_names:
-            # DirectML requires sequential execution & disabled mem pattern for stability
+            # DirectML requires sequential execution & disabled mem pattern for stability;
+            # disable CPU arena to avoid redundant host+GPU buffer retention.
             sess_opts.enable_mem_pattern = False
+            sess_opts.enable_cpu_mem_arena = False
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
         sess = None
@@ -273,6 +350,14 @@ class ModelRegistry:
                 raise last_err
             return None
 
+        evicted_after = False
         with self._lock:
-            self._sessions[model_id] = sess
+            self._sessions[model_id] = (sess, time.monotonic())
+            self._sessions.move_to_end(model_id)
+            while len(self._sessions) > self.max_loaded_sessions:
+                self._sessions.popitem(last=False)
+                evicted_after = True
+            self._schedule_idle_unload_locked()
+        if evicted_after:
+            gc.collect()
         return sess

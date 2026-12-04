@@ -3880,3 +3880,139 @@ def test_jpeg_camera_match_export_never_calls_rawpy(tmp_path: Path) -> None:
     assert _extract_embedded_raw_preview(jpg_path) is None
     params = get_camera_profile_params("camera_match", src_path=jpg_path)
     assert params["lut256"] is None
+
+
+def test_phase75_onnx_lru_vram_eviction_and_release(tmp_path: Path) -> None:
+    """Verify Phase 75 Balanced GPU VRAM: max-2 LRU eviction, idle auto-unload, release_all & CUDA arena strategy."""
+    import time
+    from app.core.gpu_runtime import GpuConfig, build_ort_providers
+    from app.models.registry import ModelRegistry
+
+    # 1. CUDA provider enforces kSameAsRequested + HEURISTIC to prevent power-of-2 VRAM bloat
+    chain = build_ort_providers(
+        GpuConfig(preference="cuda"),
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    cuda_entry = [p for p in chain if isinstance(p, tuple) and p[0] == "CUDAExecutionProvider"][0]
+    assert cuda_entry[1]["arena_extend_strategy"] == "kSameAsRequested"
+    assert cuda_entry[1]["cudnn_conv_algo_search"] == "HEURISTIC"
+
+    # 2. LRU max_loaded_sessions=2 + idle unload + release_all_sessions
+    reg = ModelRegistry(
+        models_dir=tmp_path / "models_p75",
+        config_dir=tmp_path / "cfg_p75",
+        max_loaded_sessions=2,
+        idle_unload_seconds=5.0,
+    )
+    now = time.monotonic()
+    reg._sessions["m1"] = ("sess1", now - 10.0)  # stale (>5s)
+    reg._sessions["m2"] = ("sess2", now)         # fresh
+    evicted = reg.unload_idle_sessions()
+    assert evicted == 1
+    assert "m1" not in reg._sessions and "m2" in reg._sessions
+
+    released = reg.release_all_sessions()
+    assert released == 1
+    assert len(reg._sessions) == 0
+
+
+def test_phase76_pro_copy_move_safe_verify_xmp_backup_and_source_folder(tmp_path: Path, monkeypatch) -> None:
+    """Verify Phase 76: EXIF capture_time fix, Preserve Source Folder, Safe Verified Move + XMP, Backup, and Conflict Modes."""
+    from datetime import datetime
+    from app.core.import_queue import _resolve_capture_date, prepare_destination_file
+
+    # 1. _resolve_capture_date reads capture_time (snake_case) from extract_exif cleanly
+    dummy = tmp_path / "dummy.jpg"
+    dummy.write_bytes(b"abc")
+    monkeypatch.setattr(
+        "app.core.import_queue.extract_exif",
+        lambda _p: {"capture_time": "2025:08:19 14:30:00"},
+    )
+    dt = _resolve_capture_date(dummy)
+    assert (dt.year, dt.month, dt.day) == (2025, 8, 19)
+
+    # 2. Safe Verified Move + Preserve Source Folder + Custom Rename + Sidecar .xmp + Second Copy Backup
+    src_folder = tmp_path / "CamA_Card1"
+    src_folder.mkdir()
+    src_photo = src_folder / "DSC_1001.jpg"
+    src_xmp = src_folder / "DSC_1001.xmp"
+    src_photo.write_bytes(b"RAW_PHOTO_PAYLOAD_1234567890")
+    src_xmp.write_text("<x:xmpmeta>star=5</x:xmpmeta>", encoding="utf-8")
+
+    dest_root = tmp_path / "StudioDest"
+    backup_root = tmp_path / "BackupDrive"
+
+    dest_path = prepare_destination_file(
+        src_path=src_photo,
+        import_mode="move",
+        destination_dir=str(dest_root),
+        organize_by="source_folder",
+        rename_mode="custom",
+        rename_template="{custom}_{seq}",
+        custom_name="Wedding",
+        seq_num=1,
+        conflict_mode="unique",
+        backup_dir=str(backup_root),
+    )
+
+    assert dest_path == dest_root / "CamA_Card1" / "Wedding_001.jpg"
+    assert dest_path.exists()
+    assert dest_path.read_bytes() == b"RAW_PHOTO_PAYLOAD_1234567890"
+    assert not src_photo.exists()
+
+    # Sidecar .xmp moved and renamed to match destination photo
+    dest_xmp = dest_root / "CamA_Card1" / "Wedding_001.xmp"
+    assert dest_xmp.exists()
+    assert "star=5" in dest_xmp.read_text(encoding="utf-8")
+    assert not src_xmp.exists()
+
+    # Second Copy Backup saved under BackupRoot/Imported_YYYY-MM-DD/<original> BEFORE move deleted source
+    today_folder = backup_root / f"Imported_{datetime.now().strftime('%Y-%m-%d')}"
+    assert (today_folder / "DSC_1001.jpg").read_bytes() == b"RAW_PHOTO_PAYLOAD_1234567890"
+    assert "star=5" in (today_folder / "DSC_1001.xmp").read_text(encoding="utf-8")
+
+    # 3. Conflict Modes: unique, skip, overwrite
+    c_src = tmp_path / "conflict_src"
+    c_src.mkdir()
+    c_dest = tmp_path / "conflict_dest"
+    c_dest.mkdir()
+
+    existing = c_dest / "same.jpg"
+    existing.write_bytes(b"ORIGINAL_DEST")
+
+    new_file = c_src / "same.jpg"
+    new_file.write_bytes(b"NEW_PAYLOAD")
+
+    # unique -> same_1.jpg
+    p_unique = prepare_destination_file(
+        src_path=new_file,
+        import_mode="copy",
+        destination_dir=str(c_dest),
+        organize_by="flat",
+        conflict_mode="unique",
+    )
+    assert p_unique.name == "same_1.jpg"
+    assert p_unique.read_bytes() == b"NEW_PAYLOAD"
+    assert existing.read_bytes() == b"ORIGINAL_DEST"
+
+    # skip -> keeps ORIGINAL_DEST untouched
+    p_skip = prepare_destination_file(
+        src_path=new_file,
+        import_mode="copy",
+        destination_dir=str(c_dest),
+        organize_by="flat",
+        conflict_mode="skip",
+    )
+    assert p_skip == existing
+    assert existing.read_bytes() == b"ORIGINAL_DEST"
+
+    # overwrite -> replaces ORIGINAL_DEST with NEW_PAYLOAD
+    p_over = prepare_destination_file(
+        src_path=new_file,
+        import_mode="copy",
+        destination_dir=str(c_dest),
+        organize_by="flat",
+        conflict_mode="overwrite",
+    )
+    assert p_over == existing
+    assert existing.read_bytes() == b"NEW_PAYLOAD"

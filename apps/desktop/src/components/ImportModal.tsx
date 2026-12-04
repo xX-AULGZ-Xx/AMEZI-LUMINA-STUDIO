@@ -7,6 +7,7 @@ import {
   FolderOpen,
   HardDrive,
   RefreshCw,
+  ShieldCheck,
   Upload,
   Usb,
   X,
@@ -14,8 +15,45 @@ import {
 import { studioApi } from "../api/client";
 import { useStudioStore } from "../stores/studioStore";
 import type { ImportOptions } from "../types/studio";
+import { FolderPickerModal } from "./FolderPickerModal";
 
 const ACCEPT_ATTR = "image/*,.cr2,.cr3,.nef,.arw,.dng,.raf,.orf,.rw2,.pef";
+const LAST_IMPORT_STORAGE_KEY = "amezi_last_import_settings_v1";
+
+type OrganizeByMode = "flat" | "date_ymd" | "date_flat" | "custom" | "source_folder";
+type ConflictMode = "unique" | "skip" | "overwrite";
+
+interface PersistedImportSettings {
+  importMode?: "add" | "copy" | "move";
+  destinationDir?: string;
+  organizeBy?: OrganizeByMode;
+  customSubfolder?: string;
+  renameMode?: "original" | "custom";
+  renameTemplate?: string;
+  customName?: string;
+  conflictMode?: ConflictMode;
+  backupEnabled?: boolean;
+  backupDir?: string;
+}
+
+const loadSavedImportSettings = (): PersistedImportSettings | null => {
+  try {
+    const raw = window.localStorage.getItem(LAST_IMPORT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as PersistedImportSettings) : null;
+  } catch {
+    return null;
+  }
+};
+
+const saveImportSettings = (data: PersistedImportSettings) => {
+  try {
+    window.localStorage.setItem(LAST_IMPORT_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // ignore storage quota errors
+  }
+};
 
 interface FsRootItem {
   name: string;
@@ -42,6 +80,7 @@ interface ScannedMediaFile {
 }
 
 const fmtBytes = (b: number) => {
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
   if (b >= 1024) return `${Math.round(b / 1024)} KB`;
   return `${b} B`;
@@ -120,18 +159,49 @@ export const ImportModal: React.FC = () => {
   const [checkedPaths, setCheckedPaths] = useState<Record<string, boolean>>({});
   const [gridFilter, setGridFilter] = useState<"all" | "new">("all");
 
-  // Right: Lightroom File Handling & Automation
-  const [importMode, setImportMode] = useState<"add" | "copy" | "move">("add");
-  const [destinationDir, setDestinationDir] = useState<string>("");
-  const [organizeBy, setOrganizeBy] = useState<"flat" | "date_ymd" | "date_flat" | "custom">("date_ymd");
-  const [customSubfolder, setCustomSubfolder] = useState<string>("");
-  const [renameMode, setRenameMode] = useState<"original" | "custom">("original");
-  const [renameTemplate, setRenameTemplate] = useState<string>("{custom}_{seq}");
-  const [customName, setCustomName] = useState<string>("StudioShoot");
+  // Right: Lightroom File Handling & Automation (Phase 76: Auto-Saved + Backup + Conflict Handling)
+  const initialSaved = useMemo(() => loadSavedImportSettings(), []);
+  const [importMode, setImportMode] = useState<"add" | "copy" | "move">(initialSaved?.importMode ?? "add");
+  const [destinationDir, setDestinationDir] = useState<string>(initialSaved?.destinationDir ?? "");
+  const [organizeBy, setOrganizeBy] = useState<OrganizeByMode>(initialSaved?.organizeBy ?? "date_ymd");
+  const [customSubfolder, setCustomSubfolder] = useState<string>(initialSaved?.customSubfolder ?? "");
+  const [renameMode, setRenameMode] = useState<"original" | "custom">(initialSaved?.renameMode ?? "original");
+  const [renameTemplate, setRenameTemplate] = useState<string>(initialSaved?.renameTemplate ?? "{custom}_{seq}");
+  const [customName, setCustomName] = useState<string>(initialSaved?.customName ?? "StudioShoot");
+  const [conflictMode, setConflictMode] = useState<ConflictMode>(initialSaved?.conflictMode ?? "unique");
+  const [backupEnabled, setBackupEnabled] = useState<boolean>(Boolean(initialSaved?.backupEnabled));
+  const [backupDir, setBackupDir] = useState<string>(initialSaved?.backupDir ?? "");
+  const [pickerTarget, setPickerTarget] = useState<null | "dest" | "backup">(null);
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [presetId, setPresetId] = useState<string>("");
   const [keywordsText, setKeywordsText] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    saveImportSettings({
+      importMode,
+      destinationDir,
+      organizeBy,
+      customSubfolder,
+      renameMode,
+      renameTemplate,
+      customName,
+      conflictMode,
+      backupEnabled,
+      backupDir,
+    });
+  }, [
+    importMode,
+    destinationDir,
+    organizeBy,
+    customSubfolder,
+    renameMode,
+    renameTemplate,
+    customName,
+    conflictMode,
+    backupEnabled,
+    backupDir,
+  ]);
 
   const loadDirs = useCallback(async (path: string) => {
     try {
@@ -208,8 +278,10 @@ export const ImportModal: React.FC = () => {
 
   useEffect(() => {
     if (importModalOpen) {
-      setImportMode(studioSettings.defaultImportMode || "add");
-      setOrganizeBy(studioSettings.defaultOrganizeBy || "date_ymd");
+      if (!loadSavedImportSettings()) {
+        setImportMode(studioSettings.defaultImportMode || "add");
+        setOrganizeBy((studioSettings.defaultOrganizeBy as OrganizeByMode) || "date_ymd");
+      }
       void loadRoots();
     }
   }, [importModalOpen, importInitialPath, studioSettings.defaultImportMode, studioSettings.defaultOrganizeBy]);
@@ -225,21 +297,82 @@ export const ImportModal: React.FC = () => {
   useEffect(() => {
     if (!importModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setImportModalOpen(false);
+      if (e.key === "Escape" && !pickerTarget) setImportModalOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [importModalOpen, setImportModalOpen]);
+  }, [importModalOpen, pickerTarget, setImportModalOpen]);
 
   const visibleFiles = useMemo(
     () => (gridFilter === "new" ? scannedFiles.filter((f) => !f.alreadyImported) : scannedFiles),
     [scannedFiles, gridFilter]
   );
 
-  const selectedList = useMemo(
-    () => scannedFiles.filter((f) => checkedPaths[f.path]).map((f) => f.path),
+  const selectedFiles = useMemo(
+    () => scannedFiles.filter((f) => checkedPaths[f.path]),
     [scannedFiles, checkedPaths]
   );
+
+  const selectedList = useMemo(
+    () => selectedFiles.map((f) => f.path),
+    [selectedFiles]
+  );
+
+  const totalSelectedBytes = useMemo(
+    () => selectedFiles.reduce((acc, f) => acc + (f.sizeBytes || 0), 0),
+    [selectedFiles]
+  );
+
+  const previewDestPath = useMemo(() => {
+    if (importMode === "add") return "";
+    const root = destinationDir.trim().replace(/[\\/]+$/, "");
+    if (!root) return "";
+    const sample = selectedFiles[0] ?? scannedFiles[0];
+    const sampleDate = sample?.captureDate && /^\d{4}-\d{2}-\d{2}/.test(sample.captureDate)
+      ? sample.captureDate.slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+    const year = sampleDate.slice(0, 4);
+    const ymdCompact = sampleDate.replace(/-/g, "");
+    const origName = sample?.fileName || "IMG_0001.ARW";
+    const dotIdx = origName.lastIndexOf(".");
+    const origStem = dotIdx > 0 ? origName.slice(0, dotIdx) : origName;
+    const origExt = dotIdx > 0 ? origName.slice(dotIdx) : ".ARW";
+
+    let sub = "";
+    if (organizeBy === "date_ymd") {
+      sub = `${year}\\${sampleDate}`;
+    } else if (organizeBy === "date_flat") {
+      sub = sampleDate;
+    } else if (organizeBy === "custom") {
+      const cleanSub = customSubfolder.trim().replace(/[\\/:*?"<>|]/g, "_");
+      sub = cleanSub;
+    } else if (organizeBy === "source_folder") {
+      sub = sample ? getParentFolderName(sample.path) || "Source" : "SourceFolder";
+    }
+
+    let finalName = origName;
+    if (renameMode === "custom") {
+      const safeCustom = (customName.trim() || "Photo").replace(/[\\/:*?"<>|]/g, "_");
+      const rendered = (renameTemplate || "{custom}_{seq}")
+        .replace(/\{custom\}/g, safeCustom)
+        .replace(/\{seq\}/g, "001")
+        .replace(/\{date\}/g, ymdCompact)
+        .replace(/\{orig\}/g, origStem);
+      finalName = `${rendered.replace(/[\\/:*?"<>|]/g, "_")}${origExt}`;
+    }
+
+    return sub ? `${root}\\${sub}\\${finalName}` : `${root}\\${finalName}`;
+  }, [
+    importMode,
+    destinationDir,
+    selectedFiles,
+    scannedFiles,
+    organizeBy,
+    customSubfolder,
+    renameMode,
+    renameTemplate,
+    customName,
+  ]);
 
   const newCount = useMemo(
     () => scannedFiles.filter((f) => !f.alreadyImported).length,
@@ -323,6 +456,8 @@ export const ImportModal: React.FC = () => {
     renameMode,
     renameTemplate,
     customName,
+    conflictMode,
+    backupDir: importMode !== "add" && backupEnabled && backupDir.trim() ? backupDir.trim() : null,
   });
 
   const handleImportChecked = async () => {
@@ -421,6 +556,7 @@ export const ImportModal: React.FC = () => {
     importJob && importJob.total > 0 ? Math.round((importJob.current / importJob.total) * 100) : 0;
 
   return (
+    <>
     <div className="modal-backdrop" onClick={() => setImportModalOpen(false)}>
       <div
         className="modal-card"
@@ -924,24 +1060,35 @@ export const ImportModal: React.FC = () => {
                 </div>
                 <label style={{ fontSize: 11, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
                   Target Root Folder
-                  <input
-                    className="input"
-                    value={destinationDir}
-                    onChange={(e) => setDestinationDir(e.target.value)}
-                    placeholder="D:\Studio_Photos"
-                  />
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={destinationDir}
+                      onChange={(e) => setDestinationDir(e.target.value)}
+                      placeholder="D:\Studio_Photos"
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "4px 8px", fontSize: 11, flexShrink: 0 }}
+                      onClick={() => setPickerTarget("dest")}
+                      title="Browse destination folder"
+                    >
+                      <FolderOpen size={12} /> Browse
+                    </button>
+                  </div>
                 </label>
                 <label style={{ fontSize: 11, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
                   Organize Subfolders
                   <select
                     className="select"
                     value={organizeBy}
-                    onChange={(e) =>
-                      setOrganizeBy(e.target.value as "flat" | "date_ymd" | "date_flat" | "custom")
-                    }
+                    onChange={(e) => setOrganizeBy(e.target.value as OrganizeByMode)}
                   >
                     <option value="date_ymd">By Date (YYYY / YYYY-MM-DD)</option>
                     <option value="date_flat">By Date Flat (YYYY-MM-DD)</option>
+                    <option value="source_folder">Preserve Source Folder</option>
                     <option value="flat">Into One Folder</option>
                     <option value="custom">Custom Subfolder</option>
                   </select>
@@ -985,6 +1132,122 @@ export const ImportModal: React.FC = () => {
                     </select>
                   </div>
                 )}
+
+                <label style={{ fontSize: 11, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
+                  If File Already Exists
+                  <select
+                    className="select"
+                    value={conflictMode}
+                    onChange={(e) => setConflictMode(e.target.value as ConflictMode)}
+                  >
+                    <option value="unique">Auto-Rename (_1, _2)</option>
+                    <option value="skip">Skip Existing File</option>
+                    <option value="overwrite">Overwrite Existing File</option>
+                  </select>
+                </label>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "7px 8px",
+                    borderRadius: 6,
+                    background: "var(--bg-0)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 11, cursor: "pointer", fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      checked={backupEnabled}
+                      onChange={(e) => setBackupEnabled(e.target.checked)}
+                    />
+                    <span>Make a Second Copy To...</span>
+                  </label>
+                  {backupEnabled && (
+                    <>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1, minWidth: 0, fontSize: 11 }}
+                          value={backupDir}
+                          onChange={(e) => setBackupDir(e.target.value)}
+                          placeholder="E:\Backup_RAW"
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "4px 8px", fontSize: 11, flexShrink: 0 }}
+                          onClick={() => setPickerTarget("backup")}
+                          title="Browse backup folder"
+                        >
+                          <FolderOpen size={12} /> Browse
+                        </button>
+                      </div>
+                      <div style={{ fontSize: 10, color: "var(--text-2)" }}>
+                        Saved as BackupRoot\Imported_YYYY-MM-DD\&lt;original&gt; (+ .xmp)
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {previewDestPath && (
+                  <div
+                    style={{
+                      padding: "7px 8px",
+                      borderRadius: 6,
+                      background: "rgba(38, 208, 206, 0.06)",
+                      border: "1px solid rgba(38, 208, 206, 0.25)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        fontSize: 10,
+                        color: "var(--accent)",
+                        fontWeight: 700,
+                      }}
+                    >
+                      <span>DESTINATION PREVIEW</span>
+                      <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                        {selectedList.length} files · {fmtBytes(totalSelectedBytes)}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 10.5,
+                        color: "var(--text-1)",
+                        wordBreak: "break-all",
+                        fontFamily: "var(--font-mono, monospace)",
+                        lineHeight: 1.35,
+                      }}
+                      title={previewDestPath}
+                    >
+                      {previewDestPath}
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 4,
+                        fontSize: 10,
+                        color: "var(--text-2)",
+                      }}
+                    >
+                      <ShieldCheck size={11} color="var(--accent)" />
+                      <span>
+                        Safe Verified {importMode === "move" ? "Move" : "Copy"} · Auto .xmp Sidecar
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "2px 0" }} />
               </div>
             )}
@@ -1070,5 +1333,19 @@ export const ImportModal: React.FC = () => {
         </div>
       </div>
     </div>
+    <FolderPickerModal
+      open={pickerTarget !== null}
+      initialPath={pickerTarget === "backup" ? backupDir || destinationDir : destinationDir}
+      onSelect={(path) => {
+        if (pickerTarget === "backup") {
+          setBackupDir(path);
+        } else {
+          setDestinationDir(path);
+        }
+        setPickerTarget(null);
+      }}
+      onClose={() => setPickerTarget(null)}
+    />
+    </>
   );
 };

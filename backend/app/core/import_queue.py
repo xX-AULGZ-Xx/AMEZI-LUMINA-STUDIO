@@ -28,7 +28,7 @@ from app.db.catalog import CatalogDB
 def _resolve_capture_date(src_path: Path) -> datetime:
     try:
         exif = extract_exif(src_path)
-        ct = exif.get("captureTime")
+        ct = exif.get("capture_time") or exif.get("captureTime")
         if ct:
             clean = str(ct).strip().replace(":", "-", 2)
             return datetime.fromisoformat(clean[:19])
@@ -38,6 +38,63 @@ def _resolve_capture_date(src_path: Path) -> datetime:
         return datetime.fromtimestamp(src_path.stat().st_mtime)
     except OSError:
         return datetime.now()
+
+
+def _find_sidecar_xmp(src_path: Path) -> Path | None:
+    """Locate a matching .xmp / .XMP sidecar file next to src_path if present."""
+    for suffix in (".xmp", ".XMP"):
+        cand = src_path.with_suffix(suffix)
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
+def _safe_copy_or_move(src_path: Path, dest_path: Path, mode: str) -> None:
+    """Copy or Safe-Verified Move:
+    - copy: shutil.copy2
+    - move: same-volume atomic replace; cross-volume copies to .amezi_tmp, verifies exact
+      byte size matches src_path, atomically renames to dest_path, and only then removes src_path.
+    """
+    if mode != "move":
+        shutil.copy2(str(src_path), str(dest_path))
+        return
+
+    src_size = src_path.stat().st_size
+    try:
+        same_dev = src_path.stat().st_dev == dest_path.parent.stat().st_dev
+    except OSError:
+        same_dev = False
+
+    if same_dev:
+        src_path.replace(dest_path)
+        return
+
+    tmp_path = dest_path.with_name(f"{dest_path.name}.{uuid.uuid4().hex[:6]}.amezi_tmp")
+    try:
+        shutil.copy2(str(src_path), str(tmp_path))
+        if tmp_path.stat().st_size != src_size:
+            raise IOError(f"Verified move size mismatch for {src_path.name}")
+        tmp_path.replace(dest_path)
+        src_path.unlink()
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _make_backup_copy(src_path: Path, backup_dir: str, sidecar_xmp: Path | None = None) -> None:
+    """Lightroom Classic 'Make a Second Copy To...': copies untouched original (+ .xmp)
+    into BackupRoot/Imported_YYYY-MM-DD/<original_filename> before any Move deletes source.
+    """
+    bak_root = Path(backup_dir).expanduser() / f"Imported_{datetime.now().strftime('%Y-%m-%d')}"
+    bak_root.mkdir(parents=True, exist_ok=True)
+    bak_dest = bak_root / src_path.name
+    counter = 1
+    while bak_dest.exists():
+        bak_dest = bak_root / f"{src_path.stem}_{counter}{src_path.suffix}"
+        counter += 1
+    shutil.copy2(str(src_path), str(bak_dest))
+    if sidecar_xmp is not None and sidecar_xmp.exists():
+        shutil.copy2(str(sidecar_xmp), str(bak_dest.with_suffix(".xmp")))
 
 
 def prepare_destination_file(
@@ -51,12 +108,15 @@ def prepare_destination_file(
     rename_template: str = "{custom}_{seq}",
     custom_name: str = "Shoot",
     seq_num: int = 1,
+    conflict_mode: str = "unique",
+    backup_dir: str | None = None,
 ) -> Path:
     """
-    Lightroom / Capture One file handling:
+    Phase 76 Pro Lightroom / Capture One file handling:
     - add: Zero-copy in place (returns src_path)
-    - copy / move: Copies or moves src_path into destination_dir with optional date/custom
-      subfolder organization and template-based renaming, safely avoiding overwrites.
+    - copy / move: Copies or Safe-Verified Moves src_path (+ .xmp sidecar) into destination_dir
+      with optional date / source_folder / custom organization, template renaming, conflict
+      resolution (unique / skip / overwrite), and optional Second Copy backup drive.
     """
     mode = (import_mode or "add").lower().strip()
     if mode not in ("copy", "move") or not (destination_dir or "").strip():
@@ -70,6 +130,9 @@ def prepare_destination_file(
         target_dir = dest_root / dt.strftime("%Y") / dt.strftime("%Y-%m-%d")
     elif org == "date_flat":
         target_dir = dest_root / dt.strftime("%Y-%m-%d")
+    elif org == "source_folder":
+        parent_name = re.sub(r'[<>:"/\\|?*]+', "_", src_path.parent.name.strip()) or "Imported"
+        target_dir = dest_root / parent_name
     elif org == "custom" and (custom_subfolder or "").strip():
         safe_sub = re.sub(r'[<>:"/\\|?*]+', "_", custom_subfolder.strip())
         target_dir = dest_root / safe_sub
@@ -99,15 +162,32 @@ def prepare_destination_file(
     except OSError:
         pass
 
-    counter = 1
-    while dest_path.exists():
-        dest_path = target_dir / f"{stem}_{counter}{ext}"
-        counter += 1
+    cmode = (conflict_mode or "unique").lower().strip()
+    if dest_path.exists():
+        if cmode == "skip":
+            return dest_path
+        if cmode != "overwrite":
+            counter = 1
+            while dest_path.exists():
+                dest_path = target_dir / f"{stem}_{counter}{ext}"
+                counter += 1
 
-    if mode == "move":
-        shutil.move(str(src_path), str(dest_path))
-    else:
-        shutil.copy2(str(src_path), str(dest_path))
+    sidecar_xmp = _find_sidecar_xmp(src_path)
+
+    # Second Copy Backup BEFORE Move removes source!
+    if (backup_dir or "").strip():
+        _make_backup_copy(src_path, backup_dir.strip(), sidecar_xmp=sidecar_xmp)
+
+    _safe_copy_or_move(src_path, dest_path, mode)
+
+    # Copy or Move matching .xmp sidecar alongside photo (renamed to match dest_path stem)
+    if sidecar_xmp is not None and sidecar_xmp.exists():
+        dest_xmp = dest_path.with_suffix(".xmp")
+        try:
+            _safe_copy_or_move(sidecar_xmp, dest_xmp, mode)
+        except Exception:
+            pass
+
     return dest_path
 
 
@@ -377,6 +457,8 @@ class ImportJobManager:
         rename_mode: str = "original",
         rename_template: str = "{custom}_{seq}",
         custom_name: str = "Shoot",
+        conflict_mode: str = "unique",
+        backup_dir: str | None = None,
     ) -> None:
         state = self.jobs[job_id]
         state["status"] = "running"
@@ -410,6 +492,8 @@ class ImportJobManager:
                             rename_template=rename_template,
                             custom_name=custom_name,
                             seq_num=idx,
+                            conflict_mode=conflict_mode,
+                            backup_dir=backup_dir,
                         )
                         return self.catalog.import_single_file(
                             effective_path,

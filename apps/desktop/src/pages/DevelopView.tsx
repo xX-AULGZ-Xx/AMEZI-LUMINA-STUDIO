@@ -1406,6 +1406,11 @@ export const DevelopView: React.FC = () => {
       }
       engine.render(effectiveRec, "off", sp, false, srcAspect, fastInteractive);
     } else {
+      const bCanvas = beforeCanvasRef.current;
+      if (bCanvas && (bCanvas.width > 1 || bCanvas.height > 1)) {
+        bCanvas.width = 1;
+        bCanvas.height = 1;
+      }
       engine.render(
         effectiveRec,
         editingCrop || mode === "side-by-side" ? "off" : mode,
@@ -1425,6 +1430,24 @@ export const DevelopView: React.FC = () => {
       setHistRev((r) => r + 1);
     }, 80);
   };
+
+  // Phase 75: Dispose WebGL2 textures, FBOs & context immediately when leaving DevelopView
+  useEffect(() => {
+    return () => {
+      if (engineRef.current) {
+        engineRef.current.dispose();
+        engineRef.current = null;
+      }
+      if (canvasRef.current) {
+        canvasRef.current.width = 1;
+        canvasRef.current.height = 1;
+      }
+      if (beforeCanvasRef.current) {
+        beforeCanvasRef.current.width = 1;
+        beforeCanvasRef.current.height = 1;
+      }
+    };
+  }, []);
 
   // Effect A: Load TRUE UNTOUCHED original image (16-bit Linear RAW or 8-bit JPG/PNG) into origTexture
   useEffect(() => {
@@ -1768,8 +1791,11 @@ export const DevelopView: React.FC = () => {
   useEffect(() => {
     if (!activeItem || !engineRef.current) return;
     // Fast skip: if neither previous nor current photo has any local masks, avoid allocating/uploading empty RGBA mask textures!
-    if (recipeMasks.length === 0 && !hadMasksRef.current) {
-      return;
+    if (recipeMasks.length === 0) {
+      engineRef.current.clearMaskTextures();
+      if (!hadMasksRef.current) {
+        return;
+      }
     }
     hadMasksRef.current = recipeMasks.length > 0;
     // Ensure any AI / Object mask layers on this photo have their cached grayscale matte loaded

@@ -778,6 +778,17 @@ class BatchJobManager:
 
         await asyncio.gather(*(_worker_photo(idx, vid) for idx, vid in enumerate(vc_ids, start=1)))
 
+        # Phase 75: Release ONNX GPU sessions after Batch Export finishes so VRAM drops cleanly
+        try:
+            for stg in self.registry._stages.values():
+                mreg = getattr(stg, "registry", None)
+                if mreg is not None and hasattr(mreg, "release_all_sessions"):
+                    mreg.release_all_sessions()
+                    break
+        except Exception:
+            pass
+        gc.collect()
+
         if job_id in self._cancel_flags:
             self._cancel_flags.discard(job_id)
             state["status"] = "cancelled"
