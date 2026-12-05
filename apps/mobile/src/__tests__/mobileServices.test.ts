@@ -1,0 +1,273 @@
+import { describe, expect, it, vi, afterEach } from "vitest";
+import { defaultRecipe } from "@studio-types/studio";
+import { applyPresetToRecipe, BUILTIN_MOBILE_PRESETS } from "../presets/builtinPresets";
+import {
+  buildImmichHeaders,
+  normalizeServerUrl,
+  uploadBlobToImmich,
+} from "../services/immichService";
+import { buildPcHeaders, testPcServerConnection } from "../services/pcHybridClient";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("AMEZI Lumina Mobile — Core Services", () => {
+  it("normalizes server URLs and builds Immich API headers", () => {
+    expect(normalizeServerUrl("192.168.1.50:2283/")).toBe("http://192.168.1.50:2283");
+    expect(normalizeServerUrl("https://photos.example.com///")).toBe("https://photos.example.com");
+    expect(buildImmichHeaders(" secret-key ")).toEqual({
+      "x-api-key": "secret-key",
+      Accept: "application/json",
+    });
+  });
+
+  it("uploads blob to Immich /api/assets and links it to target album", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "asset-123", duplicate: false }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ([{ id: "asset-123", success: true }]),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const blob = new Blob(["jpeg-bytes"], { type: "image/jpeg" });
+    const res = await uploadBlobToImmich({
+      serverUrl: "http://192.168.1.10:2283",
+      apiKey: "my-key",
+      blob,
+      fileName: "DSC0001.jpg",
+      albumId: "album-99",
+    });
+
+    expect(res).toEqual({ assetId: "asset-123", duplicate: false, addedToAlbum: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe("http://192.168.1.10:2283/api/assets");
+    expect(fetchMock.mock.calls[1][0]).toBe("http://192.168.1.10:2283/api/albums/album-99/assets");
+  });
+
+  it("applies built-in presets while preserving crop and full EditRecipe schema", () => {
+    const base = defaultRecipe();
+    base.crop.rotate90 = 90;
+    const airy = BUILTIN_MOBILE_PRESETS.find((p) => p.id === "wedding_airy_ivory")!;
+    const out = applyPresetToRecipe(base, airy);
+    expect(out.basic.shadows).toBe(42);
+    expect(out.crop.rotate90).toBe(90);
+    expect(out.version).toBe("1.0");
+  });
+
+  it("handles PC Hybrid headers and offline fallback gracefully", async () => {
+    expect(buildPcHeaders("4321")).toEqual({
+      Accept: "application/json",
+      "X-Studio-Pin": "4321",
+    });
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("Network offline")));
+    const res = await testPcServerConnection("http://100.64.0.1:8765", "4321");
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain("Network offline");
+  });
+
+  it("deduplicates native tether events and applies auto-preset cleanly", async () => {
+    const { useMobileStore } = await import("../stores/mobileStore");
+    useMobileStore.setState({
+      photos: [],
+      activePhotoId: null,
+      tether: {
+        ...useMobileStore.getState().tether,
+        autoPresetId: "wedding_airy_ivory",
+        autoUploadImmich: false,
+      },
+    });
+
+    const ev = {
+      fileName: "DSC_9001.JPG",
+      filePath: "/data/user/0/com.amezi.lumina.mobile/cache/tether_incoming/DSC_9001.JPG",
+      sizeBytes: 123456,
+      channel: "wifi_ftp" as const,
+      capturedAt: "2026-12-05T02:00:00.000Z",
+    };
+
+    await useMobileStore.getState().addPhotoFromNativeTether(ev);
+    await useMobileStore.getState().addPhotoFromNativeTether(ev); // duplicate path ignored
+
+    const photos = useMobileStore.getState().photos;
+    expect(photos).toHaveLength(1);
+    expect(photos[0].fileName).toBe("DSC_9001.JPG");
+    expect(photos[0].source).toBe("wifi_ftp");
+    expect(photos[0].recipe.basic.shadows).toBe(42);
+  });
+
+  it("computes Auto Tone & Bradford Auto WB from dark/warm RGBA pixels", async () => {
+    const { computeAutoToneFromRgba } = await import("../services/autoToneService");
+    // 100 dark warm pixels (R=90, G=60, B=40)
+    const rgba = new Uint8ClampedArray(100 * 4);
+    for (let i = 0; i < 100; i++) {
+      rgba[i * 4] = 90;
+      rgba[i * 4 + 1] = 60;
+      rgba[i * 4 + 2] = 40;
+      rgba[i * 4 + 3] = 255;
+    }
+    const tone = computeAutoToneFromRgba(rgba);
+    expect(tone.exposure).toBeGreaterThan(0.3);
+    expect(tone.temperature).toBeLessThan(0); // cools down warm cast
+  });
+
+  it("sends multipart payload to PC /api/mobile/offload-ai with PIN header", async () => {
+    const { offloadHeavyAiToPc } = await import("../services/pcHybridClient");
+    const outBlob = new Blob(["ai-jpg"], { type: "image/jpeg" });
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      blob: async () => outBlob,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await offloadHeavyAiToPc({
+      serverUrl: "http://192.168.1.50:8765",
+      pin: "9999",
+      blob: new Blob(["raw-jpg"], { type: "image/jpeg" }),
+      fileName: "shot.jpg",
+      mode: "ai_denoise",
+    });
+    expect(res).toBe(outBlob);
+    expect(fetchMock.mock.calls[0][0]).toBe("http://192.168.1.50:8765/api/mobile/offload-ai");
+    expect(fetchMock.mock.calls[0][1].headers["X-Studio-Pin"]).toBe("9999");
+  });
+
+  it("uses extracted previewPath and EXIF metadata for tethered RAW files", async () => {
+    const { useMobileStore } = await import("../stores/mobileStore");
+    useMobileStore.setState({ photos: [], activePhotoId: null });
+
+    await useMobileStore.getState().addPhotoFromNativeTether({
+      fileName: "DSC_5555.ARW",
+      filePath: "/cache/tether_incoming/DSC_5555.ARW",
+      previewPath: "/cache/raw_previews/DSC_5555_preview.jpg",
+      isRaw: true,
+      cameraModel: "ILCE-7M4",
+      exifSummary: "ILCE-7M4 · f/1.8 · 1/500s · ISO 400",
+      sizeBytes: 34_000_000,
+      channel: "usb_otg",
+      capturedAt: "2026-12-05T02:30:00.000Z",
+    });
+
+    const photo = useMobileStore.getState().photos[0];
+    expect(photo.isRaw).toBe(true);
+    expect(photo.previewUrl).toBe("/cache/raw_previews/DSC_5555_preview.jpg");
+    expect(photo.exifSummary).toContain("ILCE-7M4");
+  });
+
+  it("parses Adobe Lightroom .xmp presets (Basic + 8-Band HSL)", async () => {
+    const { parseXmpPreset } = await import("../services/xmpParser");
+    const sampleXmp = `
+      <rdf:Description
+        crs:Exposure2012="+0.45"
+        crs:Highlights2012="-40"
+        crs:Shadows2012="+35"
+        crs:LuminanceAdjustmentOrange="+18"
+        crs:SaturationAdjustmentGreen="-25"
+      />
+    `;
+    const preset = parseXmpPreset(sampleXmp, "Wedding_Soft_Glow.xmp");
+    expect(preset.name).toBe("Wedding Soft Glow");
+    expect(preset.recipePatch.basic?.exposure).toBe(0.45);
+    expect(preset.recipePatch.basic?.highlights).toBe(-40);
+    expect(preset.recipePatch.basic?.shadows).toBe(35);
+    expect(preset.recipePatch.hsl?.luminance.orange).toBe(18);
+    expect(preset.recipePatch.hsl?.saturation.green).toBe(-25);
+  });
+
+  it("extracts largest embedded JPEG from raw bytes in pure TypeScript", async () => {
+    const { extractLargestEmbeddedJpegFromBuffer } = await import("../services/rawPreviewJs");
+    const mkJpeg = (payloadLen: number) => {
+      const hdr = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46, 0xff, 0xda, 0x00, 0x04, 0x01, 0x02]);
+      const body = new Uint8Array(payloadLen).fill(0x33);
+      const eoi = new Uint8Array([0xff, 0xd9]);
+      const out = new Uint8Array(hdr.length + body.length + eoi.length);
+      out.set(hdr, 0);
+      out.set(body, hdr.length);
+      out.set(eoi, hdr.length + body.length);
+      return out;
+    };
+    const small = mkJpeg(2400);
+    const large = mkJpeg(16000);
+    const raw = new Uint8Array(256 + small.length + 256 + large.length + 256);
+    raw.set(small, 256);
+    raw.set(large, 256 + small.length + 256);
+
+    const extracted = extractLargestEmbeddedJpegFromBuffer(raw);
+    expect(extracted).not.toBeNull();
+    expect(extracted!.length).toBe(large.length);
+  });
+
+  it("copies recipe and batch-pastes while preserving each photo's crop, and retries Immich upload", async () => {
+    const { useMobileStore } = await import("../stores/mobileStore");
+    const r1 = defaultRecipe();
+    r1.basic.exposure = 0.75;
+    r1.crop.rotate90 = 90;
+    const r2 = defaultRecipe();
+    r2.crop.rotate90 = 180;
+
+    useMobileStore.setState({
+      photos: [
+        {
+          id: "p1",
+          fileName: "A.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 100,
+          width: 100,
+          height: 100,
+          capturedAt: "2026-12-05T00:00:00Z",
+          source: "gallery",
+          previewUrl: "http://local/a.jpg",
+          rating: 0,
+          pickFlag: "pick",
+          recipe: r1,
+          immichStatus: "idle",
+        },
+        {
+          id: "p2",
+          fileName: "B.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 100,
+          width: 100,
+          height: 100,
+          capturedAt: "2026-12-05T00:00:00Z",
+          source: "gallery",
+          previewUrl: "http://local/b.jpg",
+          rating: 0,
+          pickFlag: "none",
+          recipe: r2,
+          immichStatus: "idle",
+        },
+      ],
+      activePhotoId: "p1",
+      immich: {
+        ...useMobileStore.getState().immich,
+        serverUrl: "http://192.168.1.50:2283",
+        apiKey: "test-key",
+        uploadEdited: false,
+      },
+    });
+
+    useMobileStore.getState().copyActiveRecipe();
+    useMobileStore.getState().pasteRecipeToPhotos(["p2"]);
+    const p2 = useMobileStore.getState().photos.find((p) => p.id === "p2")!;
+    expect(p2.recipe.basic.exposure).toBe(0.75);
+    expect(p2.recipe.crop.rotate90).toBe(180); // crop preserved!
+
+    // Retry test: fail first Immich POST, succeed on second attempt
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(["jpg"], { type: "image/jpeg" }) })
+      .mockRejectedValueOnce(new Error("Temporary WiFi drop"))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: "asset-retry-ok", duplicate: false }) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const ok = await useMobileStore.getState().uploadPhotoToImmich("p1", [1, 1]);
+    expect(ok).toBe(true);
+    expect(useMobileStore.getState().photos.find((p) => p.id === "p1")?.immichStatus).toBe("uploaded");
+  });
+});

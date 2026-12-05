@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AMEZI Lumina</string>
+    <string name="title_activity_main">AMEZI Lumina</string>
+    <string name="package_name">com.amezi.lumina.mobile</string>
+    <string name="custom_url_scheme">com.amezi.lumina.mobile</string>
+</resources>

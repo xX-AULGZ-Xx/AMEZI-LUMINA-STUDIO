@@ -69,6 +69,13 @@
 - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
 - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
 
+### AMEZI Lumina Mobile (Android APK `v1.1.0` — `apps/mobile/`)
+- **Hybrid Standalone + Optional PC Server (LAN/Tailscale):** Shares the exact 16-bit WebGL2 Develop engine (`webglDevelop.ts`) and `EditRecipe` schema from Desktop (100% color & preset parity).
+- **Pro Touch Develop & Persistent IndexedDB Library:** 2-finger Pinch-to-Zoom/Pan, 4-Zone HDR Light, Bradford WB, 8-Band HSL, Crop/Rotate/Straighten/Aspect, Effects (Vignette/Grain/Glow), Copy/Paste Recipe, Adobe `.xmp` Preset Import, Gallery & Tether RAW Embedded Preview + EXIF, Multi-Select Culling, and full session persistence.
+- **3-Channel Native Android Tethering + Background Foreground Service:** Embedded WiFi FTP Server (`:2121`) + Canon CCAPI, USB-C OTG (`UsbManager` + `MtpDevice`), and Scoped-Storage `MediaStore` Watched Folder with Auto-Preset & Auto-Upload to Immich.
+- **Direct Immich Upload + Guest QR & Resilient 3× Auto-Retry:** Uploads edited photos straight to Immich albums with offline QR sharing and automatic backoff retry on flaky mobile/event WiFi.
+- **On-Device ONNX AI Model Manager + Hybrid PC Heavy AI Offload:** Lightweight `arm64-v8a` signed APK (~20.7 MB) with on-demand ONNX Runtime Android (NNAPI/GPU) masks (`Subject`, `Background`, `Sky`, `Face/Skin`), zero-download Auto Tone/WB, and `POST /api/mobile/offload-ai` for running Portrait Retouch, AI Denoise, and 3D Relight on your PC GPU.
+
 ---
 
 ## Essential Keyboard Shortcuts (EN & TH Layout Ready)
@@ -94,6 +101,7 @@
 ## Architecture
 
 - **`apps/desktop/`** — React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
+- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.1.0`, `arm64-v8a`), shared 16-bit WebGL2 engine, Native Java Tether/ONNX/RAW plugins, Immich client, and IndexedDB library
 - **`backend/`** — Python 3.12 FastAPI local worker, SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
 - **`installer/`** — PyInstaller standalone packager (`amezi_lumina.spec`) and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
@@ -136,3 +144,10 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 powershell -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
 ```
 Output: `installer/output/AMEZI_Lumina_Studio_Setup.exe`
+
+### 5. Build Android Mobile Signed Release APK (`.apk`)
+Requires JDK 21 & Android SDK (`android-35`):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\apps\mobile\scripts\build_release_apk.ps1
+```
+Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.1.0_arm64.apk`

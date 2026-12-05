@@ -3117,6 +3117,48 @@ connect();
     def get_backdrop_slideshow_feed() -> dict[str, Any]:
         return backdrop_manager.get_slideshow_feed()
 
+    @app.post("/api/mobile/offload-ai")
+    async def mobile_offload_ai(
+        file: UploadFile = File(...),
+        mode: str = Form("portrait_retouch"),
+        strength: float = Form(0.65),
+    ) -> Response:
+        """Phase 77 Hybrid Mobile AI Offload: runs Desktop GPU/ONNX AI stages for AMEZI Lumina Mobile."""
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty image upload")
+        try:
+            pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
+
+        arr = np.asarray(pil_img, dtype=np.float32) / 255.0
+        s = float(max(0.0, min(1.0, strength)))
+        rec = EditRecipe()
+        m = (mode or "portrait_retouch").strip().lower()
+        if m == "ai_denoise":
+            rec.aiDenoise.enabled = True
+            rec.aiDenoise.luminance = max(0.25, s)
+            rec.aiDenoise.color = max(0.35, s)
+            rec.aiDenoise.detailRecovery = 0.45
+        elif m == "relight":
+            rec.relighting.enabled = True
+            rec.relighting.keyIntensity = max(0.3, s)
+            rec.relighting.fillIntensity = 0.25
+        else:
+            rec.retouch.enabled = True
+            rec.retouch.skinSmooth = max(0.25, s * 0.75)
+            rec.retouch.blemishRemoval = max(0.25, s * 0.75)
+            rec.retouch.evenSkinTone = max(0.15, s * 0.45)
+            rec.retouch.eyeBrighten = 0.22
+
+        ctx = PipelineContext(metadata={"is_linear_raw": False, "model_registry": model_registry})
+        out_arr = stage_registry.run_all(arr, rec, ctx)
+        out_u8 = np.clip(out_arr * 255.0, 0, 255).astype(np.uint8)
+        out_buf = io.BytesIO()
+        Image.fromarray(out_u8).save(out_buf, format="JPEG", quality=93)
+        return Response(content=out_buf.getvalue(), media_type="image/jpeg")
+
     # Single-Port Studio Server: serve built React SPA (supports PyInstaller frozen bundle & dev repo)
     repo_root = Path(__file__).resolve().parents[2]
     frozen_meipass = getattr(sys, "_MEIPASS", None)

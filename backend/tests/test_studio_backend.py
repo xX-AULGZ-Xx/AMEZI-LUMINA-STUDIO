@@ -4016,3 +4016,27 @@ def test_phase76_pro_copy_move_safe_verify_xmp_backup_and_source_folder(tmp_path
     )
     assert p_over == existing
     assert existing.read_bytes() == b"NEW_PAYLOAD"
+
+
+def test_phase77_mobile_ai_offload_endpoint(tmp_path: Path) -> None:
+    """Verify Phase 77 Hybrid Mobile AI Offload endpoint processes JPEG and returns valid JPEG."""
+    from PIL import Image
+    import io as _io
+
+    app = create_app(data_dir=tmp_path / "app_data_p77")
+    client = TestClient(app)
+
+    src_buf = _io.BytesIO()
+    Image.fromarray(np.full((96, 96, 3), 120, dtype=np.uint8)).save(src_buf, format="JPEG", quality=90)
+    src_bytes = src_buf.getvalue()
+
+    for mode in ("portrait_retouch", "ai_denoise", "relight"):
+        res = client.post(
+            "/api/mobile/offload-ai",
+            files={"file": ("mobile_shot.jpg", src_bytes, "image/jpeg")},
+            data={"mode": mode, "strength": "0.55"},
+        )
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("image/jpeg")
+        out_img = Image.open(_io.BytesIO(res.content))
+        assert out_img.size == (96, 96)

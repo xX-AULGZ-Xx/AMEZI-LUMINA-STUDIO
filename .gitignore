@@ -29,3 +29,14 @@ installer/output/
 *.bin
 .amezi_lumina/
 *.egg-info/
+
+# Android Mobile Release Signing & Build Outputs
+apps/mobile/android/amezi-release.jks
+apps/mobile/android/keystore.properties
+apps/mobile/android/local.properties
+apps/mobile/android/.gradle/
+apps/mobile/android/build/
+apps/mobile/android/app/build/
+apps/mobile/output/
+apps/mobile/dist/
+apps/mobile/node_modules/

@@ -1,0 +1,541 @@
+import { Capacitor } from "@capacitor/core";
+import { Haptics, ImpactStyle } from "@capacitor/haptics";
+import { create } from "zustand";
+import { defaultRecipe, type EditRecipe } from "@studio-types/studio";
+import type { NativeTetherPhotoEvent } from "../plugins/mobileTether";
+import { applyPresetToRecipe, BUILTIN_MOBILE_PRESETS } from "../presets/builtinPresets";
+import { renderRecipeToJpegBlob } from "../services/exportService";
+import { uploadBlobToImmich } from "../services/immichService";
+import {
+  deletePersistedPhoto,
+  loadAllPersistedPhotos,
+  savePersistedPhoto,
+  updatePersistedPhotoMeta,
+} from "../services/libraryDb";
+import { extractPreviewBlobFromFile } from "../services/rawPreviewJs";
+import { parseXmpPreset } from "../services/xmpParser";
+import type {
+  ImmichSettings,
+  MobilePhoto,
+  MobilePreset,
+  MobileTab,
+  PcHybridSettings,
+  TetherSettings,
+} from "../types/mobile";
+
+const STORAGE_KEY = "amezi_lumina_mobile_settings_v1";
+
+interface PersistedConfig {
+  immich?: Partial<ImmichSettings>;
+  pcHybrid?: Partial<PcHybridSettings>;
+  tether?: Partial<TetherSettings>;
+  syncedPresets?: MobilePreset[];
+  userPresets?: MobilePreset[];
+}
+
+function loadConfig(): PersistedConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as PersistedConfig;
+  } catch {
+    return {};
+  }
+}
+
+function saveConfig(cfg: PersistedConfig) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const saved = loadConfig();
+
+const DEFAULT_IMMICH: ImmichSettings = {
+  serverUrl: "",
+  apiKey: "",
+  albumId: "",
+  albumName: "",
+  shareUrl: "",
+  autoUploadTether: true,
+  uploadEdited: true,
+  ...(saved.immich ?? {}),
+};
+
+const DEFAULT_PC: PcHybridSettings = {
+  enabled: false,
+  serverUrl: "",
+  pin: "",
+  connected: false,
+  ...(saved.pcHybrid ?? {}),
+};
+
+const DEFAULT_TETHER: TetherSettings = {
+  channel: "wifi_ftp",
+  autoPresetId: "",
+  autoUploadImmich: false,
+  ftpPort: 2121,
+  ftpUser: "amezi",
+  ftpPass: "1234",
+  ccapiHost: "",
+  watchedFolder: "DCIM/Camera",
+  statusDetail: "Idle",
+  ...(saved.tether ?? {}),
+  active: false,
+};
+
+const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function schedulePersistMeta(photo: MobilePhoto) {
+  const prev = persistTimers.get(photo.id);
+  if (prev) globalThis.clearTimeout(prev);
+  persistTimers.set(
+    photo.id,
+    globalThis.setTimeout(() => {
+      persistTimers.delete(photo.id);
+      void updatePersistedPhotoMeta(photo);
+    }, 350)
+  );
+}
+
+function sleep(ms: number) {
+  return new Promise((res) => globalThis.setTimeout(res, ms));
+}
+
+interface MobileStoreState {
+  hydrated: boolean;
+  activeTab: MobileTab;
+  photos: MobilePhoto[];
+  activePhotoId: string | null;
+  copiedRecipe: EditRecipe | null;
+  presets: MobilePreset[];
+  immich: ImmichSettings;
+  pcHybrid: PcHybridSettings;
+  tether: TetherSettings;
+  toast: { message: string; kind: "info" | "success" | "error" } | null;
+
+  hydrateLibrary: () => Promise<void>;
+  setActiveTab: (tab: MobileTab) => void;
+  setActivePhotoId: (id: string | null) => void;
+  showToast: (message: string, kind?: "info" | "success" | "error") => void;
+  addPhotosFromFiles: (files: File[], source?: MobilePhoto["source"]) => Promise<void>;
+  addPhotoFromNativeTether: (ev: NativeTetherPhotoEvent) => Promise<void>;
+  updatePhotoRecipe: (photoId: string, updater: (prev: EditRecipe) => EditRecipe) => void;
+  applyPresetToActive: (preset: MobilePreset) => void;
+  resetActiveRecipe: () => void;
+  copyActiveRecipe: () => void;
+  pasteRecipeToPhotos: (photoIds: string[]) => void;
+  importXmpPresets: (files: File[]) => Promise<void>;
+  setPhotoRating: (photoId: string, rating: number) => void;
+  setPhotoFlag: (photoId: string, flag: MobilePhoto["pickFlag"]) => void;
+  deletePhoto: (photoId: string) => void;
+  deletePhotos: (photoIds: string[]) => void;
+  updateImmich: (patch: Partial<ImmichSettings>) => void;
+  updatePcHybrid: (patch: Partial<PcHybridSettings>) => void;
+  updateTether: (patch: Partial<TetherSettings>) => void;
+  mergeSyncedPresets: (pcPresets: MobilePreset[]) => void;
+  uploadPhotoToImmich: (photoId: string, retryDelaysMs?: number[]) => Promise<boolean>;
+  uploadPickedToImmich: () => Promise<void>;
+}
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistAllConfig(s: MobileStoreState) {
+  saveConfig({
+    immich: s.immich,
+    pcHybrid: s.pcHybrid,
+    tether: s.tether,
+    syncedPresets: s.presets.filter((p) => p.source === "pc_sync"),
+    userPresets: s.presets.filter((p) => p.source === "user"),
+  });
+}
+
+export const useMobileStore = create<MobileStoreState>((set, get) => ({
+  hydrated: false,
+  activeTab: "library",
+  photos: [],
+  activePhotoId: null,
+  copiedRecipe: null,
+  presets: [
+    ...BUILTIN_MOBILE_PRESETS,
+    ...(saved.userPresets ?? []),
+    ...(saved.syncedPresets ?? []),
+  ],
+  immich: DEFAULT_IMMICH,
+  pcHybrid: DEFAULT_PC,
+  tether: DEFAULT_TETHER,
+  toast: null,
+
+  hydrateLibrary: async () => {
+    if (get().hydrated) return;
+    const restored = await loadAllPersistedPhotos();
+    set((s) => ({
+      hydrated: true,
+      photos: restored.length > 0 ? restored : s.photos,
+      activePhotoId: restored[0]?.id ?? s.activePhotoId,
+    }));
+  },
+
+  setActiveTab: (tab) => set({ activeTab: tab }),
+  setActivePhotoId: (id) => set({ activePhotoId: id }),
+
+  showToast: (message, kind = "info") => {
+    set({ toast: { message, kind } });
+    if (toastTimer !== null) globalThis.clearTimeout(toastTimer);
+    toastTimer = globalThis.setTimeout(() => set({ toast: null }), 3200);
+  },
+
+  addPhotosFromFiles: async (files, source = "gallery") => {
+    const { tether, presets } = get();
+    const autoPreset =
+      source !== "gallery" && tether.autoPresetId
+        ? presets.find((p) => p.id === tether.autoPresetId)
+        : undefined;
+
+    const added: MobilePhoto[] = [];
+    for (const file of files) {
+      const { blob, isRaw } = await extractPreviewBlobFromFile(file);
+      const previewUrl = URL.createObjectURL(blob);
+      let width = 0;
+      let height = 0;
+      try {
+        const img = await new Promise<HTMLImageElement>((res, rej) => {
+          const el = new Image();
+          el.onload = () => res(el);
+          el.onerror = rej;
+          el.src = previewUrl;
+        });
+        width = img.naturalWidth;
+        height = img.naturalHeight;
+      } catch {
+        // fallback dimensions
+      }
+      let recipe = defaultRecipe();
+      if (autoPreset) {
+        recipe = applyPresetToRecipe(recipe, autoPreset);
+      }
+      const photo: MobilePhoto = {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        fileName: file.name || `IMG_${Date.now()}.jpg`,
+        mimeType: blob.type || file.type || "image/jpeg",
+        sizeBytes: file.size,
+        width,
+        height,
+        capturedAt: new Date(file.lastModified || Date.now()).toISOString(),
+        source,
+        previewUrl,
+        isRaw,
+        rating: 0,
+        pickFlag: "none",
+        recipe,
+        immichStatus: "idle",
+      };
+      added.push(photo);
+      void savePersistedPhoto(photo, blob);
+    }
+
+    set((s) => ({
+      photos: [...added, ...s.photos],
+      activePhotoId: added[0]?.id ?? s.activePhotoId,
+    }));
+
+    if (added.length > 0) {
+      get().showToast(`Imported ${added.length} photo${added.length > 1 ? "s" : ""}`, "success");
+    }
+
+    if (source !== "gallery" && tether.autoUploadImmich && get().immich.serverUrl && get().immich.apiKey) {
+      for (const p of added) {
+        void get().uploadPhotoToImmich(p.id);
+      }
+    }
+  },
+
+  addPhotoFromNativeTether: async (ev) => {
+    const state = get();
+    if (state.photos.some((p) => p.nativeUri === ev.filePath)) {
+      return;
+    }
+
+    const sourcePreviewPath = ev.previewPath || ev.filePath;
+    const previewUrl = Capacitor.isNativePlatform()
+      ? Capacitor.convertFileSrc(sourcePreviewPath)
+      : sourcePreviewPath;
+
+    const autoPreset = state.tether.autoPresetId
+      ? state.presets.find((p) => p.id === state.tether.autoPresetId)
+      : undefined;
+
+    let recipe = defaultRecipe();
+    if (autoPreset) {
+      recipe = applyPresetToRecipe(recipe, autoPreset);
+    }
+
+    const photo: MobilePhoto = {
+      id: `tether_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      fileName: ev.fileName || "TetherShot.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: ev.sizeBytes || 0,
+      width: 0,
+      height: 0,
+      capturedAt: ev.capturedAt || new Date().toISOString(),
+      source: ev.channel || "wifi_ftp",
+      previewUrl,
+      nativeUri: sourcePreviewPath,
+      isRaw: Boolean(ev.isRaw),
+      cameraModel: ev.cameraModel || undefined,
+      exifSummary: ev.exifSummary || undefined,
+      rating: 0,
+      pickFlag: "none",
+      recipe,
+      immichStatus: "idle",
+    };
+
+    set((s) => ({
+      photos: [photo, ...s.photos],
+      activePhotoId: photo.id,
+    }));
+    void savePersistedPhoto(photo);
+
+    if (Capacitor.isNativePlatform()) {
+      void Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    }
+    get().showToast(`Tether: ${photo.fileName}`, "success");
+
+    if (state.tether.autoUploadImmich && state.immich.serverUrl && state.immich.apiKey) {
+      void get().uploadPhotoToImmich(photo.id);
+    }
+  },
+
+  updatePhotoRecipe: (photoId, updater) =>
+    set((s) => {
+      const photos = s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const updated = { ...p, recipe: updater(p.recipe) };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return { photos };
+    }),
+
+  applyPresetToActive: (preset) => {
+    const id = get().activePhotoId;
+    if (!id) return;
+    get().updatePhotoRecipe(id, (prev) => applyPresetToRecipe(prev, preset));
+    get().showToast(`Preset: ${preset.name}`, "info");
+  },
+
+  resetActiveRecipe: () => {
+    const id = get().activePhotoId;
+    if (!id) return;
+    get().updatePhotoRecipe(id, () => defaultRecipe());
+    get().showToast("Reset to As Shot", "info");
+  },
+
+  copyActiveRecipe: () => {
+    const state = get();
+    const active = state.photos.find((p) => p.id === state.activePhotoId);
+    if (!active) return;
+    set({ copiedRecipe: JSON.parse(JSON.stringify(active.recipe)) as EditRecipe });
+    state.showToast(`Copied recipe from ${active.fileName}`, "info");
+  },
+
+  pasteRecipeToPhotos: (photoIds) => {
+    const { copiedRecipe } = get();
+    if (!copiedRecipe || photoIds.length === 0) return;
+    const idSet = new Set(photoIds);
+    set((s) => {
+      const photos = s.photos.map((p) => {
+        if (!idSet.has(p.id)) return p;
+        const cloned = JSON.parse(JSON.stringify(copiedRecipe)) as EditRecipe;
+        cloned.crop = p.recipe.crop; // Preserve each photo's own crop
+        const updated = { ...p, recipe: cloned };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return { photos };
+    });
+    get().showToast(`Pasted recipe to ${photoIds.length} photo${photoIds.length > 1 ? "s" : ""}`, "success");
+  },
+
+  importXmpPresets: async (files) => {
+    const imported: MobilePreset[] = [];
+    for (const f of files) {
+      try {
+        const text = await f.text();
+        imported.push(parseXmpPreset(text, f.name));
+      } catch {
+        // skip unreadable file
+      }
+    }
+    if (imported.length === 0) return;
+    set((s) => {
+      const next = { ...s, presets: [...s.presets, ...imported] };
+      persistAllConfig(next);
+      return { presets: next.presets };
+    });
+    get().showToast(`Imported ${imported.length} .xmp preset${imported.length > 1 ? "s" : ""}`, "success");
+  },
+
+  setPhotoRating: (photoId, rating) =>
+    set((s) => {
+      const photos = s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const updated = { ...p, rating };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return { photos };
+    }),
+
+  setPhotoFlag: (photoId, flag) =>
+    set((s) => {
+      const photos = s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const updated = { ...p, pickFlag: flag };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return { photos };
+    }),
+
+  deletePhoto: (photoId) => get().deletePhotos([photoId]),
+
+  deletePhotos: (photoIds) =>
+    set((s) => {
+      const idSet = new Set(photoIds);
+      for (const p of s.photos) {
+        if (idSet.has(p.id)) {
+          if (p.previewUrl.startsWith("blob:")) URL.revokeObjectURL(p.previewUrl);
+          void deletePersistedPhoto(p.id);
+        }
+      }
+      const next = s.photos.filter((p) => !idSet.has(p.id));
+      return {
+        photos: next,
+        activePhotoId: s.activePhotoId && idSet.has(s.activePhotoId) ? next[0]?.id ?? null : s.activePhotoId,
+      };
+    }),
+
+  updateImmich: (patch) =>
+    set((s) => {
+      const next = { ...s, immich: { ...s.immich, ...patch } };
+      persistAllConfig(next);
+      return { immich: next.immich };
+    }),
+
+  updatePcHybrid: (patch) =>
+    set((s) => {
+      const next = { ...s, pcHybrid: { ...s.pcHybrid, ...patch } };
+      persistAllConfig(next);
+      return { pcHybrid: next.pcHybrid };
+    }),
+
+  updateTether: (patch) =>
+    set((s) => {
+      const next = { ...s, tether: { ...s.tether, ...patch } };
+      persistAllConfig(next);
+      return { tether: next.tether };
+    }),
+
+  mergeSyncedPresets: (pcPresets) =>
+    set((s) => {
+      const userOnly = s.presets.filter((p) => p.source === "user");
+      const next = { ...s, presets: [...BUILTIN_MOBILE_PRESETS, ...userOnly, ...pcPresets] };
+      persistAllConfig(next);
+      return { presets: next.presets };
+    }),
+
+  uploadPhotoToImmich: async (photoId, retryDelaysMs = [2000, 5000, 10000]) => {
+    const state = get();
+    const photo = state.photos.find((p) => p.id === photoId);
+    if (!photo) return false;
+    if (!state.immich.serverUrl || !state.immich.apiKey) {
+      state.showToast("Configure Immich URL & API Key in Settings first", "error");
+      return false;
+    }
+
+    set((s) => ({
+      photos: s.photos.map((p) =>
+        p.id === photoId ? { ...p, immichStatus: "uploading", immichError: undefined } : p
+      ),
+    }));
+
+    let blob: Blob;
+    try {
+      if (state.immich.uploadEdited && typeof document !== "undefined") {
+        blob = await renderRecipeToJpegBlob(photo.previewUrl, photo.recipe, 0.94);
+      } else {
+        const res = await fetch(photo.previewUrl);
+        blob = await res.blob();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to prepare photo";
+      set((s) => ({
+        photos: s.photos.map((p) =>
+          p.id === photoId ? { ...p, immichStatus: "error", immichError: msg } : p
+        ),
+      }));
+      get().showToast(`Immich error: ${msg}`, "error");
+      return false;
+    }
+
+    const maxAttempts = retryDelaysMs.length + 1;
+    let lastError = "Upload failed";
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const curImmich = get().immich;
+        const result = await uploadBlobToImmich({
+          serverUrl: curImmich.serverUrl,
+          apiKey: curImmich.apiKey,
+          blob,
+          fileName: photo.fileName.replace(/\.[^.]+$/, "") + ".jpg",
+          capturedAt: photo.capturedAt,
+          albumId: curImmich.albumId || undefined,
+        });
+        set((s) => ({
+          photos: s.photos.map((p) => {
+            if (p.id !== photoId) return p;
+            const updated: MobilePhoto = { ...p, immichStatus: "uploaded", immichAssetId: result.assetId };
+            schedulePersistMeta(updated);
+            return updated;
+          }),
+        }));
+        get().showToast(
+          result.duplicate ? `Already in Immich: ${photo.fileName}` : `Uploaded to Immich: ${photo.fileName}`,
+          "success"
+        );
+        return true;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "Upload failed";
+        if (attempt < retryDelaysMs.length) {
+          await sleep(retryDelaysMs[attempt]);
+        }
+      }
+    }
+
+    set((s) => ({
+      photos: s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const updated: MobilePhoto = { ...p, immichStatus: "error", immichError: lastError };
+        schedulePersistMeta(updated);
+        return updated;
+      }),
+    }));
+    get().showToast(`Immich failed after ${maxAttempts} tries: ${lastError}`, "error");
+    return false;
+  },
+
+  uploadPickedToImmich: async () => {
+    const picked = get().photos.filter((p) => p.pickFlag === "pick" && p.immichStatus !== "uploaded");
+    if (picked.length === 0) {
+      get().showToast("No pending Picked photos to upload", "info");
+      return;
+    }
+    for (const p of picked) {
+      await get().uploadPhotoToImmich(p.id);
+    }
+  },
+}));
