@@ -11,12 +11,14 @@ import {
   Film,
   FlipHorizontal2,
   Palette,
+  Plus,
   RotateCcw,
   RotateCw,
   Server,
   Sliders,
   Sparkles,
   Sun,
+  Trash2,
   Upload,
   Wand2,
   X,
@@ -29,11 +31,13 @@ import {
   type LocalMaskAdjustments,
   type LocalMaskLayer,
 } from "@studio-types/studio";
+import { ExportModal } from "../components/ExportModal";
 import { decodeBase64Bytes, OnnxAi } from "../plugins/onnxAi";
 import { analyzeImageAutoTone } from "../services/autoToneService";
-import { loadHtmlImage, renderRecipeToJpegBlob, saveJpegBlobToDevice } from "../services/exportService";
+import { loadHtmlImage, saveXmpPresetFile } from "../services/exportService";
 import { MobileDevelopRenderer, type RendererTier } from "../services/mobileDevelopRenderer";
 import { offloadHeavyAiToPc, type PcAiOffloadMode } from "../services/pcHybridClient";
+import { serializeRecipeToXmp } from "../services/xmpParser";
 import { useMobileStore } from "../stores/mobileStore";
 
 type ToolGroup = "presets" | "light" | "color" | "hsl" | "detail" | "crop" | "fx" | "ai";
@@ -86,8 +90,11 @@ export const DevelopPage: React.FC = () => {
     copiedRecipe,
     presets,
     pcHybrid,
+    exportSettings,
     updatePhotoRecipe,
     applyPresetToActive,
+    saveCurrentAsPreset,
+    deleteUserPreset,
     resetActiveRecipe,
     copyActiveRecipe,
     pasteRecipeToPhotos,
@@ -111,7 +118,10 @@ export const DevelopPage: React.FC = () => {
   const [showBefore, setShowBefore] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [exporting, setExporting] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [savingPresetMode, setSavingPresetMode] = useState(false);
+  const [newPresetName, setNewPresetName] = useState("");
+  const [newPresetCat, setNewPresetCat] = useState("My Presets");
   const [aiBusy, setAiBusy] = useState(false);
   const [activeAiMaskLabel, setActiveAiMaskLabel] = useState<string>("");
 
@@ -356,16 +366,11 @@ export const DevelopPage: React.FC = () => {
     }
   };
 
-  const handleExportGallery = async () => {
-    setExporting(true);
-    try {
-      const blob = await renderRecipeToJpegBlob(photo.previewUrl, photo.recipe, 0.94);
-      const savedPath = await saveJpegBlobToDevice(blob, photo.fileName);
-      showToast(`Saved: ${savedPath.split(/[\\/]/).pop()}`, "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Export failed", "error");
-    } finally {
-      setExporting(false);
+  const handleSaveNewPreset = () => {
+    const created = saveCurrentAsPreset(newPresetName, newPresetCat);
+    if (created) {
+      setNewPresetName("");
+      setSavingPresetMode(false);
     }
   };
 
@@ -439,10 +444,9 @@ export const DevelopPage: React.FC = () => {
           <button
             className="btn btn-primary"
             style={{ padding: "6px 9px" }}
-            disabled={exporting}
-            onClick={() => void handleExportGallery()}
+            onClick={() => setExportModalOpen(true)}
           >
-            <Download size={14} /> {exporting ? "..." : "Save"}
+            <Download size={14} /> Export
           </button>
         </div>
       </header>
@@ -570,14 +574,60 @@ export const DevelopPage: React.FC = () => {
         <div style={{ overflowY: "auto", paddingRight: 2 }}>
           {toolGroup === "presets" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {savingPresetMode && (
+                <div className="card" style={{ padding: 8, gap: 6 }}>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, padding: "6px 8px", fontSize: 12 }}
+                      placeholder="Preset name (e.g. Warm Wedding)"
+                      value={newPresetName}
+                      onChange={(e) => setNewPresetName(e.target.value)}
+                    />
+                    <input
+                      className="input"
+                      style={{ width: 96, padding: "6px 8px", fontSize: 12 }}
+                      placeholder="Category"
+                      value={newPresetCat}
+                      onChange={(e) => setNewPresetCat(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      className="btn btn-primary"
+                      style={{ flex: 1, padding: "6px 8px", fontSize: 11.5 }}
+                      disabled={!newPresetName.trim()}
+                      onClick={handleSaveNewPreset}
+                    >
+                      Save Current Adjustments
+                    </button>
+                    <button
+                      className="btn"
+                      style={{ padding: "6px 10px", fontSize: 11.5 }}
+                      onClick={() => setSavingPresetMode(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 4 }}>
                 <button
                   className="btn btn-primary"
-                  style={{ flexShrink: 0, flexDirection: "column", padding: "8px 12px", minWidth: 96 }}
+                  style={{ flexShrink: 0, flexDirection: "column", padding: "8px 10px", minWidth: 88 }}
+                  onClick={() => setSavingPresetMode((v) => !v)}
+                >
+                  <Plus size={14} />
+                  <span style={{ fontSize: 11 }}>Save Preset</span>
+                </button>
+                <button
+                  className="btn"
+                  style={{ flexShrink: 0, flexDirection: "column", padding: "8px 10px", minWidth: 88 }}
                   onClick={() => xmpInputRef.current?.click()}
                 >
                   <Upload size={14} />
-                  <span style={{ fontSize: 11 }}>+ Import .xmp</span>
+                  <span style={{ fontSize: 11 }}>Import .xmp</span>
                 </button>
                 <input
                   ref={xmpInputRef}
@@ -593,21 +643,59 @@ export const DevelopPage: React.FC = () => {
                   }}
                 />
                 {presets.map((preset) => (
-                  <button
+                  <div
                     key={preset.id}
-                    className="btn"
                     style={{
+                      position: "relative",
                       flexShrink: 0,
+                      display: "flex",
                       flexDirection: "column",
-                      alignItems: "flex-start",
-                      padding: "8px 12px",
-                      minWidth: 108,
+                      minWidth: 116,
+                      borderRadius: 8,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-2)",
+                      padding: "7px 10px",
+                      gap: 4,
                     }}
                     onClick={() => applyPresetToActive(preset)}
                   >
-                    <span style={{ fontSize: 12, fontWeight: 700 }}>{preset.name}</span>
-                    <span style={{ fontSize: 10, color: "var(--text-2)" }}>{preset.category}</span>
-                  </button>
+                    <span style={{ fontSize: 12, fontWeight: 700, paddingRight: preset.source === "user" ? 18 : 0 }}>
+                      {preset.name}
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                      <span style={{ fontSize: 10, color: "var(--text-2)" }}>{preset.category}</span>
+                      {preset.source === "user" && (
+                        <div style={{ display: "flex", gap: 4 }}>
+                          <button
+                            className="btn-ghost"
+                            style={{ padding: "1px 4px", fontSize: 9.5, color: "var(--accent)" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const xml = serializeRecipeToXmp(preset.name, preset.recipePatch);
+                              void saveXmpPresetFile(xml, preset.name, exportSettings).then((out) =>
+                                showToast(`Exported ${out}`, "success")
+                              );
+                            }}
+                            title="Export .xmp"
+                          >
+                            .xmp
+                          </button>
+                          <button
+                            className="btn-ghost"
+                            style={{ padding: 1, color: "var(--danger)" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteUserPreset(preset.id);
+                              showToast(`Deleted preset: ${preset.name}`, "info");
+                            }}
+                            title="Delete preset"
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 ))}
               </div>
             </div>
@@ -912,6 +1000,7 @@ export const DevelopPage: React.FC = () => {
           )}
         </div>
       </div>
+      <ExportModal open={exportModalOpen} photos={[photo]} onClose={() => setExportModalOpen(false)} />
     </div>
   );
 };

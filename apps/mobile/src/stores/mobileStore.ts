@@ -15,6 +15,7 @@ import {
 import { extractPreviewBlobFromFile } from "../services/rawPreviewJs";
 import { parseXmpPreset } from "../services/xmpParser";
 import type {
+  ExportSettings,
   ImmichSettings,
   MobilePhoto,
   MobilePreset,
@@ -29,6 +30,7 @@ interface PersistedConfig {
   immich?: Partial<ImmichSettings>;
   pcHybrid?: Partial<PcHybridSettings>;
   tether?: Partial<TetherSettings>;
+  exportSettings?: Partial<ExportSettings>;
   syncedPresets?: MobilePreset[];
   userPresets?: MobilePreset[];
 }
@@ -86,6 +88,29 @@ const DEFAULT_TETHER: TetherSettings = {
   active: false,
 };
 
+const DEFAULT_EXPORT: ExportSettings = {
+  maxEdge: 2048,
+  format: "jpeg",
+  quality: 92,
+  locationMode: "pictures",
+  subfolder: "",
+  safTreeUri: "",
+  safDisplayName: "",
+  ...(saved.exportSettings ?? {}),
+  watermark: {
+    mode: "off",
+    text: "© AMEZI Studio",
+    textColor: "#ffffff",
+    logoDataUrl: "",
+    position: "bottom-right",
+    sizePct: 5,
+    opacity: 75,
+    marginPct: 3,
+    applyOnImmich: false,
+    ...(saved.exportSettings?.watermark ?? {}),
+  },
+};
+
 const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function schedulePersistMeta(photo: MobilePhoto) {
@@ -114,6 +139,7 @@ interface MobileStoreState {
   immich: ImmichSettings;
   pcHybrid: PcHybridSettings;
   tether: TetherSettings;
+  exportSettings: ExportSettings;
   toast: { message: string; kind: "info" | "success" | "error" } | null;
 
   hydrateLibrary: () => Promise<void>;
@@ -124,6 +150,8 @@ interface MobileStoreState {
   addPhotoFromNativeTether: (ev: NativeTetherPhotoEvent) => Promise<void>;
   updatePhotoRecipe: (photoId: string, updater: (prev: EditRecipe) => EditRecipe) => void;
   applyPresetToActive: (preset: MobilePreset) => void;
+  saveCurrentAsPreset: (name: string, category?: string) => MobilePreset | null;
+  deleteUserPreset: (presetId: string) => void;
   resetActiveRecipe: () => void;
   copyActiveRecipe: () => void;
   pasteRecipeToPhotos: (photoIds: string[]) => void;
@@ -135,6 +163,7 @@ interface MobileStoreState {
   updateImmich: (patch: Partial<ImmichSettings>) => void;
   updatePcHybrid: (patch: Partial<PcHybridSettings>) => void;
   updateTether: (patch: Partial<TetherSettings>) => void;
+  updateExportSettings: (patch: Partial<ExportSettings>) => void;
   mergeSyncedPresets: (pcPresets: MobilePreset[]) => void;
   uploadPhotoToImmich: (photoId: string, retryDelaysMs?: number[]) => Promise<boolean>;
   uploadPickedToImmich: () => Promise<void>;
@@ -147,6 +176,7 @@ function persistAllConfig(s: MobileStoreState) {
     immich: s.immich,
     pcHybrid: s.pcHybrid,
     tether: s.tether,
+    exportSettings: s.exportSettings,
     syncedPresets: s.presets.filter((p) => p.source === "pc_sync"),
     userPresets: s.presets.filter((p) => p.source === "user"),
   });
@@ -166,6 +196,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
   immich: DEFAULT_IMMICH,
   pcHybrid: DEFAULT_PC,
   tether: DEFAULT_TETHER,
+  exportSettings: DEFAULT_EXPORT,
   toast: null,
 
   hydrateLibrary: async () => {
@@ -326,6 +357,39 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
     get().showToast(`Preset: ${preset.name}`, "info");
   },
 
+  saveCurrentAsPreset: (name, category = "My Presets") => {
+    const state = get();
+    const active = state.photos.find((p) => p.id === state.activePhotoId);
+    const cleanName = (name || "").trim();
+    if (!active || !cleanName) return null;
+    const cloned = JSON.parse(JSON.stringify(active.recipe)) as EditRecipe;
+    const { crop: _omitCrop, masks: _omitMasks, ...recipePatch } = cloned;
+    const newPreset: MobilePreset = {
+      id: `user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      category: (category || "My Presets").trim() || "My Presets",
+      source: "user",
+      recipePatch,
+    };
+    set((s) => {
+      const next = { ...s, presets: [...s.presets, newPreset] };
+      persistAllConfig(next);
+      return { presets: next.presets };
+    });
+    state.showToast(`Saved preset: ${cleanName}`, "success");
+    return newPreset;
+  },
+
+  deleteUserPreset: (presetId) =>
+    set((s) => {
+      const next = {
+        ...s,
+        presets: s.presets.filter((p) => !(p.id === presetId && p.source === "user")),
+      };
+      persistAllConfig(next);
+      return { presets: next.presets };
+    }),
+
   resetActiveRecipe: () => {
     const id = get().activePhotoId;
     if (!id) return;
@@ -439,6 +503,21 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       return { tether: next.tether };
     }),
 
+  updateExportSettings: (patch) =>
+    set((s) => {
+      const merged: ExportSettings = {
+        ...s.exportSettings,
+        ...patch,
+        watermark: {
+          ...s.exportSettings.watermark,
+          ...(patch.watermark ?? {}),
+        },
+      };
+      const next = { ...s, exportSettings: merged };
+      persistAllConfig(next);
+      return { exportSettings: merged };
+    }),
+
   mergeSyncedPresets: (pcPresets) =>
     set((s) => {
       const userOnly = s.presets.filter((p) => p.source === "user");
@@ -465,7 +544,13 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
     let blob: Blob;
     try {
       if (state.immich.uploadEdited && typeof document !== "undefined") {
-        blob = await renderRecipeToJpegBlob(photo.previewUrl, photo.recipe, 0.94);
+        const useWm = state.exportSettings.watermark.applyOnImmich;
+        blob = await renderRecipeToJpegBlob(photo.previewUrl, photo.recipe, state.exportSettings.quality / 100, 4096, {
+          maxEdge: useWm ? state.exportSettings.maxEdge : 4096,
+          format: "jpeg",
+          quality: state.exportSettings.quality / 100,
+          watermark: useWm ? state.exportSettings.watermark : undefined,
+        });
       } else {
         const res = await fetch(photo.previewUrl);
         blob = await res.blob();

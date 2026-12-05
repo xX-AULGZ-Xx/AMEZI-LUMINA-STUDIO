@@ -307,4 +307,71 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     expect(off.updateAvailable).toBe(false);
     expect(off.offline).toBe(true);
   });
+
+  it("round-trips serializeRecipeToXmp -> parseXmpPreset preserving Basic and HSL", async () => {
+    const { parseXmpPreset, serializeRecipeToXmp } = await import("../services/xmpParser");
+    const rec = defaultRecipe();
+    rec.basic.exposure = 0.65;
+    rec.basic.highlights = -35;
+    rec.basic.shadows = 40;
+    rec.hsl.luminance.orange = 22;
+    rec.hsl.saturation.blue = -18;
+
+    const xml = serializeRecipeToXmp("Studio Warmth", rec);
+    const parsed = parseXmpPreset(xml, "Studio Warmth.xmp");
+    expect(parsed.name).toBe("Studio Warmth");
+    expect(parsed.recipePatch.basic?.exposure).toBe(0.65);
+    expect(parsed.recipePatch.basic?.highlights).toBe(-35);
+    expect(parsed.recipePatch.basic?.shadows).toBe(40);
+    expect(parsed.recipePatch.hsl?.luminance.orange).toBe(22);
+    expect(parsed.recipePatch.hsl?.saturation.blue).toBe(-18);
+  });
+
+  it("computes 9-point watermark anchor coordinates accurately", async () => {
+    const { computeWatermarkRect } = await import("../services/watermarkService");
+    const tl = computeWatermarkRect(2000, 1000, 200, 50, "top-left", 5);
+    expect(tl).toEqual({ x: 50, y: 50, w: 200, h: 50 });
+
+    const center = computeWatermarkRect(2000, 1000, 200, 50, "center", 5);
+    expect(center).toEqual({ x: 900, y: 475, w: 200, h: 50 });
+
+    const br = computeWatermarkRect(2000, 1000, 200, 50, "bottom-right", 5);
+    expect(br).toEqual({ x: 1750, y: 900, w: 200, h: 50 });
+  });
+
+  it("saves current photo recipe as a reusable user preset and deletes it cleanly", async () => {
+    const { useMobileStore } = await import("../stores/mobileStore");
+    const rec = defaultRecipe();
+    rec.basic.contrast = 24;
+    rec.crop.rotate90 = 90;
+
+    useMobileStore.setState({
+      photos: [
+        {
+          id: "preset_src",
+          fileName: "A.jpg",
+          mimeType: "image/jpeg",
+          sizeBytes: 100,
+          width: 100,
+          height: 100,
+          capturedAt: "2026-12-05T00:00:00Z",
+          source: "gallery",
+          previewUrl: "blob:test",
+          rating: 0,
+          pickFlag: "none",
+          recipe: rec,
+          immichStatus: "idle",
+        },
+      ],
+      activePhotoId: "preset_src",
+    });
+
+    const saved = useMobileStore.getState().saveCurrentAsPreset("My Event Look", "Wedding");
+    expect(saved).not.toBeNull();
+    expect(saved!.recipePatch.basic?.contrast).toBe(24);
+    expect((saved!.recipePatch as Record<string, unknown>).crop).toBeUndefined();
+
+    useMobileStore.getState().deleteUserPreset(saved!.id);
+    expect(useMobileStore.getState().presets.some((p) => p.id === saved!.id)).toBe(false);
+  });
 });

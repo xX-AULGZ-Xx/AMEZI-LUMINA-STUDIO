@@ -5,11 +5,13 @@ import {
   CheckSquare,
   Clipboard,
   CloudUpload,
+  Download,
   ImagePlus,
   Loader2,
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { ExportModal } from "../components/ExportModal";
 import { useMobileStore } from "../stores/mobileStore";
 
 type LibFilter = "all" | "picked" | "pending_immich";
@@ -35,6 +37,7 @@ export const LibraryPage: React.FC = () => {
   const [filter, setFilter] = useState<LibFilter>("all");
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchExportOpen, setBatchExportOpen] = useState(false);
 
   const visiblePhotos = useMemo(() => {
     if (filter === "picked") return photos.filter((p) => p.pickFlag === "pick");
@@ -262,6 +265,13 @@ export const LibraryPage: React.FC = () => {
           <button
             className="btn btn-primary"
             style={{ fontSize: 11.5, padding: "6px 8px" }}
+            onClick={() => setBatchExportOpen(true)}
+          >
+            <Download size={13} /> Export
+          </button>
+          <button
+            className="btn"
+            style={{ fontSize: 11.5, padding: "6px 8px" }}
             onClick={() => void handleBatchUpload()}
           >
             <CloudUpload size={13} /> Immich
@@ -279,6 +289,15 @@ export const LibraryPage: React.FC = () => {
           </button>
         </div>
       )}
+      <ExportModal
+        open={batchExportOpen}
+        photos={photos.filter((p) => selectedIds.includes(p.id))}
+        onClose={() => {
+          setBatchExportOpen(false);
+          setSelectMode(false);
+          setSelectedIds([]);
+        }}
+      />
     </div>
   );
 };

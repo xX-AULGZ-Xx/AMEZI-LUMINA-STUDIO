@@ -69,3 +69,42 @@ export interface TetherSettings {
   watchedFolder: string;
   statusDetail: string;
 }
+
+export type WatermarkPosition =
+  | "top-left"
+  | "top-center"
+  | "top-right"
+  | "mid-left"
+  | "center"
+  | "mid-right"
+  | "bottom-left"
+  | "bottom-center"
+  | "bottom-right";
+
+export interface WatermarkSettings {
+  mode: "off" | "text" | "logo";
+  text: string;
+  textColor: string;
+  logoDataUrl: string;
+  position: WatermarkPosition;
+  sizePct: number;
+  opacity: number;
+  marginPct: number;
+  applyOnImmich: boolean;
+}
+
+export type ExportFormat = "jpeg" | "webp" | "png";
+export type ExportLocationMode = "pictures" | "dcim" | "download" | "saf";
+
+export interface ExportSettings {
+  /** 0 = Original full resolution, otherwise max long-edge pixels */
+  maxEdge: number;
+  format: ExportFormat;
+  /** 60..100 */
+  quality: number;
+  locationMode: ExportLocationMode;
+  subfolder: string;
+  safTreeUri: string;
+  safDisplayName: string;
+  watermark: WatermarkSettings;
+}

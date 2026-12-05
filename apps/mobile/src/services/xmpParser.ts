@@ -93,3 +93,60 @@ export function parseXmpPreset(xmlText: string, fileName: string): MobilePreset 
     },
   };
 }
+
+function fmtSigned(v: number, decimals = 0): string {
+  const s = decimals > 0 ? v.toFixed(decimals) : String(Math.round(v));
+  return v > 0 ? `+${s}` : s;
+}
+
+/**
+ * Serializes an AMEZI EditRecipe into standard Adobe Lightroom Classic (.xmp) XML
+ * so mobile-created presets can be imported directly into Lightroom or AMEZI Desktop.
+ */
+export function serializeRecipeToXmp(
+  presetName: string,
+  recipePatch: Partial<ReturnType<typeof defaultRecipe>>
+): string {
+  const base = defaultRecipe();
+  const b = { ...base.basic, ...(recipePatch.basic ?? {}) };
+  const hsl = {
+    hue: { ...base.hsl.hue, ...(recipePatch.hsl?.hue ?? {}) },
+    saturation: { ...base.hsl.saturation, ...(recipePatch.hsl?.saturation ?? {}) },
+    luminance: { ...base.hsl.luminance, ...(recipePatch.hsl?.luminance ?? {}) },
+  };
+  const safeName = presetName.replace(/[<>&"]/g, "");
+
+  const hslLines = HSL_MAP.flatMap(([k, label]) => [
+    `   crs:HueAdjustment${label}="${fmtSigned(hsl.hue[k])}"`,
+    `   crs:SaturationAdjustment${label}="${fmtSigned(hsl.saturation[k])}"`,
+    `   crs:LuminanceAdjustment${label}="${fmtSigned(hsl.luminance[k])}"`,
+  ]).join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="AMEZI Lumina Mobile">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+   xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:PresetType="Normal"
+   crs:Version="15.0"
+   crs:ProcessVersion="11.0"
+   crs:Name="${safeName}"
+   crs:Exposure2012="${fmtSigned(b.exposure, 2)}"
+   crs:Contrast2012="${fmtSigned(b.contrast)}"
+   crs:Highlights2012="${fmtSigned(b.highlights)}"
+   crs:Shadows2012="${fmtSigned(b.shadows)}"
+   crs:Whites2012="${fmtSigned(b.whites)}"
+   crs:Blacks2012="${fmtSigned(b.blacks)}"
+   crs:Texture="${fmtSigned(b.texture)}"
+   crs:Clarity2012="${fmtSigned(b.clarity)}"
+   crs:Dehaze="${fmtSigned(b.dehaze)}"
+   crs:Vibrance="${fmtSigned(b.vibrance)}"
+   crs:Saturation="${fmtSigned(b.saturation)}"
+   crs:IncrementalTemperature="${fmtSigned(b.temperature)}"
+   crs:IncrementalTint="${fmtSigned(b.tint)}"
+${hslLines}
+   crs:HasSettings="True" />
+ </rdf:RDF>
+</x:xmpmeta>
+`;
+}

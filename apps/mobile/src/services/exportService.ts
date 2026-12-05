@@ -1,18 +1,18 @@
 /**
- * Full-Resolution Offscreen Render & Android Gallery Export Service.
- * Uses MobileDevelopRenderer (Desktop WebGL2 -> Lean Mobile GLES3 -> Canvas2D)
- * so export works reliably on every Android GPU.
+ * Full-Resolution / Resized Offscreen Render, Watermark & Android SAF / Gallery Export Service.
  */
 
 import { Capacitor } from "@capacitor/core";
 import { Directory, Filesystem } from "@capacitor/filesystem";
 import type { EditRecipe } from "@studio-types/studio";
+import { ExportFolder } from "../plugins/exportFolder";
+import type { ExportFormat, ExportSettings, WatermarkSettings } from "../types/mobile";
 import { MobileDevelopRenderer } from "./mobileDevelopRenderer";
+import { applyWatermarkToCanvas } from "./watermarkService";
 
 export function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    // Do NOT set crossOrigin on blob:/data: URLs (causes Android WebView decode failures)
     if (/^https?:\/\//i.test(src) && !src.startsWith("http://localhost")) {
       img.crossOrigin = "anonymous";
     }
@@ -22,29 +22,65 @@ export function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+export interface ExportRenderOptions {
+  maxEdge?: number; // 0 = original
+  format?: ExportFormat;
+  quality?: number; // 0.6..1.0
+  watermark?: WatermarkSettings;
+}
+
+function mimeForFormat(format: ExportFormat): { mime: string; ext: string } {
+  if (format === "webp") return { mime: "image/webp", ext: "webp" };
+  if (format === "png") return { mime: "image/png", ext: "png" };
+  return { mime: "image/jpeg", ext: "jpg" };
+}
+
 export async function renderRecipeToJpegBlob(
   imageUrl: string,
   recipe: EditRecipe,
   quality = 0.94,
-  maxEdge = 4096
+  maxEdge = 4096,
+  options?: ExportRenderOptions
 ): Promise<Blob> {
   const img = await loadHtmlImage(imageUrl);
-  const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight, 1));
+  const limitEdge = options?.maxEdge !== undefined ? options.maxEdge : maxEdge;
+  const effMax = limitEdge > 0 ? limitEdge : Math.max(img.naturalWidth, img.naturalHeight, 1);
+  // Cap at 4096px max to protect Android mobile GPU/RAM
+  const safeMax = Math.min(4096, effMax);
+  const scale = Math.min(1, safeMax / Math.max(img.naturalWidth, img.naturalHeight, 1));
   const w = Math.max(1, Math.round(img.naturalWidth * scale));
   const h = Math.max(1, Math.round(img.naturalHeight * scale));
 
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
+  const renderCanvas = document.createElement("canvas");
+  renderCanvas.width = w;
+  renderCanvas.height = h;
 
-  const renderer = new MobileDevelopRenderer(canvas);
+  const renderer = new MobileDevelopRenderer(renderCanvas);
+  let outputCanvas: HTMLCanvasElement = renderCanvas;
   try {
     renderer.uploadImage(img, true);
     renderer.render(recipe, "off", w / h);
+
+    // Composite watermark on a 2D canvas if enabled
+    if (options?.watermark && options.watermark.mode !== "off") {
+      const comp = document.createElement("canvas");
+      comp.width = w;
+      comp.height = h;
+      const ctx = comp.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(renderCanvas, 0, 0);
+        await applyWatermarkToCanvas(comp, options.watermark);
+        outputCanvas = comp;
+      }
+    }
+
+    const fmt = options?.format ?? "jpeg";
+    const { mime } = mimeForFormat(fmt);
+    const q = options?.quality ?? quality;
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), "image/jpeg", quality)
+      outputCanvas.toBlob((b) => resolve(b), mime, q)
     );
-    if (!blob) throw new Error("Failed to encode edited JPEG");
+    if (!blob) throw new Error(`Failed to encode edited ${fmt.toUpperCase()}`);
     return blob;
   } finally {
     renderer.dispose();
@@ -64,13 +100,81 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-export async function saveJpegBlobToDevice(blob: Blob, fileName: string): Promise<string> {
-  const safeName = fileName.replace(/\.[^.]+$/, "") + "_AMEZI.jpg";
+export async function saveExportedBlob(
+  blob: Blob,
+  originalFileName: string,
+  settings: ExportSettings
+): Promise<string> {
+  const { mime, ext } = mimeForFormat(settings.format);
+  const safeName = originalFileName.replace(/\.[^.]+$/, "") + `_AMEZI.${ext}`;
+  const cleanSub = (settings.subfolder || "").trim().replace(/[<>:"/\\|?*]+/g, "_");
 
   if (Capacitor.isNativePlatform()) {
     const base64Data = await blobToBase64(blob);
+
+    // Custom Android SAF Folder Picker location
+    if (settings.locationMode === "saf" && settings.safTreeUri) {
+      const saved = await ExportFolder.saveFileToTree({
+        treeUri: settings.safTreeUri,
+        subfolder: cleanSub,
+        fileName: safeName,
+        mimeType: mime,
+        base64Data,
+      });
+      return saved.fileName;
+    }
+
+    // Standard Android Public Roots (Pictures / DCIM / Download)
+    const rootDir =
+      settings.locationMode === "dcim"
+        ? "DCIM"
+        : settings.locationMode === "download"
+          ? "Download"
+          : "Pictures";
+    const relFolder = cleanSub ? `${rootDir}/AMEZI_Lumina/${cleanSub}` : `${rootDir}/AMEZI_Lumina`;
     const saved = await Filesystem.writeFile({
-      path: `Pictures/AMEZI_Lumina/${safeName}`,
+      path: `${relFolder}/${safeName}`,
+      data: base64Data,
+      directory: Directory.ExternalStorage,
+      recursive: true,
+    });
+    await ExportFolder.scanMediaFile(saved.uri);
+    return `${relFolder}/${safeName}`;
+  }
+
+  // Browser fallback download
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = safeName;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return safeName;
+}
+
+export async function saveXmpPresetFile(
+  xmpText: string,
+  presetName: string,
+  exportSettings?: ExportSettings
+): Promise<string> {
+  const safeBase = presetName.replace(/[<>:"/\\|?*]+/g, "_").trim() || "AMEZI_Preset";
+  const fileName = `${safeBase}.xmp`;
+  const blob = new Blob([xmpText], { type: "application/rdf+xml" });
+
+  if (Capacitor.isNativePlatform()) {
+    const base64Data = await blobToBase64(blob);
+    if (exportSettings?.locationMode === "saf" && exportSettings.safTreeUri) {
+      const saved = await ExportFolder.saveFileToTree({
+        treeUri: exportSettings.safTreeUri,
+        subfolder: "Presets",
+        fileName,
+        mimeType: "application/octet-stream",
+        base64Data,
+      });
+      return saved.fileName;
+    }
+    const saved = await Filesystem.writeFile({
+      path: `Download/AMEZI_Lumina_Presets/${fileName}`,
       data: base64Data,
       directory: Directory.ExternalStorage,
       recursive: true,
@@ -81,8 +185,8 @@ export async function saveJpegBlobToDevice(blob: Blob, fileName: string): Promis
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = safeName;
+  a.download = fileName;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
-  return safeName;
+  return fileName;
 }
