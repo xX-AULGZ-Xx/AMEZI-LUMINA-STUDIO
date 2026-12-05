@@ -22,6 +22,8 @@ export interface MobilePhoto {
   source: "gallery" | "usb_otg" | "wifi_ftp" | "watched_folder";
   /** Object URL or data URL for fast display & WebGL2 texture upload */
   previewUrl: string;
+  /** Lightweight 320px thumbnail URL for zero-lag Library/Tether grids */
+  thumbUrl?: string;
   /** Optional native Android preview file URI */
   nativeUri?: string;
   /** Optional native Android original RAW file path (for PC Hybrid 16-bit demosaic) */
@@ -85,6 +87,7 @@ export interface DisplaySettings {
 export interface TetherSettings {
   channel: TetherChannel;
   fileFilter: TetherFileFilter;
+  fastTetherMode: boolean;
   active: boolean;
   autoPresetId: string;
   autoUploadImmich: boolean;

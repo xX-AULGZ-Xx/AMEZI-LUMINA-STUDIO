@@ -145,7 +145,7 @@ public class SonyUsbPtpSession {
                     downloadRamShot();
                     continue;
                 }
-                Thread.sleep(200);
+                Thread.sleep(120);
             }
             return true;
         } catch (InterruptedException ignored) {
@@ -482,7 +482,7 @@ public class SonyUsbPtpSession {
         int sent = conn.bulkTransfer(bulkOut, cmd, cmd.length, 4000);
         if (sent < 0) return false;
 
-        byte[] buf = new byte[65536];
+        byte[] buf = new byte[262144]; // 256KB bulk buffer (4x fewer USB JNI round-trips)
         int n = conn.bulkTransfer(bulkIn, buf, buf.length, 15000);
         if (n < 12) return false;
 
@@ -513,7 +513,7 @@ public class SonyUsbPtpSession {
             byte[] cmd = CanonEosUsbPtpSession.buildCommandPacket(opcode, tx, params);
             if (conn.bulkTransfer(bulkOut, cmd, cmd.length, 4000) < 0) return;
 
-            byte[] buf = new byte[65536];
+            byte[] buf = new byte[262144];
             int n = conn.bulkTransfer(bulkIn, buf, buf.length, 10000);
             if (n < 12) return;
             ByteBuffer hdr = ByteBuffer.wrap(buf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);

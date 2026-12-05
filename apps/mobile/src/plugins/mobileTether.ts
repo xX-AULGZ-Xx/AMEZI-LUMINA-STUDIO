@@ -5,6 +5,7 @@ export interface NativeTetherPhotoEvent {
   fileName: string;
   filePath: string;
   previewPath?: string;
+  thumbPath?: string;
   isRaw?: boolean;
   previewSource?: RawPreviewSource;
   cameraModel?: string;

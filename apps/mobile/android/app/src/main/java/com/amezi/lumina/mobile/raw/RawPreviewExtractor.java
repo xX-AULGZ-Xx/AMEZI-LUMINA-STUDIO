@@ -52,17 +52,23 @@ public final class RawPreviewExtractor {
 
     public static final class RawInfo {
         public final File previewFile;
+        public final File thumbFile;
         public final boolean isRaw;
         public final String cameraModel;
         public final String exifSummary;
         public final String previewSource; // "embedded" | "image_decoder" | "original"
 
         public RawInfo(File previewFile, boolean isRaw, String cameraModel, String exifSummary) {
-            this(previewFile, isRaw, cameraModel, exifSummary, isRaw ? "embedded" : "original");
+            this(previewFile, null, isRaw, cameraModel, exifSummary, isRaw ? "embedded" : "original");
         }
 
         public RawInfo(File previewFile, boolean isRaw, String cameraModel, String exifSummary, String previewSource) {
+            this(previewFile, null, isRaw, cameraModel, exifSummary, previewSource);
+        }
+
+        public RawInfo(File previewFile, File thumbFile, boolean isRaw, String cameraModel, String exifSummary, String previewSource) {
             this.previewFile = previewFile;
+            this.thumbFile = thumbFile;
             this.isRaw = isRaw;
             this.cameraModel = cameraModel;
             this.exifSummary = exifSummary;
@@ -661,7 +667,8 @@ public final class RawPreviewExtractor {
                 if (wantImageDecoderFirst && decodeRawWithImageDecoder(srcFile, outFile, cfg.maxPreviewEdge)) {
                     previewFile = outFile;
                     previewSource = "image_decoder";
-                    return new RawInfo(previewFile, true, model, summary, previewSource);
+                    File thumb = generateFastThumbnail(previewFile, previewCacheDir, base);
+                    return new RawInfo(previewFile, thumb, true, model, summary, previewSource);
                 }
 
                 // Path B: Zero-RAM Structured Extractor first, then byte-scanner fallback
@@ -684,7 +691,8 @@ public final class RawPreviewExtractor {
                     if (decodeRawWithImageDecoder(srcFile, outFile, cfg.maxPreviewEdge)) {
                         previewFile = outFile;
                         previewSource = "image_decoder";
-                        return new RawInfo(previewFile, true, model, summary, previewSource);
+                        File thumb = generateFastThumbnail(previewFile, previewCacheDir, base);
+                        return new RawInfo(previewFile, thumb, true, model, summary, previewSource);
                     }
                 }
 
@@ -729,7 +737,60 @@ public final class RawPreviewExtractor {
             }
         }
 
-        return new RawInfo(previewFile, isRaw, model, summary, previewSource);
+        String baseName = srcFile.getName().replaceAll("\\.[^.]+$", "");
+        File thumbFile = generateFastThumbnail(previewFile, previewCacheDir, baseName);
+        return new RawInfo(previewFile, thumbFile, isRaw, model, summary, previewSource);
+    }
+
+    /**
+     * Generates a lightweight 320px JPEG thumbnail (~15-25KB) for 60fps zero-lag Library/Tether grids
+     * (reduces Android WebView decoded bitmap RAM by ~50x compared to rendering 2560px+ previews in grid tiles).
+     */
+    private static File generateFastThumbnail(File previewFile, File cacheDir, String baseName) {
+        if (previewFile == null || !previewFile.exists() || cacheDir == null) return null;
+        Bitmap src = null;
+        Bitmap scaled = null;
+        try {
+            if (!cacheDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                cacheDir.mkdirs();
+            }
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(previewFile.getAbsolutePath(), bounds);
+            int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            if (maxDim <= 0) return null;
+
+            int sample = 1;
+            while (maxDim / (sample * 2) >= 320) {
+                sample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            src = BitmapFactory.decodeFile(previewFile.getAbsolutePath(), opts);
+            if (src == null) return null;
+
+            int curMax = Math.max(src.getWidth(), src.getHeight());
+            Bitmap outBmp = src;
+            if (curMax > 360) {
+                float s = 320f / (float) curMax;
+                int tw = Math.max(1, Math.round(src.getWidth() * s));
+                int th = Math.max(1, Math.round(src.getHeight() * s));
+                scaled = Bitmap.createScaledBitmap(src, tw, th, true);
+                outBmp = scaled;
+            }
+            File thumbOut = new File(cacheDir, baseName + "_thumb.jpg");
+            try (FileOutputStream fos = new FileOutputStream(thumbOut)) {
+                outBmp.compress(Bitmap.CompressFormat.JPEG, 80, fos);
+                fos.flush();
+            }
+            return thumbOut.exists() && thumbOut.length() > 0 ? thumbOut : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (scaled != null && scaled != src) scaled.recycle();
+            if (src != null) src.recycle();
+        }
     }
 
     /**

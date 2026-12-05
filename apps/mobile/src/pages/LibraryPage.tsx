@@ -241,9 +241,10 @@ export const LibraryPage: React.FC = () => {
                   }}
                 >
                   <img
-                    src={photo.previewUrl}
+                    src={photo.thumbUrl || photo.previewUrl}
                     alt={photo.fileName}
                     loading="lazy"
+                    decoding="async"
                     style={{
                       objectFit: display.libraryFit,
                       background: display.libraryFit === "contain" ? "#0b0f17" : undefined,

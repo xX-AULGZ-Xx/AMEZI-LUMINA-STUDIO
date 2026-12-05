@@ -12,6 +12,7 @@ export const TetherPage: React.FC = () => {
     rawEngine,
     pcHybrid,
     updatePcHybrid,
+    transferQueueCount,
     presets,
     immich,
     photos,
@@ -65,7 +66,7 @@ export const TetherPage: React.FC = () => {
           channel: tether.channel,
           fileFilter: tether.fileFilter,
           rawDecodeMode: rawEngine.decodeMode,
-          rawMaxPreviewEdge: rawEngine.previewMaxEdge,
+          rawMaxPreviewEdge: tether.fastTetherMode ? 1600 : rawEngine.previewMaxEdge,
           rawMinEmbeddedEdge: rawEngine.minEmbeddedEdge,
           autoRotateExif: rawEngine.autoRotateExif,
           ftpPort: tether.ftpPort,
@@ -121,13 +122,18 @@ export const TetherPage: React.FC = () => {
             </div>
           </div>
         </div>
-        <button
-          className={`btn ${tether.active ? "" : "btn-primary"}`}
-          disabled={busy}
-          onClick={() => void handleToggleTether()}
-        >
-          {busy ? "..." : tether.active ? "Stop Tether" : "Start Tether"}
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {transferQueueCount > 0 && (
+            <span className="badge accent">Queue: {transferQueueCount}</span>
+          )}
+          <button
+            className={`btn ${tether.active ? "" : "btn-primary"}`}
+            disabled={busy}
+            onClick={() => void handleToggleTether()}
+          >
+            {busy ? "..." : tether.active ? "Stop Tether" : "Start Tether"}
+          </button>
+        </div>
       </header>
 
       <div className="scroll-body">
@@ -348,6 +354,15 @@ export const TetherPage: React.FC = () => {
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
             <input
               type="checkbox"
+              disabled={tether.active}
+              checked={tether.fastTetherMode}
+              onChange={(e) => updateTether({ fastTetherMode: e.target.checked })}
+            />
+            <span>Fast Tether Mode (1600px Burst Preview · Zero-Lag)</span>
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+            <input
+              type="checkbox"
               checked={tether.autoUploadImmich}
               onChange={(e) => updateTether({ autoUploadImmich: e.target.checked })}
             />
@@ -407,7 +422,12 @@ export const TetherPage: React.FC = () => {
                     setActiveTab("develop");
                   }}
                 >
-                  <img src={p.previewUrl} alt={p.fileName} />
+                  <img
+                    src={p.thumbUrl || p.previewUrl}
+                    alt={p.fileName}
+                    loading="lazy"
+                    decoding="async"
+                  />
                 </div>
               ))}
             </div>

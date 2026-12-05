@@ -386,3 +386,35 @@ export async function extractPreviewBlobFromFile(
     return { blob: file, isRaw: byName };
   }
 }
+
+/**
+ * Creates a lightweight 320px JPEG thumbnail Blob (~15-25KB) for zero-lag Library/Tether grids.
+ */
+export async function createFastThumbnailBlob(blob: Blob, maxEdge = 320): Promise<Blob | null> {
+  if (typeof document === "undefined") return null;
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("thumb decode failed"));
+      el.src = url;
+    });
+    const longest = Math.max(img.naturalWidth, img.naturalHeight, 1);
+    if (longest <= maxEdge) return null;
+    const sc = maxEdge / longest;
+    const w = Math.max(1, Math.round(img.naturalWidth * sc));
+    const h = Math.max(1, Math.round(img.naturalHeight * sc));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, w, h);
+    return await new Promise<Blob | null>((res) => canvas.toBlob((b) => res(b), "image/jpeg", 0.78));
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}

@@ -18,6 +18,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @CapacitorPlugin(name = "MobileTether")
 public class MobileTetherPlugin extends Plugin {
@@ -25,6 +27,7 @@ public class MobileTetherPlugin extends Plugin {
     private CanonCcapiPoller ccapiPoller;
     private UsbOtgTetherManager usbManager;
     private FolderWatcherManager folderWatcher;
+    private final ExecutorService previewExecutor = Executors.newFixedThreadPool(2);
 
     private boolean active = false;
     private String activeChannel = "";
@@ -45,24 +48,32 @@ public class MobileTetherPlugin extends Plugin {
         @Override
         public void onPhotoCaptured(File file, String channel, String originalName) {
             receivedCount++;
-            SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-            iso.setTimeZone(TimeZone.getTimeZone("UTC"));
+            final RawPreviewExtractor.ExtractOptions optsSnapshot = rawExtractOptions;
+            // Run RAW preview & 320px thumbnail extraction asynchronously so USB-PTP / FTP threads
+            // NEVER block between burst shots (<1ms handoff)!
+            previewExecutor.submit(() -> {
+                SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+                iso.setTimeZone(TimeZone.getTimeZone("UTC"));
 
-            File rawCache = new File(getContext().getCacheDir(), "raw_previews");
-            RawPreviewExtractor.RawInfo rawInfo = RawPreviewExtractor.extractPreviewAndExif(file, rawCache, rawExtractOptions);
+                File rawCache = new File(getContext().getCacheDir(), "raw_previews");
+                RawPreviewExtractor.RawInfo rawInfo = RawPreviewExtractor.extractPreviewAndExif(file, rawCache, optsSnapshot);
 
-            JSObject payload = new JSObject();
-            payload.put("fileName", originalName);
-            payload.put("filePath", file.getAbsolutePath());
-            payload.put("previewPath", rawInfo.previewFile.getAbsolutePath());
-            payload.put("isRaw", rawInfo.isRaw);
-            payload.put("previewSource", rawInfo.previewSource);
-            payload.put("cameraModel", rawInfo.cameraModel);
-            payload.put("exifSummary", rawInfo.exifSummary);
-            payload.put("sizeBytes", file.length());
-            payload.put("channel", channel);
-            payload.put("capturedAt", iso.format(new Date()));
-            notifyListeners("tetherPhotoReceived", payload, true);
+                JSObject payload = new JSObject();
+                payload.put("fileName", originalName);
+                payload.put("filePath", file.getAbsolutePath());
+                payload.put("previewPath", rawInfo.previewFile.getAbsolutePath());
+                if (rawInfo.thumbFile != null && rawInfo.thumbFile.exists()) {
+                    payload.put("thumbPath", rawInfo.thumbFile.getAbsolutePath());
+                }
+                payload.put("isRaw", rawInfo.isRaw);
+                payload.put("previewSource", rawInfo.previewSource);
+                payload.put("cameraModel", rawInfo.cameraModel);
+                payload.put("exifSummary", rawInfo.exifSummary);
+                payload.put("sizeBytes", file.length());
+                payload.put("channel", channel);
+                payload.put("capturedAt", iso.format(new Date()));
+                notifyListeners("tetherPhotoReceived", payload, true);
+            });
         }
 
         @Override

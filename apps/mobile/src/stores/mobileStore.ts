@@ -13,7 +13,7 @@ import {
   updatePersistedPhotoMeta,
 } from "../services/libraryDb";
 import { demosaicRawOnPc, uploadPhotoToPc } from "../services/pcHybridClient";
-import { extractPreviewBlobFromFile } from "../services/rawPreviewJs";
+import { createFastThumbnailBlob, extractPreviewBlobFromFile } from "../services/rawPreviewJs";
 import { parseXmpPreset } from "../services/xmpParser";
 import type {
   DisplaySettings,
@@ -88,6 +88,7 @@ const DEFAULT_PC: PcHybridSettings = {
 const DEFAULT_TETHER: TetherSettings = {
   channel: "wifi_ftp",
   fileFilter: "all",
+  fastTetherMode: true,
   autoPresetId: "",
   autoUploadImmich: false,
   ftpPort: 2121,
@@ -156,6 +157,27 @@ function sleep(ms: number) {
   return new Promise((res) => globalThis.setTimeout(res, ms));
 }
 
+// Serial FIFO Background Transfer Queue (max 1 concurrent transfer/WebGL2 render -> 60fps UI during bursts!)
+const transferQueue: Array<() => Promise<unknown>> = [];
+let transferWorkerBusy = false;
+
+function revokePhotoUrls(p: MobilePhoto) {
+  if (p.previewUrl?.startsWith("blob:")) {
+    try {
+      URL.revokeObjectURL(p.previewUrl);
+    } catch {
+      // ignore
+    }
+  }
+  if (p.thumbUrl?.startsWith("blob:")) {
+    try {
+      URL.revokeObjectURL(p.thumbUrl);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 interface MobileStoreState {
   hydrated: boolean;
   activeTab: MobileTab;
@@ -169,6 +191,7 @@ interface MobileStoreState {
   exportSettings: ExportSettings;
   rawEngine: RawEngineSettings;
   display: DisplaySettings;
+  transferQueueCount: number;
   toast: { message: string; kind: "info" | "success" | "error" } | null;
 
   hydrateLibrary: () => Promise<void>;
@@ -236,6 +259,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
   exportSettings: DEFAULT_EXPORT,
   rawEngine: DEFAULT_RAW_ENGINE,
   display: DEFAULT_DISPLAY,
+  transferQueueCount: 0,
   toast: null,
 
   hydrateLibrary: async () => {
@@ -271,6 +295,8 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
         autoRotateExif: rawEngine.autoRotateExif,
       });
       const previewUrl = URL.createObjectURL(blob);
+      const thumbBlob = await createFastThumbnailBlob(blob, 320);
+      const thumbUrl = thumbBlob ? URL.createObjectURL(thumbBlob) : undefined;
       let width = 0;
       let height = 0;
       try {
@@ -303,6 +329,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
         capturedAt: new Date(file.lastModified || Date.now()).toISOString(),
         source,
         previewUrl,
+        thumbUrl,
         isRaw,
         rawSource: isRaw ? "embedded" : "original",
         rating: 0,
@@ -349,6 +376,11 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
     const previewUrl = Capacitor.isNativePlatform()
       ? Capacitor.convertFileSrc(sourcePreviewPath)
       : sourcePreviewPath;
+    const thumbUrl = ev.thumbPath
+      ? Capacitor.isNativePlatform()
+        ? Capacitor.convertFileSrc(ev.thumbPath)
+        : ev.thumbPath
+      : undefined;
 
     const autoPreset = state.tether.autoPresetId
       ? state.presets.find((p) => p.id === state.tether.autoPresetId)
@@ -369,6 +401,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       capturedAt: ev.capturedAt || new Date().toISOString(),
       source: ev.channel || "wifi_ftp",
       previewUrl,
+      thumbUrl,
       nativeUri: sourcePreviewPath,
       rawFilePath: ev.isRaw ? ev.filePath : undefined,
       isRaw: Boolean(ev.isRaw),
@@ -392,20 +425,43 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
     }
     get().showToast(`Tether: ${photo.fileName}`, "success");
 
+    const enqueueBg = (task: () => Promise<unknown>) => {
+      transferQueue.push(task);
+      set({ transferQueueCount: transferQueue.length + (transferWorkerBusy ? 1 : 0) });
+      if (transferWorkerBusy) return;
+      transferWorkerBusy = true;
+      void (async () => {
+        try {
+          while (transferQueue.length > 0) {
+            const next = transferQueue.shift()!;
+            set({ transferQueueCount: transferQueue.length + 1 });
+            try {
+              await next();
+            } catch {
+              // handled inside task
+            }
+          }
+        } finally {
+          transferWorkerBusy = false;
+          set({ transferQueueCount: 0 });
+        }
+      })();
+    };
+
     if (
       photo.isRaw &&
       state.pcHybrid.connected &&
       state.pcHybrid.serverUrl &&
       (state.pcHybrid.autoDecodeRawViaPc || state.rawEngine.decodeMode === "pc_16bit")
     ) {
-      void get().decodeRawViaPc(photo.id);
+      enqueueBg(() => get().decodeRawViaPc(photo.id));
     }
 
     if (state.tether.autoUploadImmich && state.immich.serverUrl && state.immich.apiKey) {
-      void get().uploadPhotoToImmich(photo.id);
+      enqueueBg(() => get().uploadPhotoToImmich(photo.id));
     }
     if (state.pcHybrid.autoSyncTetherToPc && state.pcHybrid.serverUrl) {
-      void get().sendPhotoToPc(photo.id);
+      enqueueBg(() => get().sendPhotoToPc(photo.id));
     }
   },
 
@@ -541,7 +597,8 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       const idSet = new Set(photoIds);
       for (const p of s.photos) {
         if (idSet.has(p.id)) {
-          if (p.previewUrl.startsWith("blob:")) URL.revokeObjectURL(p.previewUrl);
+          revokePhotoUrls(p);
+          rawFilesMap.delete(p.id);
           void deletePersistedPhoto(p.id);
         }
       }
@@ -605,6 +662,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
   clearLibrary: () => {
     const existing = get().photos;
     for (const p of existing) {
+      revokePhotoUrls(p);
       rawFilesMap.delete(p.id);
       void deletePersistedPhoto(p.id);
     }
