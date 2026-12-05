@@ -113,8 +113,34 @@ function findJpegEndFallback(data: Uint8Array, start: number): number {
 }
 
 /**
+ * Ensures the embedded JPEG is a displayable RGB preview (SOF0 0xC0 / SOF2 0xC2)
+ * and NOT a Canon CR2 / DNG Lossless JPEG RAW Bayer strip (SOF3 0xC3).
+ */
+function isDisplayableRgbJpeg(data: Uint8Array, start: number, end: number): boolean {
+  const limit = Math.min(end - 2, start + 131072);
+  let hasBaselineOrProg = false;
+  let p = start + 2;
+  while (p < limit) {
+    if (data[p] === 0xff) {
+      const m = data[p + 1];
+      if (m === 0xc3 || m === 0xc7 || m === 0xcb || m === 0xcf) {
+        return false; // Lossless JPEG = RAW sensor data!
+      }
+      if (m === 0xc0 || m === 0xc1 || m === 0xc2) {
+        hasBaselineOrProg = true;
+      }
+      if (m === 0xda) break;
+      p += 2;
+      continue;
+    }
+    p++;
+  }
+  return hasBaselineOrProg;
+}
+
+/**
  * Scans raw file bytes for embedded JPEG streams (FF D8 FF .. FF D9)
- * and returns the largest valid embedded JPEG slice, or null if not found.
+ * and returns the largest valid displayable RGB JPEG slice, or null if not found.
  */
 export function extractLargestEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Array | null {
   if (!data || data.length < 4096) return null;
@@ -135,7 +161,7 @@ export function extractLargestEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Arr
         }
         if (end > i) {
           const segLen = end - i;
-          if (segLen > bestLen) {
+          if (segLen > bestLen && isDisplayableRgbJpeg(data, i, end)) {
             bestStart = i;
             bestLen = segLen;
           }

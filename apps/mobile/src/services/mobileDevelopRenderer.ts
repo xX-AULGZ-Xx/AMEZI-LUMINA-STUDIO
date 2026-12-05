@@ -7,6 +7,7 @@
  *   3. Ultimate Canvas2D fallback so Develop screen is NEVER black.
  */
 
+import { Capacitor } from "@capacitor/core";
 import { WebGLDevelopEngine } from "@studio-engine/webglDevelop";
 import { computeBradfordWbGlMat3 } from "@studio-engine/whiteBalance";
 import type { EditRecipe } from "@studio-types/studio";
@@ -133,11 +134,11 @@ void main() {
     return;
   }
 
-  // Linearize approximate sRGB -> Linear for accurate exposure & Bradford WB
-  vec3 lin = pow(max(col, vec3(0.0)), vec3(2.2));
-  lin = max(vec3(0.0), u_wbMat * lin);
+  // Linearize approximate sRGB -> Linear (guard >= 1e-5 so pow() never yields NaN on Mali/Adreno!)
+  vec3 lin = pow(max(col, vec3(1e-5)), vec3(2.2));
+  lin = max(vec3(1e-5), u_wbMat * lin);
   lin *= pow(2.0, u_exposure);
-  col = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+  col = pow(clamp(lin, vec3(1e-5), vec3(1.0)), vec3(1.0 / 2.2));
 
   // 4-Zone HDR (Highlights, Shadows, Whites, Blacks)
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -249,16 +250,19 @@ export class MobileDevelopRenderer {
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
 
-    // Tier 1: Try full Desktop WebGLDevelopEngine first
-    try {
-      this.proEngine = new WebGLDevelopEngine(canvas);
-      this.tier = "webgl2-pro";
-      return;
-    } catch {
-      this.proEngine = null;
+    // On Android native WebView (Mali/Adreno), use Lean Mobile WebGL2 GLES3 directly!
+    // (Desktop 1,200-line shader can link without throwing yet draw black due to mobile uniform limits.)
+    if (!Capacitor.isNativePlatform()) {
+      try {
+        this.proEngine = new WebGLDevelopEngine(canvas);
+        this.tier = "webgl2-pro";
+        return;
+      } catch {
+        this.proEngine = null;
+      }
     }
 
-    // Tier 2: Lean Mobile WebGL2 GLES3 Shader
+    // Tier 1 (Mobile) / Tier 2 (Desktop fallback): Lean Mobile WebGL2 GLES3 Shader
     try {
       const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true });
       if (gl) {
@@ -271,7 +275,7 @@ export class MobileDevelopRenderer {
       this.gl = null;
     }
 
-    // Tier 3: Ultimate Canvas2D fallback
+    // Ultimate Canvas2D fallback
     this.ctx2d = canvas.getContext("2d");
     this.tier = "canvas2d";
   }

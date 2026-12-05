@@ -179,10 +179,14 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     expect(preset.recipePatch.hsl?.saturation.green).toBe(-25);
   });
 
-  it("extracts largest embedded JPEG from raw bytes in pure TypeScript", async () => {
+  it("extracts largest baseline RGB JPEG from raw bytes and skips Canon CR2 Lossless C3 strip", async () => {
     const { extractLargestEmbeddedJpegFromBuffer } = await import("../services/rawPreviewJs");
-    const mkJpeg = (payloadLen: number) => {
-      const hdr = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46, 0xff, 0xda, 0x00, 0x04, 0x01, 0x02]);
+    const mkJpeg = (payloadLen: number, sof: number) => {
+      const hdr = new Uint8Array([
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46,
+        0xff, sof, 0x00, 0x04, 0x08, 0x01,
+        0xff, 0xda, 0x00, 0x04, 0x01, 0x02,
+      ]);
       const body = new Uint8Array(payloadLen).fill(0x33);
       const eoi = new Uint8Array([0xff, 0xd9]);
       const out = new Uint8Array(hdr.length + body.length + eoi.length);
@@ -191,11 +195,13 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
       out.set(eoi, hdr.length + body.length);
       return out;
     };
-    const small = mkJpeg(2400);
-    const large = mkJpeg(16000);
-    const raw = new Uint8Array(256 + small.length + 256 + large.length + 256);
+    const small = mkJpeg(2400, 0xc0);
+    const large = mkJpeg(16000, 0xc0);
+    const losslessRaw = mkJpeg(80000, 0xc3);
+    const raw = new Uint8Array(256 + small.length + 256 + large.length + 256 + losslessRaw.length + 256);
     raw.set(small, 256);
     raw.set(large, 256 + small.length + 256);
+    raw.set(losslessRaw, 256 + small.length + 256 + large.length + 256);
 
     const extracted = extractLargestEmbeddedJpegFromBuffer(raw);
     expect(extracted).not.toBeNull();
