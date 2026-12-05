@@ -188,31 +188,90 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [backendStatus, autoCheckUpdates]);
 
-  // Phase 81: Live Mobile-to-PC SSE listener (auto-refreshes Catalog & shows Toast when Mobile sends a photo)
+  // Phase 81: Live Mobile-to-PC SSE listener (auto-reloads Catalog, selects new image & shows Toast)
   useEffect(() => {
     if (backendStatus !== "ready") return;
-    studioApi.getMobileSyncStatus().then(setMobileSyncStatus).catch(() => {});
+    let lastCount = -1;
+
+    const handleIncomingPhoto = async (upload?: { id?: string | null; fileName?: string; deviceName?: string }) => {
+      if (chimeRef.current) playTetherChime();
+      await bootstrap();
+      const newId = upload?.id || null;
+      if (newId) {
+        const st = useStudioStore.getState();
+        const visible = st.items.some((it) => it.id === newId);
+        if (!visible && (st.activeFolder || st.activeCollectionId)) {
+          useStudioStore.setState({ activeFolder: null, activeCollectionId: null });
+          await refreshCatalog();
+        }
+        setActiveId(newId);
+      }
+      useToastStore.getState().pushToast({
+        title: `Mobile Sync: ${upload?.fileName ?? "photo"}`,
+        message: `Received from ${upload?.deviceName ?? "Mobile App"}`,
+        kind: "success",
+        actionLabel: newId ? "Develop" : undefined,
+        onAction: newId
+          ? () => {
+              setActiveId(newId);
+              setMode("develop");
+            }
+          : undefined,
+      });
+    };
+
+    studioApi
+      .getMobileSyncStatus()
+      .then((st) => {
+        lastCount = st.receivedCount;
+        setMobileSyncStatus(st);
+      })
+      .catch(() => {});
+
     const es = new EventSource(studioApi.mobileSyncEventsUrl());
     es.onmessage = (ev) => {
       try {
-        const msg = JSON.parse(ev.data) as { type?: string; upload?: { fileName?: string; deviceName?: string } };
+        const msg = JSON.parse(ev.data) as {
+          type?: string;
+          upload?: { id?: string | null; fileName?: string; deviceName?: string };
+        };
         if (msg.type === "mobile_photo_received") {
-          studioApi.getMobileSyncStatus().then(setMobileSyncStatus).catch(() => {});
-          void bootstrap();
-          useToastStore.getState().pushToast({
-            title: `Mobile Sync: ${msg.upload?.fileName ?? "photo"}`,
-            message: `Received from ${msg.upload?.deviceName ?? "Mobile App"}`,
-            kind: "success",
-          });
+          studioApi
+            .getMobileSyncStatus()
+            .then((st) => {
+              lastCount = st.receivedCount;
+              setMobileSyncStatus(st);
+            })
+            .catch(() => {});
+          void handleIncomingPhoto(msg.upload);
         }
       } catch {
         // ignore keepalive
       }
     };
+
+    // Resilient fallback poll every 3s in case SSE drops across proxy/sleep
+    const pollId = window.setInterval(() => {
+      studioApi
+        .getMobileSyncStatus()
+        .then((st) => {
+          setMobileSyncStatus(st);
+          if (lastCount >= 0 && st.receivedCount > lastCount) {
+            lastCount = st.receivedCount;
+            const latest = st.recentUploads?.[0];
+            void handleIncomingPhoto(latest);
+          } else if (lastCount < 0) {
+            lastCount = st.receivedCount;
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+
     return () => {
       es.close();
+      window.clearInterval(pollId);
     };
-  }, [backendStatus, bootstrap]);
+  }, [backendStatus, bootstrap, refreshCatalog, setActiveId, setMode]);
 
   // Poll background 16-bit preview queue only while active/paused (zero idle overhead)
   useEffect(() => {

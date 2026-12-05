@@ -1,10 +1,10 @@
-# AMEZI Lumina Studio (`v2.5.10`) & Mobile (`v1.3.2`)
+# AMEZI Lumina Studio (`v2.5.11`) & Mobile (`v1.3.2`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.5.10` · Mobile `v1.3.2`)
+## Key Highlights (Desktop `v2.5.11` · Mobile `v1.3.2`)
 
 ### 16-bit RAW Develop, Pro Bradford WB & Capture One Pro 4-Zone HDR
 - **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGB16F / RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
@@ -54,8 +54,8 @@
 - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB (64-bit EDSDK + STA Message Pump + WPD Guard)**, **Direct USB WPD/MTP Pull (Sony / Nikon / Fuji)**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
 - Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
 
-### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.5.10` + `mobile-v1.3.2`)
-- **Wi-Fi LAN / Tailscale Live Receiver (`Mobile Sync` Modal):** Displays a scannable **Pairing QR Code** (real LAN / Tailscale IP + Port + PIN status), **`Select Folder...`** destination picker (`Pictures/AMEZI_Mobile_Inbox/YYYY-MM-DD`), automatic Collection creation (`Mobile Sync · ...`), duplicate skip, and a **Live Incoming Feed** with instant SSE catalog refresh & Toast notifications.
+### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.5.11` + `mobile-v1.3.2`)
+- **Wi-Fi LAN / Tailscale Live Receiver (`Mobile Sync` Modal):** Displays a scannable **Pairing QR Code** (real LAN / Tailscale IP + Port + PIN status), **`Select Folder...`** destination picker (`Pictures/AMEZI_Mobile_Inbox/YYYY-MM-DD`), automatic Collection creation (`Mobile Sync · ...`), duplicate skip, and a **Live Incoming Feed with Thumbnails** featuring automatic Catalog & image auto-reload (SSE + 3s fallback poll), auto-select, chime, and clickable `Develop` Toast notifications.
 - **Non-Destructive Studio Handoff:** Receives original **RAW / JPEG + `EditRecipe` + Pick/Reject Flag + Star Rating** from AMEZI Lumina Mobile so you can seamlessly continue grading on Desktop GPU (or receive Baked Edited JPEGs with watermark/resize).
 - **USB Android Phone Pull:** Detects USB-connected Android phones (Windows WPD/MTP) and pulls photos from `AMEZI_Lumina` / `Pictures` / `DCIM` straight into the PC Catalog.
 - **PC Hybrid 16-bit RAW Demosaic (`POST /api/mobile/demosaic-raw`):** Decodes mobile-uploaded RAW files (`.NEF`, `.CR3`, `.CR2`, `.ARW`, `.DNG`) via Desktop `rawpy` 16-bit with Camera WB & Highlight Recovery and returns a crisp preview to mobile.

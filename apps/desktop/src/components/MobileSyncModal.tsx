@@ -429,7 +429,7 @@ export const MobileSyncModal: React.FC<MobileSyncModalProps> = ({
                             display: "flex",
                             alignItems: "center",
                             justifyContent: "space-between",
-                            gap: 8,
+                            gap: 10,
                             padding: "6px 10px",
                             borderRadius: 8,
                             background: "#0b0f17",
@@ -437,6 +437,20 @@ export const MobileSyncModal: React.FC<MobileSyncModalProps> = ({
                             fontSize: 12,
                           }}
                         >
+                          {u.id && (
+                            <img
+                              src={studioApi.thumbUrl(u.id)}
+                              alt={u.fileName}
+                              style={{
+                                width: 42,
+                                height: 42,
+                                borderRadius: 6,
+                                objectFit: "cover",
+                                background: "#141a24",
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {u.fileName}
