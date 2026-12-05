@@ -164,6 +164,14 @@ public class MobileTetherPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void pullUsbNow(PluginCall call) {
+        int pulled = usbManager != null ? usbManager.pullNewShotsOnce() : 0;
+        JSObject ret = new JSObject();
+        ret.put("pulled", pulled);
+        call.resolve(ret);
+    }
+
     private void stopInternal() {
         active = false;
         if (ftpServer != null) {

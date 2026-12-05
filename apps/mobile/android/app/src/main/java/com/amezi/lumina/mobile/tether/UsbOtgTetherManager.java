@@ -9,35 +9,58 @@ import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbManager;
 import android.mtp.MtpDevice;
+import android.mtp.MtpEvent;
 import android.mtp.MtpObjectInfo;
 import android.os.Build;
+import android.os.CancellationSignal;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * USB-C OTG Direct Camera Tether via Android UsbManager + MtpDevice.
- * Snapshots existing SD card handles on connect so only NEW shots are pulled automatically.
+ *
+ * Canon Anti-BUSY Architecture:
+ * - Canon EOS cameras (USB VID 0x04A9) blink "BUSY" and lock the shutter if a host polls
+ *   getStorageIds()/getObjectHandles() in a loop.
+ * - Therefore we use Android's passive interrupt-driven MtpDevice.readEvent(CancellationSignal)
+ *   to listen for EVENT_OBJECT_ADDED with ZERO polling while idle, keeping Canon's shutter 100% free!
+ * - Also exposes pullNewShotsOnce() for manual on-demand pull on legacy Canon DSLRs.
  */
 public class UsbOtgTetherManager {
     private static final String ACTION_USB_PERMISSION = "com.amezi.lumina.mobile.USB_PERMISSION";
+    public static final int CANON_USB_VENDOR_ID = 0x04A9;
 
     private final Context context;
     private final File incomingDir;
     private final TetherCallback callback;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Set<Integer> knownHandles = Collections.synchronizedSet(new HashSet<>());
+
     private Thread pollThread;
     private BroadcastReceiver permReceiver;
+    private volatile CancellationSignal eventCancelSignal;
+    private volatile MtpDevice activeMtp;
 
     public UsbOtgTetherManager(Context context, File incomingDir, TetherCallback callback) {
         this.context = context.getApplicationContext();
         this.incomingDir = incomingDir;
         this.callback = callback;
+    }
+
+    public static boolean isCanonDevice(UsbDevice device) {
+        if (device == null) return false;
+        if (device.getVendorId() == CANON_USB_VENDOR_ID) return true;
+        String mfg = device.getManufacturerName() != null ? device.getManufacturerName().toLowerCase(Locale.US) : "";
+        String prod = device.getProductName() != null ? device.getProductName().toLowerCase(Locale.US) : "";
+        return mfg.contains("canon") || prod.contains("canon") || prod.contains("eos");
     }
 
     public List<String> listConnectedCameras() {
@@ -48,6 +71,9 @@ public class UsbOtgTetherManager {
         for (UsbDevice d : devices.values()) {
             String label = (d.getManufacturerName() != null ? d.getManufacturerName() + " " : "")
                 + (d.getProductName() != null ? d.getProductName() : "USB Camera (" + d.getVendorId() + ":" + d.getProductId() + ")");
+            if (isCanonDevice(d)) {
+                label = label.trim() + " [Anti-BUSY Event Mode]";
+            }
             out.add(label.trim());
         }
         return out;
@@ -75,7 +101,7 @@ public class UsbOtgTetherManager {
         }
 
         if (usbManager.hasPermission(target)) {
-            beginMtpPolling(usbManager, target);
+            beginMtpSession(usbManager, target);
         } else {
             requestPermissionAndStart(usbManager, target);
         }
@@ -83,6 +109,13 @@ public class UsbOtgTetherManager {
 
     public void stop() {
         running.set(false);
+        CancellationSignal sig = eventCancelSignal;
+        if (sig != null) {
+            try {
+                sig.cancel();
+            } catch (Exception ignored) {
+            }
+        }
         if (pollThread != null) pollThread.interrupt();
         if (permReceiver != null) {
             try {
@@ -92,6 +125,31 @@ public class UsbOtgTetherManager {
             permReceiver = null;
         }
         callback.onStatusChanged("stopped", "USB-C OTG Tether stopped");
+    }
+
+    /**
+     * One-shot manual pull of any new photos not yet imported (safe for Canon when triggered between shots).
+     */
+    public int pullNewShotsOnce() {
+        MtpDevice mtp = activeMtp;
+        if (mtp == null) return 0;
+        int pulled = 0;
+        synchronized (mtp) {
+            int[] storages = mtp.getStorageIds();
+            if (storages == null) return 0;
+            for (int sid : storages) {
+                int[] handles = mtp.getObjectHandles(sid, 0, 0);
+                if (handles == null) continue;
+                for (int h : handles) {
+                    if (knownHandles.contains(h)) continue;
+                    knownHandles.add(h);
+                    if (importHandle(mtp, h)) {
+                        pulled++;
+                    }
+                }
+            }
+        }
+        return pulled;
     }
 
     private UsbDevice pickFirstDevice(UsbManager usbManager) {
@@ -132,7 +190,7 @@ public class UsbOtgTetherManager {
                 if (!ACTION_USB_PERMISSION.equals(intent.getAction())) return;
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
                 if (granted && running.get()) {
-                    beginMtpPolling(usbManager, device);
+                    beginMtpSession(usbManager, device);
                 } else {
                     callback.onStatusChanged("error", "USB permission denied by user");
                 }
@@ -151,7 +209,7 @@ public class UsbOtgTetherManager {
         usbManager.requestPermission(device, pi);
     }
 
-    private void beginMtpPolling(UsbManager usbManager, UsbDevice device) {
+    private void beginMtpSession(UsbManager usbManager, UsbDevice device) {
         pollThread = new Thread(() -> runMtpSession(usbManager, device), "AMEZI-USB-MTP");
         pollThread.setDaemon(true);
         pollThread.start();
@@ -170,22 +228,95 @@ public class UsbOtgTetherManager {
             return;
         }
 
+        activeMtp = mtp;
+        knownHandles.clear();
+        boolean isCanon = isCanonDevice(device);
+        String camName = device.getProductName() != null ? device.getProductName() : "USB Camera";
+
         try {
-            Set<Integer> knownHandles = new HashSet<>();
-            int[] storages = mtp.getStorageIds();
-            if (storages != null) {
-                for (int sid : storages) {
-                    int[] handles = mtp.getObjectHandles(sid, 0, 0);
-                    if (handles != null) {
-                        for (int h : handles) knownHandles.add(h);
+            if (isCanon) {
+                // Canon Anti-BUSY: Do NOT scan/poll getObjectHandles() in a loop!
+                // Wait passively on USB Interrupt-IN endpoint via MtpDevice.readEvent()
+                callback.onStatusChanged(
+                    "listening",
+                    "Canon Anti-BUSY Event Mode: " + camName + " (Shutter Unlocked)"
+                );
+                runEventDrivenLoop(mtp, true);
+            } else {
+                // Non-Canon: Snapshot existing handles once, then prefer passive readEvent() with gentle fallback
+                int[] storages = mtp.getStorageIds();
+                if (storages != null) {
+                    for (int sid : storages) {
+                        int[] handles = mtp.getObjectHandles(sid, 0, 0);
+                        if (handles != null) {
+                            for (int h : handles) knownHandles.add(h);
+                        }
                     }
                 }
+                callback.onStatusChanged(
+                    "listening",
+                    "USB-C OTG connected: " + camName + " (" + knownHandles.size() + " existing)"
+                );
+                boolean eventOk = runEventDrivenLoop(mtp, false);
+                if (!eventOk && running.get()) {
+                    runGentleFallbackPollLoop(mtp);
+                }
             }
+        } catch (InterruptedException ignored) {
+        } catch (Exception ex) {
+            callback.onStatusChanged("error", "USB-C OTG session ended: " + ex.getMessage());
+        } finally {
+            activeMtp = null;
+            eventCancelSignal = null;
+            try {
+                mtp.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
 
-            String camName = device.getProductName() != null ? device.getProductName() : "USB Camera";
-            callback.onStatusChanged("listening", "USB-C OTG connected: " + camName + " (" + knownHandles.size() + " existing)");
+    /**
+     * Passive USB Interrupt-IN event listener (zero storage polling -> zero Canon BUSY blink).
+     * Returns true if exited normally on stop, false if camera does not support readEvent().
+     */
+    private boolean runEventDrivenLoop(MtpDevice mtp, boolean canonStrict) throws InterruptedException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return canonStrict;
+        }
+        int consecutiveErrors = 0;
+        while (running.get()) {
+            CancellationSignal sig = new CancellationSignal();
+            eventCancelSignal = sig;
+            try {
+                MtpEvent ev = mtp.readEvent(sig);
+                consecutiveErrors = 0;
+                if (ev == null) continue;
+                int code = ev.getEventCode();
+                if (code == MtpEvent.EVENT_OBJECT_ADDED) {
+                    int handle = ev.getObjectHandle();
+                    if (handle != 0 && !knownHandles.contains(handle)) {
+                        knownHandles.add(handle);
+                        synchronized (mtp) {
+                            importHandle(mtp, handle);
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                if (!running.get()) return true;
+                consecutiveErrors++;
+                if (!canonStrict && consecutiveErrors >= 3) {
+                    return false; // Allow non-Canon cameras to fall back to gentle polling
+                }
+                // For Canon: NEVER fall back to polling getObjectHandles() — wait quietly
+                Thread.sleep(1000);
+            }
+        }
+        return true;
+    }
 
-            while (running.get()) {
+    private void runGentleFallbackPollLoop(MtpDevice mtp) throws InterruptedException {
+        while (running.get()) {
+            synchronized (mtp) {
                 int[] curStorages = mtp.getStorageIds();
                 if (curStorages == null) break;
                 for (int sid : curStorages) {
@@ -194,28 +325,29 @@ public class UsbOtgTetherManager {
                     for (int h : handles) {
                         if (knownHandles.contains(h)) continue;
                         knownHandles.add(h);
-                        MtpObjectInfo info = mtp.getObjectInfo(h);
-                        if (info == null) continue;
-                        String name = EmbeddedFtpServer.sanitizeFileName(info.getName());
-                        if (!EmbeddedFtpServer.isSupportedImageName(name)) continue;
-
-                        File dest = EmbeddedFtpServer.uniqueFile(incomingDir, name);
-                        boolean ok = mtp.importFile(h, dest.getAbsolutePath());
-                        if (ok && dest.exists() && dest.length() > 0) {
-                            callback.onPhotoCaptured(dest, "usb_otg", name);
-                        }
+                        importHandle(mtp, h);
                     }
                 }
-                Thread.sleep(700);
             }
-        } catch (InterruptedException ignored) {
-        } catch (Exception ex) {
-            callback.onStatusChanged("error", "USB-C OTG session ended: " + ex.getMessage());
-        } finally {
-            try {
-                mtp.close();
-            } catch (Exception ignored) {
-            }
+            Thread.sleep(1500);
         }
+    }
+
+    private boolean importHandle(MtpDevice mtp, int handle) {
+        try {
+            MtpObjectInfo info = mtp.getObjectInfo(handle);
+            if (info == null) return false;
+            String name = EmbeddedFtpServer.sanitizeFileName(info.getName());
+            if (!EmbeddedFtpServer.isSupportedImageName(name)) return false;
+
+            File dest = EmbeddedFtpServer.uniqueFile(incomingDir, name);
+            boolean ok = mtp.importFile(handle, dest.getAbsolutePath());
+            if (ok && dest.exists() && dest.length() > 0) {
+                callback.onPhotoCaptured(dest, "usb_otg", name);
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 }

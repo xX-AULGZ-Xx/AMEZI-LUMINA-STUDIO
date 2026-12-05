@@ -36,6 +36,7 @@ export interface MobileTetherPluginInterface {
   getStatus(): Promise<{ active: boolean; channel: string; detail: string; receivedCount: number }>;
   startTether(options: StartTetherOptions): Promise<{ active: boolean; channel: string; boundPort: number }>;
   stopTether(): Promise<{ active: boolean }>;
+  pullUsbNow(): Promise<{ pulled: number }>;
   addListener(
     eventName: "tetherPhotoReceived",
     listenerFunc: (event: NativeTetherPhotoEvent) => void
@@ -71,6 +72,11 @@ export const MobileTether = {
   async stopTether() {
     if (!Capacitor.isNativePlatform()) return { active: false };
     return NativePlugin.stopTether();
+  },
+  async pullUsbNow(): Promise<number> {
+    if (!Capacitor.isNativePlatform()) return 0;
+    const res = await NativePlugin.pullUsbNow();
+    return res.pulled ?? 0;
   },
   async onPhotoReceived(cb: (ev: NativeTetherPhotoEvent) => void): Promise<PluginListenerHandle | null> {
     if (!Capacitor.isNativePlatform()) return null;

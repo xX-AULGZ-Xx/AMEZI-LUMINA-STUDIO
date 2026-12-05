@@ -225,7 +225,7 @@ export const TetherPage: React.FC = () => {
           <div className="card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                USB-C OTG Cameras
+                USB-C OTG Cameras (Anti-BUSY)
               </span>
               <button className="btn" style={{ padding: "4px 8px", fontSize: 11 }} onClick={() => void refreshHardware()}>
                 <RefreshCw size={12} /> Scan USB
@@ -233,7 +233,8 @@ export const TetherPage: React.FC = () => {
             </div>
             {usbCameras.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                Plug your camera via USB-C OTG cable (MTP / PC Remote mode), then tap Scan USB or Start Tether.
+                Plug your camera via USB-C OTG cable, then tap Scan USB or Start Tether. Canon EOS runs in Zero-Poll
+                Event Mode so the shutter never locks with BUSY.
               </div>
             ) : (
               usbCameras.map((cam, idx) => (
@@ -241,6 +242,18 @@ export const TetherPage: React.FC = () => {
                   <Usb size={13} /> {cam}
                 </div>
               ))
+            )}
+            {tether.active && (
+              <button
+                className="btn"
+                style={{ fontSize: 12 }}
+                onClick={async () => {
+                  const n = await MobileTether.pullUsbNow();
+                  showToast(n > 0 ? `Pulled ${n} new shot${n > 1 ? "s" : ""}` : "No new shots found on card", "info");
+                }}
+              >
+                <RefreshCw size={13} /> Pull New Shots Now (Safe Manual Sync)
+              </button>
             )}
           </div>
         )}
