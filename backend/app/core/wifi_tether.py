@@ -441,13 +441,33 @@ def pull_new_ccapi_shots(
     dest_folder: Path,
     seen_urls: set[str],
 ) -> list[Path]:
-    """Download newly captured shots from Canon CCAPI over WiFi atomically into dest_folder."""
+    """Download newly captured shots from Canon CCAPI over WiFi atomically into dest_folder.
+    Prefers lightweight /ccapi/ver100/event/polling?continue=off to avoid SD card BUSY blink,
+    falling back to directory listing only if event polling is unsupported.
+    """
     dest_folder.mkdir(parents=True, exist_ok=True)
     downloaded: list[Path] = []
+    urls: list[str] = []
+    event_supported = False
     try:
-        urls = _list_ccapi_content_urls(camera_ip, port)
+        ev_res = httpx.get(
+            f"http://{camera_ip}:{port}/ccapi/ver100/event/polling?continue=off",
+            timeout=2.0,
+        )
+        if ev_res.status_code == 200:
+            event_supported = True
+            ev_data = ev_res.json() if ev_res.content else {}
+            added = ev_data.get("addedcontents") or []
+            if isinstance(added, list):
+                urls = [str(u) for u in added if u]
     except Exception:
-        return []
+        pass
+
+    if not event_supported:
+        try:
+            urls = _list_ccapi_content_urls(camera_ip, port)
+        except Exception:
+            return []
 
     for u in urls:
         if u in seen_urls:

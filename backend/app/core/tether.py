@@ -268,8 +268,19 @@ class TetherManager:
         valid_modes = ("folder", "usb_wpd", "digicamcontrol", "canon_edsdk", "wifi_ftp", "wifi_ccapi", "wifi_ptpip")
         self._source_mode = source_mode if source_mode in valid_modes else "folder"
         self._camera_name = (camera_name or "").strip() or None
-        # Phase 48 Anti-BUSY Guard: Never auto-poll WPD on Canon EOS DSLRs (locks shutter with BUSY!)
-        self._wpd_auto_poll = not (self._source_mode == "usb_wpd" and is_canon_camera_name(self._camera_name))
+        # Phase 48+ Anti-BUSY Guard: Never auto-poll WPD on Canon EOS cameras (locks shutter with BUSY!)
+        is_canon_usb = is_canon_camera_name(self._camera_name)
+        if self._source_mode == "usb_wpd" and not is_canon_usb:
+            try:
+                from app.core.camera_bridge import detect_connected_cameras
+                for cam_info in detect_connected_cameras():
+                    if str(cam_info.get("brand") or "").lower() == "canon" or "04a9" in str(cam_info.get("instanceId") or "").lower():
+                        if not self._camera_name or cam_info.get("name") == self._camera_name:
+                            is_canon_usb = True
+                            break
+            except Exception:
+                pass
+        self._wpd_auto_poll = not (self._source_mode == "usb_wpd" and is_canon_usb)
         self._ftp_port = int(ftp_port) if ftp_port is not None else 2121
         self._ftp_user = (ftp_user or "").strip() or None
         self._ccapi_ip = (ccapi_ip or "").strip() or None

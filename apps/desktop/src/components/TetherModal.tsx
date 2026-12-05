@@ -715,7 +715,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                   )}
 
                   {/* Canon EOS Anti-BUSY Notice & EDSDK / EOS Utility 1-Click Switcher */}
-                  {(selectedCamera || cameras[0]?.name || "").toLowerCase().match(/canon|eos|5d|6d/) && (
+                  {(selectedCamera || cameras[0]?.name || "").toLowerCase().match(/canon|eos|5d|6d|7d|80d|90d|r3|r5|r6|r7|r8|r10|r50|rp|m50|rebel|kiss|04a9/) && (
                     <div
                       style={{
                         padding: "7px 9px",

@@ -18,6 +18,7 @@ kEdsSaveTo_Camera = 1
 kEdsSaveTo_Host = 2
 kEdsSaveTo_Both = 3
 kEdsObjectEvent_All = 0x00000200
+kEdsObjectEvent_DirItemCreated = 0x00000204
 kEdsObjectEvent_DirItemRequestTransfer = 0x00000208
 kEdsCameraCommand_TakePicture = 0x00000000
 kEdsCameraCommand_PressShutterButton = 0x00000004
@@ -51,7 +52,76 @@ def is_canon_camera_name(name: str | None) -> bool:
     if not name:
         return False
     low = name.lower()
-    return "canon" in low or "eos" in low or "5d" in low or "6d" in low
+    hints = (
+        "canon", "eos", "5d", "6d", "7d", "1d",
+        "60d", "70d", "77d", "80d", "90d",
+        "r3", "r5", "r6", "r7", "r8", "r10", "r50", "r100", "rp",
+        "m50", "m6", "m200", "rebel", "kiss", "powershot", "04a9",
+    )
+    return any(h in low for h in hints)
+
+
+def _bind_edsdk_signatures(dll: Any) -> None:
+    """Bind exact 64-bit ctypes argtypes/restype so Windows x64 pointers & EdsUInt64 never truncate."""
+    c_err = ctypes.c_uint32
+    c_ref = ctypes.c_void_p
+    c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
+
+    sigs: dict[str, tuple[list[Any], Any]] = {
+        "EdsInitializeSDK": ([], c_err),
+        "EdsTerminateSDK": ([], c_err),
+        "EdsGetCameraList": ([ctypes.POINTER(c_ref)], c_err),
+        "EdsGetChildCount": ([c_ref, ctypes.POINTER(c_u32)], c_err),
+        "EdsGetChildAtIndex": ([c_ref, ctypes.c_int32, ctypes.POINTER(c_ref)], c_err),
+        "EdsOpenSession": ([c_ref], c_err),
+        "EdsCloseSession": ([c_ref], c_err),
+        "EdsRelease": ([c_ref], c_u32),
+        "EdsSetPropertyData": ([c_ref, c_u32, ctypes.c_int32, c_u32, c_ref], c_err),
+        "EdsSetCapacity": ([c_ref, _EdsCapacity], c_err),
+        "EdsSetObjectEventHandler": ([c_ref, c_u32, c_ref, c_ref], c_err),
+        "EdsGetDirectoryItemInfo": ([c_ref, ctypes.POINTER(_EdsDirectoryItemInfo)], c_err),
+        "EdsCreateFileStream": ([ctypes.c_char_p, c_u32, c_u32, ctypes.POINTER(c_ref)], c_err),
+        "EdsDownload": ([c_ref, c_u64, c_ref], c_err),
+        "EdsDownloadComplete": ([c_ref], c_err),
+        "EdsDownloadCancel": ([c_ref], c_err),
+        "EdsSendCommand": ([c_ref, c_u32, ctypes.c_int32], c_err),
+        "EdsGetEvent": ([], c_err),
+    }
+    for fn_name, (argtypes, restype) in sigs.items():
+        fn = getattr(dll, fn_name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = restype
+
+
+class _WinMsg(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint32),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint32),
+        ("pt_x", ctypes.c_long),
+        ("pt_y", ctypes.c_long),
+    ]
+
+
+def _pump_win32_messages() -> None:
+    """Drain STA Win32 message queue required by Canon EDSDK USB event callbacks on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        msg = _WinMsg()
+        PM_REMOVE = 0x0001
+        for _ in range(32):
+            if not user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+                break
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    except Exception:
+        pass
 
 
 def detect_canon_tools(data_dir: Path | None = None) -> dict[str, Any]:
@@ -189,6 +259,7 @@ class CanonEDSDKSession:
             if hasattr(os, "add_dll_directory"):
                 os.add_dll_directory(dll_dir)
             dll = ctypes.WinDLL(self.edsdk_path)
+            _bind_edsdk_signatures(dll)
 
             if dll.EdsInitializeSDK() != EDS_ERR_OK:
                 raise RuntimeError("EdsInitializeSDK failed")
@@ -218,10 +289,12 @@ class CanonEDSDKSession:
             OBJ_CB_TYPE = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p)
 
             def _on_object_event(event: int, obj_ref: int, _ctx: int) -> int:
-                if event == kEdsObjectEvent_DirItemRequestTransfer and obj_ref:
+                if event in (kEdsObjectEvent_DirItemRequestTransfer, kEdsObjectEvent_DirItemCreated) and obj_ref:
+                    ref_ptr = ctypes.c_void_p(obj_ref)
+                    completed = False
                     try:
                         info = _EdsDirectoryItemInfo()
-                        if dll.EdsGetDirectoryItemInfo(ctypes.c_void_p(obj_ref), ctypes.byref(info)) == EDS_ERR_OK:
+                        if dll.EdsGetDirectoryItemInfo(ref_ptr, ctypes.byref(info)) == EDS_ERR_OK and info.isFolder == 0:
                             raw_fn = info.szFileName.decode("utf-8", errors="ignore").strip("\x00").strip()
                             fname = Path(raw_fn).name if raw_fn else f"EOS_{int(time.time())}.CR2"
                             part_path = self.dest_folder / f".{fname}.part"
@@ -242,8 +315,13 @@ class CanonEDSDKSession:
                             )
                             if err == EDS_ERR_OK:
                                 try:
-                                    dll.EdsDownload(ctypes.c_void_p(obj_ref), info.size, stream)
-                                    dll.EdsDownloadComplete(ctypes.c_void_p(obj_ref))
+                                    dl_err = dll.EdsDownload(ref_ptr, ctypes.c_uint64(info.size), stream)
+                                    if dl_err == EDS_ERR_OK:
+                                        dll.EdsDownloadComplete(ref_ptr)
+                                        completed = True
+                                    else:
+                                        dll.EdsDownloadCancel(ref_ptr)
+                                        completed = True
                                 finally:
                                     dll.EdsRelease(stream)
                                 if part_path.exists() and part_path.stat().st_size > 0:
@@ -251,17 +329,27 @@ class CanonEDSDKSession:
                     except Exception:
                         pass
                     finally:
+                        if not completed and event == kEdsObjectEvent_DirItemRequestTransfer:
+                            try:
+                                dll.EdsDownloadCancel(ref_ptr)
+                            except Exception:
+                                pass
+                        dll.EdsRelease(ref_ptr)
+                elif obj_ref:
+                    try:
                         dll.EdsRelease(ctypes.c_void_p(obj_ref))
+                    except Exception:
+                        pass
                 return EDS_ERR_OK
 
             self._cb_ref = OBJ_CB_TYPE(_on_object_event)
-            dll.EdsSetObjectEventHandler(cam, kEdsObjectEvent_All, self._cb_ref, None)
+            dll.EdsSetObjectEventHandler(cam, kEdsObjectEvent_All, ctypes.cast(self._cb_ref, ctypes.c_void_p), None)
 
             self._camera_name = "Canon EOS (EDSDK Direct)"
             self._connected = True
             self._ready_evt.set()
 
-            # STA event pump loop (required by Canon EDSDK to fire object events!)
+            # STA event pump loop (both Win32 message queue + EdsGetEvent required to prevent Canon BUSY blink!)
             while not self._stop_evt.is_set():
                 if self._capture_evt.is_set():
                     self._capture_evt.clear()
@@ -270,8 +358,9 @@ class CanonEDSDKSession:
                         dll.EdsSendCommand(cam, kEdsCameraCommand_PressShutterButton, kEdsCameraCommand_ShutterButton_Completely)
                         time.sleep(0.15)
                         dll.EdsSendCommand(cam, kEdsCameraCommand_PressShutterButton, kEdsCameraCommand_ShutterButton_OFF)
+                _pump_win32_messages()
                 dll.EdsGetEvent()
-                time.sleep(0.05)
+                time.sleep(0.03)
         except Exception as exc:
             self._error = str(exc)
             self._connected = False

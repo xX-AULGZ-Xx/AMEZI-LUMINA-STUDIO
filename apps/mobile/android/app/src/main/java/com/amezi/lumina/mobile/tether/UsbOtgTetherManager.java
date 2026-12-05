@@ -221,6 +221,29 @@ public class UsbOtgTetherManager {
             callback.onStatusChanged("error", "Failed to open USB camera connection");
             return;
         }
+
+        // Canon EOS: bypass android.mtp.MtpDevice completely!
+        // Use raw USB Bulk Canon EOS PTP (0x9114 SetRemoteMode + 0x9115 SetEventMode + 0x9116 GetEvent)
+        // which unlocks the physical shutter and eliminates BUSY blink 100%.
+        if (isCanonDevice(device)) {
+            try {
+                CanonEosUsbPtpSession canonSession = new CanonEosUsbPtpSession(
+                    device,
+                    conn,
+                    incomingDir,
+                    callback,
+                    running
+                );
+                canonSession.run();
+            } finally {
+                try {
+                    conn.close();
+                } catch (Exception ignored) {
+                }
+            }
+            return;
+        }
+
         MtpDevice mtp = new MtpDevice(device);
         if (!mtp.open(conn)) {
             conn.close();
@@ -230,37 +253,26 @@ public class UsbOtgTetherManager {
 
         activeMtp = mtp;
         knownHandles.clear();
-        boolean isCanon = isCanonDevice(device);
         String camName = device.getProductName() != null ? device.getProductName() : "USB Camera";
 
         try {
-            if (isCanon) {
-                // Canon Anti-BUSY: Do NOT scan/poll getObjectHandles() in a loop!
-                // Wait passively on USB Interrupt-IN endpoint via MtpDevice.readEvent()
-                callback.onStatusChanged(
-                    "listening",
-                    "Canon Anti-BUSY Event Mode: " + camName + " (Shutter Unlocked)"
-                );
-                runEventDrivenLoop(mtp, true);
-            } else {
-                // Non-Canon: Snapshot existing handles once, then prefer passive readEvent() with gentle fallback
-                int[] storages = mtp.getStorageIds();
-                if (storages != null) {
-                    for (int sid : storages) {
-                        int[] handles = mtp.getObjectHandles(sid, 0, 0);
-                        if (handles != null) {
-                            for (int h : handles) knownHandles.add(h);
-                        }
+            // Non-Canon: Snapshot existing handles once, then prefer passive readEvent() with gentle fallback
+            int[] storages = mtp.getStorageIds();
+            if (storages != null) {
+                for (int sid : storages) {
+                    int[] handles = mtp.getObjectHandles(sid, 0, 0);
+                    if (handles != null) {
+                        for (int h : handles) knownHandles.add(h);
                     }
                 }
-                callback.onStatusChanged(
-                    "listening",
-                    "USB-C OTG connected: " + camName + " (" + knownHandles.size() + " existing)"
-                );
-                boolean eventOk = runEventDrivenLoop(mtp, false);
-                if (!eventOk && running.get()) {
-                    runGentleFallbackPollLoop(mtp);
-                }
+            }
+            callback.onStatusChanged(
+                "listening",
+                "USB-C OTG connected: " + camName + " (" + knownHandles.size() + " existing)"
+            );
+            boolean eventOk = runEventDrivenLoop(mtp, false);
+            if (!eventOk && running.get()) {
+                runGentleFallbackPollLoop(mtp);
             }
         } catch (InterruptedException ignored) {
         } catch (Exception ex) {
