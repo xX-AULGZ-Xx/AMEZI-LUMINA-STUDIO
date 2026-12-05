@@ -2,7 +2,7 @@
  * Offline-safe GitHub Releases Auto-Update Checker for AMEZI Lumina Mobile (mobile-v* tags).
  */
 
-export const MOBILE_APP_VERSION = "1.3.4";
+export const MOBILE_APP_VERSION = "1.3.5";
 const GITHUB_REPO = "xX-AULGZ-Xx/AMEZI-LUMINA-STUDIO";
 
 export interface MobileUpdateInfo {

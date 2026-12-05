@@ -39,6 +39,7 @@ public class SonyUsbPtpSession {
     static final int PTP_OC_GET_OBJECT = 0x1009;
     static final int PTP_OC_GET_DEVICE_PROP_VALUE = 0x1015;
     static final int PTP_RC_OK = 0x2001;
+    static final int PTP_RC_ACCESS_DENIED = 0x200F;
     static final int PTP_RC_DEVICE_BUSY = 0x2019;
     static final int PTP_RC_SESSION_ALREADY_OPEN = 0x201E;
 
@@ -211,31 +212,36 @@ public class SonyUsbPtpSession {
     private boolean performSonySdioHandshake() {
         synchronized (ioLock) {
             try {
-                // Phase 1: SDIO_Connect(1, 0, 0)
-                PtpResult r1 = sendPtpWithRetry(SONY_OC_SDIO_CONNECT, new int[]{1, 0, 0}, 4000, 4);
+                callback.onStatusChanged(
+                    "waiting",
+                    "Sony Pairing: Press OK / Confirm on camera LCD if prompted..."
+                );
+
+                // Phase 1: SDIO_Connect(1, 0, 0) — allow up to ~30s while user presses OK on Sony LCD
+                PtpResult r1 = sendPtpPairingWait(SONY_OC_SDIO_CONNECT, new int[]{1, 0, 0}, 8000, 40);
                 if (r1.rc != PTP_RC_OK) {
                     lastDiagnostic = "0x9201(1) rc=0x" + Integer.toHexString(r1.rc);
                     return false;
                 }
 
                 // Phase 2: SDIO_Connect(2, 0, 0)
-                PtpResult r2 = sendPtpWithRetry(SONY_OC_SDIO_CONNECT, new int[]{2, 0, 0}, 4000, 4);
+                PtpResult r2 = sendPtpPairingWait(SONY_OC_SDIO_CONNECT, new int[]{2, 0, 0}, 8000, 30);
                 if (r2.rc != PTP_RC_OK) {
                     lastDiagnostic = "0x9201(2) rc=0x" + Integer.toHexString(r2.rc);
                     return false;
                 }
 
                 // Query Sony Extended Device Info: try v300 (0x012C, 1 param) first, then v200 (0x00C8, 1 param)
-                PtpResult rExt = sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x0000012C}, 5000, 2);
+                PtpResult rExt = sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x0000012C}, 6000, 3);
                 if (rExt.rc != PTP_RC_OK) {
-                    rExt = sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x000000C8}, 5000, 2);
+                    rExt = sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x000000C8}, 6000, 3);
                 }
                 if (rExt.rc != PTP_RC_OK) {
-                    sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x000000C8, 0, 0}, 5000, 1);
+                    sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x000000C8, 0, 0}, 6000, 2);
                 }
 
-                // Phase 3: SDIO_Connect(3, 0, 0) -> turns -PC- from ORANGE to WHITE!
-                PtpResult r3 = sendPtpWithRetry(SONY_OC_SDIO_CONNECT, new int[]{3, 0, 0}, 4000, 4);
+                // Phase 3: SDIO_Connect(3, 0, 0) — camera may show Pairing confirmation dialog here!
+                PtpResult r3 = sendPtpPairingWait(SONY_OC_SDIO_CONNECT, new int[]{3, 0, 0}, 8000, 40);
                 if (r3.rc != PTP_RC_OK) {
                     lastDiagnostic = "0x9201(3) rc=0x" + Integer.toHexString(r3.rc);
                     return false;
@@ -248,6 +254,29 @@ public class SonyUsbPtpSession {
                 return false;
             }
         }
+    }
+
+    /**
+     * Waits patiently (up to ~30s) for the photographer to press OK / Confirm Pairing on the Sony LCD
+     * when the camera returns DeviceBusy (0x2019), AccessDenied (0x200F), or blocks waiting for confirmation.
+     */
+    private PtpResult sendPtpPairingWait(int opcode, int[] params, int timeoutMs, int maxAttempts)
+        throws IOException, InterruptedException {
+        PtpResult last = new PtpResult(0, new byte[0]);
+        for (int i = 0; i < maxAttempts && running.get(); i++) {
+            last = sendPtpCommand(opcode, nextTx(), params, timeoutMs);
+            if (last.rc == PTP_RC_OK || last.rc == PTP_RC_SESSION_ALREADY_OPEN) {
+                return last;
+            }
+            // Retry while camera is waiting for user to press OK on LCD
+            if (last.rc == PTP_RC_DEVICE_BUSY || last.rc == PTP_RC_ACCESS_DENIED || last.rc == 0) {
+                Thread.sleep(500);
+                continue;
+            }
+            // Definitive unsupported opcode (e.g. 0x2005 OperationNotSupported in MTP mode) -> stop immediately
+            return last;
+        }
+        return last;
     }
 
     private int pollObjectInMemory() {

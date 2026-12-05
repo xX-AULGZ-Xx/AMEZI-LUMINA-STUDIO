@@ -271,7 +271,7 @@ export const TetherPage: React.FC = () => {
             {usbCameras.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--text-2)", lineHeight: 1.45 }}>
                 Plug your camera via USB-C OTG cable, then tap Scan USB or Start Tether.
-                <br />• <b>Sony Alpha/ZV/FX:</b> ตั้ง <b>USB Connection Mode → PC Remote</b> (และ <b>Save Dest. → PC+Camera</b>) หน้าจอ <code>-PC-</code> จะเปลี่ยนเป็นสีขาวและดึงภาพสดอัตโนมัติ
+                <br />• <b>Sony Alpha/ZV/FX:</b> ตั้ง <b>USB Connection Mode → PC Remote</b> (และ <b>Save Dest. → PC+Camera</b>) หากจอกล้องขึ้นให้กด <b>Pairing / OK</b> ให้กดยืนยันที่ตัวกล้อง (แอปรอได้ 30 วิ) หน้าจอ <code>-PC-</code> จะเปลี่ยนเป็นสีขาวและดึงภาพสดอัตโนมัติ
                 <br />• <b>Canon EOS (Zero-BUSY) &amp; Nikon (PTP 0x90C7):</b> ทำงานอัตโนมัติโดยไม่ล็อกชัตเตอร์
               </div>
             ) : (
