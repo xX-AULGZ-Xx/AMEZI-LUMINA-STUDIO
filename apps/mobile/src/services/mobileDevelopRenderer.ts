@@ -342,10 +342,12 @@ export class MobileDevelopRenderer {
       const gl = this.gl;
       const maxTex = Math.min(2048, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048);
       let source: TexImageSource = img;
-      // CRITICAL: Canon 5D2 (5616x3744) exceeds mobile GPU MAX_TEXTURE_SIZE (4096)!
-      // Always downscale onto an offscreen 2D canvas before gl.texImage2D.
-      if (img.naturalWidth > maxTex || img.naturalHeight > maxTex) {
-        const sc = maxTex / Math.max(img.naturalWidth, img.naturalHeight);
+      // CRITICAL:
+      // 1. Canon 5D2 (5616x3744) / Nikon Z8 exceed mobile GPU MAX_TEXTURE_SIZE (4096).
+      // 2. Android WebView WebGL2 can ignore EXIF Orientation when uploading HTMLImageElement directly.
+      // Drawing onto an offscreen 2D canvas guarantees BOTH safe texture dimensions AND upright portrait pixels!
+      if (Capacitor.isNativePlatform() || img.naturalWidth > maxTex || img.naturalHeight > maxTex) {
+        const sc = Math.min(1, maxTex / Math.max(img.naturalWidth, img.naturalHeight, 1));
         const rw = Math.max(1, Math.round(img.naturalWidth * sc));
         const rh = Math.max(1, Math.round(img.naturalHeight * sc));
         const tmp = document.createElement("canvas");

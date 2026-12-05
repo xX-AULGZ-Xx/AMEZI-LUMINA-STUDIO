@@ -1,7 +1,12 @@
 package com.amezi.lumina.mobile.raw;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+
 import androidx.exifinterface.media.ExifInterface;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -188,31 +193,15 @@ public final class RawPreviewExtractor {
         boolean isRaw = isRawFileName(srcFile.getName());
         File previewFile = srcFile;
 
-        if (isRaw) {
-            try {
-                if (!previewCacheDir.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    previewCacheDir.mkdirs();
-                }
-                byte[] allBytes = readUpToBytes(srcFile, 64 * 1024 * 1024);
-                byte[] jpegBytes = extractLargestEmbeddedJpeg(allBytes);
-                if (jpegBytes != null) {
-                    String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
-                    File outFile = new File(previewCacheDir, base + "_preview.jpg");
-                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                        fos.write(jpegBytes);
-                        fos.flush();
-                    }
-                    previewFile = outFile;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-
         String model = "";
         String summary = "";
+        int srcOrientation = ExifInterface.ORIENTATION_NORMAL;
         try {
             ExifInterface exif = new ExifInterface(srcFile.getAbsolutePath());
+            srcOrientation = exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            );
             String m = exif.getAttribute(ExifInterface.TAG_MODEL);
             String iso = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY);
             String fNum = exif.getAttribute(ExifInterface.TAG_F_NUMBER);
@@ -241,7 +230,128 @@ public final class RawPreviewExtractor {
         } catch (Exception ignored) {
         }
 
+        if (isRaw) {
+            try {
+                if (!previewCacheDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    previewCacheDir.mkdirs();
+                }
+                byte[] allBytes = readUpToBytes(srcFile, 64 * 1024 * 1024);
+                byte[] jpegBytes = extractLargestEmbeddedJpeg(allBytes);
+                if (jpegBytes != null) {
+                    String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
+                    File outFile = new File(previewCacheDir, base + "_preview.jpg");
+                    int effectiveOri = srcOrientation;
+                    if (effectiveOri <= ExifInterface.ORIENTATION_NORMAL) {
+                        effectiveOri = readJpegOrientation(jpegBytes);
+                    }
+                    if (!writeUprightPreviewJpeg(jpegBytes, effectiveOri, outFile)) {
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            fos.write(jpegBytes);
+                            fos.flush();
+                        }
+                    }
+                    previewFile = outFile;
+                }
+            } catch (Exception ignored) {
+            }
+        } else if (srcOrientation > ExifInterface.ORIENTATION_NORMAL) {
+            // Standard tethered portrait JPEG: write an upright preview copy so WebView + WebGL2
+            // display portrait photos upright 100% consistently while keeping srcFile untouched.
+            try {
+                if (!previewCacheDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    previewCacheDir.mkdirs();
+                }
+                byte[] jpegBytes = readUpToBytes(srcFile, 32 * 1024 * 1024);
+                String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
+                File outFile = new File(previewCacheDir, base + "_upright.jpg");
+                if (writeUprightPreviewJpeg(jpegBytes, srcOrientation, outFile)) {
+                    previewFile = outFile;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
         return new RawInfo(previewFile, isRaw, model, summary);
+    }
+
+    private static int readJpegOrientation(byte[] jpegBytes) {
+        try {
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpegBytes));
+            return exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            );
+        } catch (Exception ignored) {
+            return ExifInterface.ORIENTATION_NORMAL;
+        }
+    }
+
+    private static boolean writeUprightPreviewJpeg(byte[] jpegBytes, int orientation, File outFile) {
+        if (orientation <= ExifInterface.ORIENTATION_NORMAL) {
+            return false;
+        }
+        Bitmap src = null;
+        Bitmap rotated = null;
+        try {
+            // Check bounds first to avoid OOM on 45MP+ previews
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, bounds);
+            int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            int sample = 1;
+            while (maxDim / sample > 3200) {
+                sample *= 2;
+            }
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            src = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, opts);
+            if (src == null) return false;
+
+            Matrix matrix = new Matrix();
+            switch (orientation) {
+                case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                    matrix.setScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_180:
+                    matrix.setRotate(180f);
+                    break;
+                case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                    matrix.setRotate(180f);
+                    matrix.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_TRANSPOSE:
+                    matrix.setRotate(90f);
+                    matrix.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_90:
+                    matrix.setRotate(90f);
+                    break;
+                case ExifInterface.ORIENTATION_TRANSVERSE:
+                    matrix.setRotate(-90f);
+                    matrix.postScale(-1f, 1f);
+                    break;
+                case ExifInterface.ORIENTATION_ROTATE_270:
+                    matrix.setRotate(270f);
+                    break;
+                default:
+                    return false;
+            }
+
+            rotated = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), matrix, true);
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                rotated.compress(Bitmap.CompressFormat.JPEG, 94, fos);
+                fos.flush();
+            }
+            return outFile.exists() && outFile.length() > 0;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (rotated != null && rotated != src) rotated.recycle();
+            if (src != null) src.recycle();
+        }
     }
 
     private static byte[] readUpToBytes(File file, int maxBytes) throws IOException {

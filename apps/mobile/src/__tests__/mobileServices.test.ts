@@ -374,4 +374,46 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     useMobileStore.getState().deleteUserPreset(saved!.id);
     expect(useMobileStore.getState().presets.some((p) => p.id === saved!.id)).toBe(false);
   });
+
+  it("reads EXIF Orientation (Tag 0x0112) from Big-Endian Nikon NEF, Little-Endian Canon CR2, and JPEG APP1", async () => {
+    const { readJpegExifOrientation, readTiffOrientation } = await import("../services/imageOrientation");
+
+    // Big-Endian TIFF (MM 00 2A) like Nikon .NEF with IFD0 Orientation = 6 (90 CW Portrait)
+    const nefBE = new Uint8Array([
+      0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, // MM, 42, IFD0 offset = 8
+      0x00, 0x01, // 1 entry
+      0x01, 0x12, // Tag 0x0112 (Orientation)
+      0x00, 0x03, // SHORT
+      0x00, 0x00, 0x00, 0x01, // count = 1
+      0x00, 0x06, 0x00, 0x00, // value = 6 (Big-Endian)
+    ]);
+    expect(readTiffOrientation(nefBE)).toBe(6);
+
+    // Little-Endian TIFF (II 2A 00) like Canon .CR2 with IFD0 Orientation = 8 (270 CW Portrait)
+    const cr2LE = new Uint8Array([
+      0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, // II, 42, IFD0 offset = 8
+      0x01, 0x00, // 1 entry
+      0x12, 0x01, // Tag 0x0112
+      0x03, 0x00, // SHORT
+      0x01, 0x00, 0x00, 0x00, // count = 1
+      0x08, 0x00, 0x00, 0x00, // value = 8 (Little-Endian)
+    ]);
+    expect(readTiffOrientation(cr2LE)).toBe(8);
+
+    // JPEG APP1 Exif wrapper around Big-Endian TIFF
+    const segLen = 2 + 6 + nefBE.length;
+    const jpg = new Uint8Array(2 + 2 + segLen);
+    jpg.set([0xff, 0xd8, 0xff, 0xe1, (segLen >> 8) & 0xff, segLen & 0xff], 0);
+    jpg.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 6); // "Exif\0\0"
+    jpg.set(nefBE, 12);
+    expect(readJpegExifOrientation(jpg)).toBe(6);
+  });
+
+  it("swaps export dimensions when rotated 90 or 270 degrees for portrait/landscape fidelity", async () => {
+    const { computeExportDimensions } = await import("../services/exportService");
+    expect(computeExportDimensions(6000, 4000, 2048, 0)).toEqual({ w: 2048, h: 1365 });
+    expect(computeExportDimensions(6000, 4000, 2048, 90)).toEqual({ w: 1365, h: 2048 });
+    expect(computeExportDimensions(6000, 4000, 2048, 270)).toEqual({ w: 1365, h: 2048 });
+    expect(computeExportDimensions(4000, 6000, 2048, 0)).toEqual({ w: 1365, h: 2048 });
+  });
 });

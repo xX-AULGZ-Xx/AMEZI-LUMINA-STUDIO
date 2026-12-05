@@ -35,6 +35,23 @@ function mimeForFormat(format: ExportFormat): { mime: string; ext: string } {
   return { mime: "image/jpeg", ext: "jpg" };
 }
 
+export function computeExportDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxEdge: number,
+  rotate90 = 0
+): { w: number; h: number } {
+  const effMax = maxEdge > 0 ? maxEdge : Math.max(naturalWidth, naturalHeight, 1);
+  // Cap at 4096px max to protect Android mobile GPU/RAM
+  const safeMax = Math.min(4096, effMax);
+  const scale = Math.min(1, safeMax / Math.max(naturalWidth, naturalHeight, 1));
+  const baseW = Math.max(1, Math.round(naturalWidth * scale));
+  const baseH = Math.max(1, Math.round(naturalHeight * scale));
+  const normRot = ((Math.round(rotate90) % 360) + 360) % 360;
+  const swap = normRot === 90 || normRot === 270;
+  return swap ? { w: baseH, h: baseW } : { w: baseW, h: baseH };
+}
+
 export async function renderRecipeToJpegBlob(
   imageUrl: string,
   recipe: EditRecipe,
@@ -44,12 +61,12 @@ export async function renderRecipeToJpegBlob(
 ): Promise<Blob> {
   const img = await loadHtmlImage(imageUrl);
   const limitEdge = options?.maxEdge !== undefined ? options.maxEdge : maxEdge;
-  const effMax = limitEdge > 0 ? limitEdge : Math.max(img.naturalWidth, img.naturalHeight, 1);
-  // Cap at 4096px max to protect Android mobile GPU/RAM
-  const safeMax = Math.min(4096, effMax);
-  const scale = Math.min(1, safeMax / Math.max(img.naturalWidth, img.naturalHeight, 1));
-  const w = Math.max(1, Math.round(img.naturalWidth * scale));
-  const h = Math.max(1, Math.round(img.naturalHeight * scale));
+  const { w, h } = computeExportDimensions(
+    img.naturalWidth,
+    img.naturalHeight,
+    limitEdge,
+    recipe.crop?.rotate90 ?? 0
+  );
 
   const renderCanvas = document.createElement("canvas");
   renderCanvas.width = w;

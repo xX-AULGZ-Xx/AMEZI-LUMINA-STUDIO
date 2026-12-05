@@ -35,6 +35,7 @@ export const LibraryPage: React.FC = () => {
   } = useMobileStore();
 
   const [filter, setFilter] = useState<LibFilter>("all");
+  const [gridFit, setGridFit] = useState<"contain" | "cover">("contain");
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchExportOpen, setBatchExportOpen] = useState(false);
@@ -135,15 +136,25 @@ export const LibraryPage: React.FC = () => {
               </button>
             ))}
           </div>
-          {immich.serverUrl && pickedCount > 0 && (
+          <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
             <button
               className="btn"
               style={{ padding: "3px 8px", fontSize: 11 }}
-              onClick={() => void uploadPickedToImmich()}
+              title="Toggle Fit (Full Portrait) / Fill (Square Crop)"
+              onClick={() => setGridFit((v) => (v === "contain" ? "cover" : "contain"))}
             >
-              <CloudUpload size={12} /> Send Picked
+              {gridFit === "contain" ? "Fit" : "Fill"}
             </button>
-          )}
+            {immich.serverUrl && pickedCount > 0 && (
+              <button
+                className="btn"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                onClick={() => void uploadPickedToImmich()}
+              >
+                <CloudUpload size={12} /> Send Picked
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -193,7 +204,15 @@ export const LibraryPage: React.FC = () => {
                     }
                   }}
                 >
-                  <img src={photo.previewUrl} alt={photo.fileName} loading="lazy" />
+                  <img
+                    src={photo.previewUrl}
+                    alt={photo.fileName}
+                    loading="lazy"
+                    style={{
+                      objectFit: gridFit,
+                      background: gridFit === "contain" ? "#0b0f17" : undefined,
+                    }}
+                  />
                   <div style={{ position: "absolute", top: 4, left: 4, display: "flex", gap: 3 }}>
                     {photo.isRaw && (
                       <span className="badge accent" style={{ background: "rgba(0,0,0,0.75)" }}>

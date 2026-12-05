@@ -7,6 +7,8 @@
  * embedded full-res previews ALWAYS extract cleanly.
  */
 
+import { readJpegExifOrientation, readTiffOrientation, rotateBlobToUpright } from "./imageOrientation";
+
 const RAW_EXT_RE = /\.(arw|cr3|cr2|nef|dng|raf|orf|rw2|pef)$/i;
 
 export function isRawFileName(name: string): boolean {
@@ -198,7 +200,15 @@ export async function extractPreviewBlobFromFile(file: File): Promise<{ blob: Bl
     }
     const jpeg = extractLargestEmbeddedJpegFromBuffer(buf);
     if (jpeg) {
-      return { blob: new Blob([jpeg.buffer as ArrayBuffer], { type: "image/jpeg" }), isRaw: true };
+      let previewBlob: Blob = new Blob([jpeg.buffer as ArrayBuffer], { type: "image/jpeg" });
+      // Canon .CR2 and Nikon .NEF store portrait Orientation (6/8) in TIFF IFD0,
+      // while the embedded JPEG preview is stored unrotated without Orientation!
+      const rawOri = readTiffOrientation(buf);
+      const jpegOri = readJpegExifOrientation(jpeg);
+      if (rawOri > 1 && jpegOri <= 1) {
+        previewBlob = await rotateBlobToUpright(previewBlob, rawOri);
+      }
+      return { blob: previewBlob, isRaw: true };
     }
     return { blob: file, isRaw: true };
   } catch {

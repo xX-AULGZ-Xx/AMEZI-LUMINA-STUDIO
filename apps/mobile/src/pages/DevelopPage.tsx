@@ -79,6 +79,8 @@ const ASPECT_RATIOS: Array<{ id: string; label: string; ratio: number | null }> 
   { id: "original", label: "Original", ratio: null },
   { id: "1:1", label: "1:1", ratio: 1 },
   { id: "4:5", label: "4:5", ratio: 4 / 5 },
+  { id: "2:3", label: "2:3", ratio: 2 / 3 },
+  { id: "9:16", label: "9:16", ratio: 9 / 16 },
   { id: "3:2", label: "3:2", ratio: 3 / 2 },
   { id: "16:9", label: "16:9", ratio: 16 / 9 },
 ];
@@ -109,7 +111,9 @@ export const DevelopPage: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<MobileDevelopRenderer | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
+  const baseDimsRef = useRef<{ w: number; h: number }>({ w: 1200, h: 800 });
   const imgAspectRef = useRef<number>(1.5);
+  const [canvasDims, setCanvasDims] = useState<{ w: number; h: number }>({ w: 1200, h: 800 });
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
 
   const [toolGroup, setToolGroup] = useState<ToolGroup>("light");
@@ -160,11 +164,17 @@ export const DevelopPage: React.FC = () => {
         loadedImgRef.current = img;
         const maxEdge = 1600;
         const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight, 1));
-        const w = Math.max(1, Math.round(img.naturalWidth * scale));
-        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const baseW = Math.max(1, Math.round(img.naturalWidth * scale));
+        const baseH = Math.max(1, Math.round(img.naturalHeight * scale));
+        baseDimsRef.current = { w: baseW, h: baseH };
+        const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
+        const swap = rot90 === 90 || rot90 === 270;
+        const w = swap ? baseH : baseW;
+        const h = swap ? baseW : baseH;
         canvasRef.current.width = w;
         canvasRef.current.height = h;
         imgAspectRef.current = w / h;
+        setCanvasDims({ w, h });
         engineRef.current.clearMaskTextures();
         engineRef.current.uploadImage(img, true);
         engineRef.current.render(photo.recipe, showBefore ? "before" : "off", w / h);
@@ -178,7 +188,17 @@ export const DevelopPage: React.FC = () => {
   }, [photo?.id, photo?.previewUrl, rendererTier]);
 
   useEffect(() => {
-    if (!photo || !engineRef.current) return;
+    if (!photo || !engineRef.current || !canvasRef.current) return;
+    const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
+    const swap = rot90 === 90 || rot90 === 270;
+    const targetW = swap ? baseDimsRef.current.h : baseDimsRef.current.w;
+    const targetH = swap ? baseDimsRef.current.w : baseDimsRef.current.h;
+    if (canvasRef.current.width !== targetW || canvasRef.current.height !== targetH) {
+      canvasRef.current.width = targetW;
+      canvasRef.current.height = targetH;
+      imgAspectRef.current = targetW / targetH;
+      setCanvasDims({ w: targetW, h: targetH });
+    }
     engineRef.current.render(
       photo.recipe,
       showBefore ? "before" : "off",
@@ -527,9 +547,13 @@ export const DevelopPage: React.FC = () => {
         <canvas
           ref={canvasRef}
           style={{
+            width: "auto",
+            height: "auto",
             maxWidth: "100%",
             maxHeight: "100%",
+            aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
             objectFit: "contain",
+            display: "block",
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transition: gestureRef.current.dragging || gestureRef.current.pinchDist > 0 ? "none" : "transform 140ms ease-out",
           }}

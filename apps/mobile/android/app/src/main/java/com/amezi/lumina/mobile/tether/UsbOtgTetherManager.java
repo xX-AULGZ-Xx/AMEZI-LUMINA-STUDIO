@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class UsbOtgTetherManager {
     private static final String ACTION_USB_PERMISSION = "com.amezi.lumina.mobile.USB_PERMISSION";
     public static final int CANON_USB_VENDOR_ID = 0x04A9;
+    public static final int NIKON_USB_VENDOR_ID = 0x04B0;
 
     private final Context context;
     private final File incomingDir;
@@ -48,6 +49,7 @@ public class UsbOtgTetherManager {
     private BroadcastReceiver permReceiver;
     private volatile CancellationSignal eventCancelSignal;
     private volatile MtpDevice activeMtp;
+    private volatile NikonUsbPtpSession activeNikon;
 
     public UsbOtgTetherManager(Context context, File incomingDir, TetherCallback callback) {
         this.context = context.getApplicationContext();
@@ -63,6 +65,14 @@ public class UsbOtgTetherManager {
         return mfg.contains("canon") || prod.contains("canon") || prod.contains("eos");
     }
 
+    public static boolean isNikonDevice(UsbDevice device) {
+        if (device == null) return false;
+        if (device.getVendorId() == NIKON_USB_VENDOR_ID) return true;
+        String mfg = device.getManufacturerName() != null ? device.getManufacturerName().toLowerCase(Locale.US) : "";
+        String prod = device.getProductName() != null ? device.getProductName().toLowerCase(Locale.US) : "";
+        return mfg.contains("nikon") || prod.contains("nikon");
+    }
+
     public List<String> listConnectedCameras() {
         List<String> out = new ArrayList<>();
         UsbManager usbManager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
@@ -73,6 +83,8 @@ public class UsbOtgTetherManager {
                 + (d.getProductName() != null ? d.getProductName() : "USB Camera (" + d.getVendorId() + ":" + d.getProductId() + ")");
             if (isCanonDevice(d)) {
                 label = label.trim() + " [Anti-BUSY Event Mode]";
+            } else if (isNikonDevice(d)) {
+                label = label.trim() + " [Nikon PTP Event Mode]";
             }
             out.add(label.trim());
         }
@@ -131,6 +143,10 @@ public class UsbOtgTetherManager {
      * One-shot manual pull of any new photos not yet imported (safe for Canon when triggered between shots).
      */
     public int pullNewShotsOnce() {
+        NikonUsbPtpSession nikon = activeNikon;
+        if (nikon != null) {
+            return nikon.pullNewShotsOnce();
+        }
         MtpDevice mtp = activeMtp;
         if (mtp == null) return 0;
         int pulled = 0;
@@ -242,6 +258,32 @@ public class UsbOtgTetherManager {
                 }
             }
             return;
+        }
+
+        // Nikon DSLR & Z-Series: use dedicated Nikon PTP Event session (0x90C7 GetEvent + 0xC101 SDRAM + streaming GetObject)
+        if (isNikonDevice(device)) {
+            NikonUsbPtpSession nikonSession = new NikonUsbPtpSession(
+                device,
+                conn,
+                incomingDir,
+                callback,
+                running
+            );
+            activeNikon = nikonSession;
+            boolean handled = false;
+            try {
+                handled = nikonSession.run();
+            } finally {
+                activeNikon = null;
+            }
+            if (handled) {
+                try {
+                    conn.close();
+                } catch (Exception ignored) {
+                }
+                return;
+            }
+            // Legacy Nikon without 0x90C7: fall through cleanly to standard MtpDevice below
         }
 
         MtpDevice mtp = new MtpDevice(device);

@@ -86,7 +86,7 @@ export const TetherPage: React.FC = () => {
   const tetherPhotos = photos.filter((p) => p.source !== "gallery");
 
   const channels: Array<{ id: TetherChannel; label: string; desc: string; Icon: LucideIcon }> = [
-    { id: "wifi_ftp", label: "WiFi FTP / CCAPI", desc: `Built-in FTP :${tether.ftpPort} + Canon/Sony WiFi`, Icon: Wifi },
+    { id: "wifi_ftp", label: "WiFi FTP / CCAPI", desc: `Built-in FTP :${tether.ftpPort} + Canon / Sony / Nikon WiFi`, Icon: Wifi },
     { id: "usb_otg", label: "USB-C OTG", desc: "Direct PTP/MTP Sony · Canon · Nikon · Fuji", Icon: Usb },
     { id: "watched_folder", label: "Watched Folder", desc: "Auto-pull from DCIM / SD Reader / Camera App", Icon: FolderSearch },
   ];
@@ -218,6 +218,9 @@ export const TetherPage: React.FC = () => {
                 onChange={(e) => updateTether({ ccapiHost: e.target.value })}
               />
             </label>
+            <div style={{ fontSize: 11, color: "var(--text-2)", lineHeight: 1.45 }}>
+              Nikon Z6II / Z7II / Z8 / Z9 / Zf / D6 / D780: ตั้งค่า <b>Connect to FTP Server</b> บนตัวกล้องให้ชี้มาที่ Host &amp; Port ด้านบนเพื่อส่งภาพเข้าแอปแบบไร้สายได้ทันที
+            </div>
           </div>
         )}
 
@@ -233,8 +236,8 @@ export const TetherPage: React.FC = () => {
             </div>
             {usbCameras.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                Plug your camera via USB-C OTG cable, then tap Scan USB or Start Tether. Canon EOS runs in Zero-Poll
-                Event Mode so the shutter never locks with BUSY.
+                Plug your camera via USB-C OTG cable, then tap Scan USB or Start Tether. Canon EOS (Zero-BUSY) &amp;
+                Nikon DSLR/Z-Series (PTP 0x90C7 Event Mode + SDRAM/Card streaming) run without locking the shutter.
               </div>
             ) : (
               usbCameras.map((cam, idx) => (
