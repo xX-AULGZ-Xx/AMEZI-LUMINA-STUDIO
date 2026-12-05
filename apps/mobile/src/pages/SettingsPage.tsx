@@ -14,6 +14,8 @@ import {
   Sliders,
   Trash2,
 } from "lucide-react";
+import { QrScannerModal } from "../components/QrScannerModal";
+import { WatermarkPreviewCanvas } from "../components/WatermarkPreviewCanvas";
 import { ExportFolder } from "../plugins/exportFolder";
 import { OnnxAi, type OnnxModelInfo } from "../plugins/onnxAi";
 import { RawPreview, type NativeCacheStats } from "../plugins/rawPreview";
@@ -26,8 +28,15 @@ import {
 } from "../services/immichService";
 import { checkForMobileUpdate, MOBILE_APP_VERSION, type MobileUpdateInfo } from "../services/mobileUpdater";
 import { syncPresetsFromPc, testPcServerConnection } from "../services/pcHybridClient";
+import { parseQrPairingPayload } from "../services/qrPairing";
 import { useMobileStore } from "../stores/mobileStore";
-import type { ExportFormat, RawDecodeMode } from "../types/mobile";
+import type { ExportFormat, RawDecodeMode, WatermarkPosition } from "../types/mobile";
+
+const POS_GRID: WatermarkPosition[] = [
+  "top-left", "top-center", "top-right",
+  "mid-left", "center", "mid-right",
+  "bottom-left", "bottom-center", "bottom-right",
+];
 
 type SettingsSubTab = "raw_display" | "export_storage" | "immich_ai" | "system";
 
@@ -68,6 +77,7 @@ export const SettingsPage: React.FC = () => {
   const [cacheStats, setCacheStats] = useState<NativeCacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
   const [confirmClearLib, setConfirmClearLib] = useState(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshCacheStats = async () => {
@@ -230,10 +240,11 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleTestPc = async () => {
+  const handleTestPc = async (overrideUrl?: string) => {
     setTestingPc(true);
     try {
-      const res = await testPcServerConnection(pcHybrid.serverUrl, pcHybrid.pin);
+      const targetUrl = overrideUrl ?? pcHybrid.serverUrl;
+      const res = await testPcServerConnection(targetUrl, pcHybrid.pin);
       updatePcHybrid({
         connected: res.ok,
         serverVersion: res.version,
@@ -242,6 +253,25 @@ export const SettingsPage: React.FC = () => {
       showToast(res.message, res.ok ? "success" : "error");
     } finally {
       setTestingPc(false);
+    }
+  };
+
+  const handleQrScanned = (rawText: string) => {
+    setQrScannerOpen(false);
+    const parsed = parseQrPairingPayload(rawText);
+    if (!parsed.ok) {
+      showToast(parsed.error || "Invalid QR code", "error");
+      return;
+    }
+    updatePcHybrid({ serverUrl: parsed.url, enabled: true });
+    showToast(
+      parsed.pinRequired
+        ? `Paired ${parsed.url} — enter Studio PIN & test`
+        : `Scanned PC URL: ${parsed.url}`,
+      "success"
+    );
+    if (!parsed.pinRequired) {
+      void handleTestPc(parsed.url);
     }
   };
 
@@ -520,14 +550,63 @@ export const SettingsPage: React.FC = () => {
                   </>
                 )}
                 {wm.mode !== "off" && (
-                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                    <input
-                      type="checkbox"
-                      checked={wm.applyOnImmich}
-                      onChange={(e) => updateExportSettings({ watermark: { ...wm, applyOnImmich: e.target.checked } })}
-                    />
-                    Apply Watermark &amp; Resize on Immich Upload
-                  </label>
+                  <>
+                    <WatermarkPreviewCanvas previewUrl={photos[0]?.previewUrl} watermark={wm} maxHeight={160} />
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span style={{ fontSize: 11, color: "var(--text-2)", width: 60 }}>Position</span>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 26px)", gap: 4 }}>
+                        {POS_GRID.map((pos) => (
+                          <button
+                            key={pos}
+                            className={`btn ${wm.position === pos ? "btn-primary" : ""}`}
+                            style={{ width: 26, height: 22, padding: 0, fontSize: 10 }}
+                            onClick={() => updateExportSettings({ watermark: { ...wm, position: pos } })}
+                            title={pos}
+                          >
+                            •
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="slider-row">
+                      <div className="slider-header">
+                        <span>Size</span>
+                        <strong>{wm.sizePct}%</strong>
+                      </div>
+                      <input
+                        type="range"
+                        className="studio-slider"
+                        min={wm.mode === "logo" ? 5 : 2}
+                        max={wm.mode === "logo" ? 45 : 14}
+                        step={1}
+                        value={wm.sizePct}
+                        onChange={(e) => updateExportSettings({ watermark: { ...wm, sizePct: Number(e.target.value) } })}
+                      />
+                    </div>
+                    <div className="slider-row">
+                      <div className="slider-header">
+                        <span>Opacity</span>
+                        <strong>{wm.opacity}%</strong>
+                      </div>
+                      <input
+                        type="range"
+                        className="studio-slider"
+                        min={15}
+                        max={100}
+                        step={5}
+                        value={wm.opacity}
+                        onChange={(e) => updateExportSettings({ watermark: { ...wm, opacity: Number(e.target.value) } })}
+                      />
+                    </div>
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={wm.applyOnImmich}
+                        onChange={(e) => updateExportSettings({ watermark: { ...wm, applyOnImmich: e.target.checked } })}
+                      />
+                      Apply Watermark &amp; Resize on Immich Upload
+                    </label>
+                  </>
                 )}
               </div>
             </div>
@@ -710,12 +789,23 @@ export const SettingsPage: React.FC = () => {
                 </div>
                 <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
                   PC Server URL (LAN / Tailscale)
-                  <input
-                    className="input"
-                    placeholder="http://192.168.1.50:8765"
-                    value={pcHybrid.serverUrl}
-                    onChange={(e) => updatePcHybrid({ serverUrl: e.target.value })}
-                  />
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder="http://192.168.1.50:8765"
+                      value={pcHybrid.serverUrl}
+                      onChange={(e) => updatePcHybrid({ serverUrl: e.target.value })}
+                    />
+                    <button
+                      className="btn btn-primary"
+                      style={{ padding: "8px 10px", whiteSpace: "nowrap" }}
+                      onClick={() => setQrScannerOpen(true)}
+                      title="Scan Pairing QR Code from PC Studio"
+                    >
+                      <QrCode size={14} /> Scan QR
+                    </button>
+                  </div>
                 </label>
                 <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
                   Studio PIN (Optional)
@@ -892,6 +982,12 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
       </div>
+      <QrScannerModal
+        open={qrScannerOpen}
+        title="Scan PC Pairing QR Code"
+        onScan={handleQrScanned}
+        onClose={() => setQrScannerOpen(false)}
+      />
     </div>
   );
 };

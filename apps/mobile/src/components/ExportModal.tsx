@@ -4,6 +4,7 @@ import { ExportFolder } from "../plugins/exportFolder";
 import { renderRecipeToJpegBlob, saveExportedBlob } from "../services/exportService";
 import { useMobileStore } from "../stores/mobileStore";
 import type { ExportFormat, MobilePhoto, WatermarkPosition } from "../types/mobile";
+import { WatermarkPreviewCanvas } from "./WatermarkPreviewCanvas";
 
 interface ExportModalProps {
   open: boolean;
@@ -323,6 +324,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
 
             {wm.mode !== "off" && (
               <>
+                <WatermarkPreviewCanvas previewUrl={photos[0]?.previewUrl} watermark={wm} maxHeight={180} />
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <div style={{ fontSize: 11, color: "var(--text-1)", width: 70 }}>Position</div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 28px)", gap: 4 }}>

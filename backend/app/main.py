@@ -323,6 +323,20 @@ class UpdateDownloadRequest(BaseModel):
     filename: str | None = None
 
 
+class MobileSyncConfigReq(BaseModel):
+    destFolder: str | None = None
+    organizeByDate: bool | None = None
+    autoCollection: bool | None = None
+    skipDuplicates: bool | None = None
+    sessionName: str | None = None
+
+
+class MobileUsbPullReq(BaseModel):
+    deviceName: str
+    folderHint: str = "AMEZI_Lumina"
+    maxFiles: int = 80
+
+
 def create_app(data_dir: Path | None = None) -> FastAPI:
     root_dir = data_dir or Path(os.environ.get("AMEZI_LUMINA_DATA_DIR", Path.home() / ".amezi_lumina"))
     catalogs_dir = root_dir / "catalogs"
@@ -3229,23 +3243,10 @@ connect();
                 except OSError:
                     pass
 
-    class MobileSyncConfigReq(BaseModel):
-        destFolder: str | None = None
-        organizeByDate: bool | None = None
-        autoCollection: bool | None = None
-        skipDuplicates: bool | None = None
-        sessionName: str | None = None
-
-    class MobileUsbPullReq(BaseModel):
-        deviceName: str
-        folderHint: str = "AMEZI_Lumina"
-        maxFiles: int = 80
-
     @app.get("/api/mobile/sync/status")
     def mobile_sync_status(request: Request) -> dict[str, Any]:
         port = request.url.port or 8765
-        pin_enabled = bool(studio_settings.get("studioPin"))
-        return mobile_sync_manager.status(port=port, pin_enabled=pin_enabled)
+        return mobile_sync_manager.status(port=port, pin_enabled=bool(access_pin))
 
     @app.post("/api/mobile/sync/config")
     def mobile_sync_update_config(body: MobileSyncConfigReq, request: Request) -> dict[str, Any]:
@@ -3257,8 +3258,7 @@ connect();
             session_name=body.sessionName,
         )
         port = request.url.port or 8765
-        pin_enabled = bool(studio_settings.get("studioPin"))
-        return mobile_sync_manager.status(port=port, pin_enabled=pin_enabled)
+        return mobile_sync_manager.status(port=port, pin_enabled=bool(access_pin))
 
     @app.post("/api/mobile/upload-photo")
     async def mobile_upload_photo(

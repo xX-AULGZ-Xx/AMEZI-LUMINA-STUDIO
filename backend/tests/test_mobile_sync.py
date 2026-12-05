@@ -70,3 +70,22 @@ def test_mobile_sync_receive_upload_applies_recipe_flag_rating_collection_and_de
     )
     assert dup["ok"] is True
     assert dup["duplicate"] is True
+
+
+def test_mobile_sync_http_status_and_config_endpoints(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    app = create_app(data_dir=tmp_path)
+    client = TestClient(app)
+    res = client.get("/api/mobile/sync/status")
+    assert res.status_code == 200
+    body = res.json()
+    assert "destFolder" in body
+    assert "primaryUrl" in body
+    assert "lanIps" in body
+
+    upd = client.post("/api/mobile/sync/config", json={"sessionName": "StudioTest", "organizeByDate": False})
+    assert upd.status_code == 200
+    assert upd.json()["sessionName"] == "StudioTest"
+    assert upd.json()["organizeByDate"] is False

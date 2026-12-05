@@ -478,4 +478,22 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
       expect.objectContaining({ method: "POST" })
     );
   });
+
+  it("parses PC Pairing QR JSON, plain URLs, and rejects invalid QR payloads", async () => {
+    const { parseQrPairingPayload } = await import("../services/qrPairing");
+
+    const jsonRes = parseQrPairingPayload(
+      JSON.stringify({ type: "amezi_pc_pair", url: "http://172.16.1.176:8765/", pinRequired: true })
+    );
+    expect(jsonRes.ok).toBe(true);
+    expect(jsonRes.url).toBe("http://172.16.1.176:8765");
+    expect(jsonRes.pinRequired).toBe(true);
+
+    const urlRes = parseQrPairingPayload("http://100.75.26.30:8765");
+    expect(urlRes.ok).toBe(true);
+    expect(urlRes.url).toBe("http://100.75.26.30:8765");
+
+    const bad = parseQrPairingPayload("hello-not-a-url");
+    expect(bad.ok).toBe(false);
+  });
 });

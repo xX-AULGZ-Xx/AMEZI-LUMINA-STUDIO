@@ -18,6 +18,7 @@ import {
 } from "../api/client";
 import { useStudioStore } from "../stores/studioStore";
 import { useToastStore } from "../stores/toastStore";
+import { FolderPickerModal } from "./FolderPickerModal";
 
 interface MobileSyncModalProps {
   open: boolean;
@@ -48,6 +49,7 @@ export const MobileSyncModal: React.FC<MobileSyncModalProps> = ({
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [saving, setSaving] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
 
   // USB Android Pull state
   const [usbDevices, setUsbDevices] = useState<MobileUsbDevice[]>([]);
@@ -330,16 +332,27 @@ export const MobileSyncModal: React.FC<MobileSyncModalProps> = ({
                   <div style={{ fontSize: 12.5, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
                     <FolderOpen size={14} color="var(--accent, #26d0ce)" /> PC Destination &amp; Catalog Rules
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 180px", gap: 8 }}>
-                    <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 3 }}>
-                      Destination Folder
-                      <input
-                        className="input"
-                        value={destFolder}
-                        onChange={(e) => setDestFolder(e.target.value)}
-                        placeholder="C:\Users\...\Pictures\AMEZI_Mobile_Inbox"
-                      />
-                    </label>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 3 }}>
+                      <span>Destination Folder</span>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1 }}
+                          value={destFolder}
+                          onChange={(e) => setDestFolder(e.target.value)}
+                          placeholder="C:\Users\...\Pictures\AMEZI_Mobile_Inbox"
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ whiteSpace: "nowrap" }}
+                          onClick={() => setFolderPickerOpen(true)}
+                        >
+                          <FolderOpen size={13} /> Select Folder...
+                        </button>
+                      </div>
+                    </div>
                     <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 3 }}>
                       Session Name (optional)
                       <input
@@ -530,6 +543,28 @@ export const MobileSyncModal: React.FC<MobileSyncModalProps> = ({
           )}
         </div>
       </div>
+      <FolderPickerModal
+        open={folderPickerOpen}
+        initialPath={destFolder}
+        onClose={() => setFolderPickerOpen(false)}
+        onSelect={(pickedPath) => {
+          setDestFolder(pickedPath);
+          setFolderPickerOpen(false);
+          void studioApi
+            .updateMobileSyncConfig({
+              destFolder: pickedPath,
+              sessionName,
+              organizeByDate,
+              autoCollection,
+              skipDuplicates,
+            })
+            .then((updated) => {
+              onStatusChange(updated);
+              addToast(`Destination folder updated`, "success");
+            })
+            .catch(() => {});
+        }}
+      />
     </div>
   );
 };
