@@ -340,10 +340,32 @@ export class MobileDevelopRenderer {
     }
     if (this.gl && this.tex) {
       const gl = this.gl;
+      const maxTex = Math.min(2048, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048);
+      let source: TexImageSource = img;
+      // CRITICAL: Canon 5D2 (5616x3744) exceeds mobile GPU MAX_TEXTURE_SIZE (4096)!
+      // Always downscale onto an offscreen 2D canvas before gl.texImage2D.
+      if (img.naturalWidth > maxTex || img.naturalHeight > maxTex) {
+        const sc = maxTex / Math.max(img.naturalWidth, img.naturalHeight);
+        const rw = Math.max(1, Math.round(img.naturalWidth * sc));
+        const rh = Math.max(1, Math.round(img.naturalHeight * sc));
+        const tmp = document.createElement("canvas");
+        tmp.width = rw;
+        tmp.height = rh;
+        const tctx = tmp.getContext("2d");
+        if (tctx) {
+          tctx.drawImage(img, 0, 0, rw, rh);
+          source = tmp;
+        }
+      }
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      if (gl.getError() !== gl.NO_ERROR) {
+        // Automatic fallback to Canvas2D if GPU texture upload fails
+        this.gl = null;
+        this.ctx2d = this.canvas.getContext("2d");
+      }
     }
   }
 

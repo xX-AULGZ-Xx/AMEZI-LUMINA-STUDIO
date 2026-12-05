@@ -129,31 +129,40 @@ public final class RawPreviewExtractor {
     }
 
     /**
-     * Ensures the embedded JPEG is a standard displayable RGB JPEG (SOF0 0xC0 or SOF2 0xC2)
-     * and NOT a Canon CR2 / DNG Lossless JPEG RAW sensor strip (SOF3 0xC3 / 0xC7 / 0xCB / 0xCF).
+     * Walks JPEG marker segments properly (skipping APP1/EXIF/MakerNote/DQT/DHT payloads by segLen)
+     * so random 0xFF 0xC3 bytes inside Canon MakerNotes never cause false rejection.
+     * Accepts only standard displayable RGB JPEGs (SOF0 0xC0 / SOF1 0xC1 / SOF2 0xC2)
+     * and rejects Canon CR2 / DNG Lossless JPEG RAW sensor strips (SOF3 0xC3).
      */
     private static boolean isDisplayableRgbJpeg(byte[] data, int start, int end) {
-        int scanLimit = Math.min(end - 2, start + 131072);
-        boolean hasBaselineOrProg = false;
         int p = start + 2;
-        while (p < scanLimit) {
-            if ((data[p] & 0xFF) == 0xFF) {
-                int m = data[p + 1] & 0xFF;
-                if (m == 0xC3 || m == 0xC7 || m == 0xCB || m == 0xCF) {
-                    return false; // Lossless JPEG = RAW Bayer sensor data, not displayable!
-                }
-                if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
-                    hasBaselineOrProg = true;
-                }
-                if (m == 0xDA) {
-                    break; // Reached Start of Scan
-                }
-                p += 2;
+        while (p < end - 1) {
+            if ((data[p] & 0xFF) != 0xFF) {
+                return false;
+            }
+            while (p < end && (data[p] & 0xFF) == 0xFF) p++;
+            if (p >= end) return false;
+            int m = data[p] & 0xFF;
+            p++;
+
+            if (m == 0xC3 || m == 0xC7 || m == 0xCB || m == 0xCF) {
+                return false; // Lossless JPEG = RAW Bayer sensor data!
+            }
+            if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
+                return true; // Confirmed Baseline / Progressive RGB JPEG!
+            }
+            if (m == 0xDA || m == 0xD9) {
+                return false; // Reached SOS/EOI without seeing SOF0/SOF2
+            }
+            if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) {
                 continue;
             }
-            p++;
+            if (p + 1 >= end) return false;
+            int segLen = ((data[p] & 0xFF) << 8) | (data[p + 1] & 0xFF);
+            if (segLen < 2 || p + segLen > end) return false;
+            p += segLen;
         }
-        return hasBaselineOrProg;
+        return false;
     }
 
     private static int findJpegEndFallback(byte[] data, int start) {

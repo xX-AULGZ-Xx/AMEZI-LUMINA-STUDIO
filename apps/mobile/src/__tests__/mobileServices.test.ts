@@ -276,4 +276,35 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     expect(ok).toBe(true);
     expect(useMobileStore.getState().photos.find((p) => p.id === "p1")?.immichStatus).toBe("uploaded");
   });
+
+  it("checks GitHub mobile-v* releases for APK updates and handles offline gracefully", async () => {
+    const { checkForMobileUpdate, compareSemver } = await import("../services/mobileUpdater");
+    expect(compareSemver("mobile-v1.2.0", "1.1.5")).toBe(1);
+    expect(compareSemver("mobile-v1.1.5", "1.1.5")).toBe(0);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        ok: true,
+        json: async () => [
+          { tag_name: "v2.5.8", html_url: "https://github.com/desktop", assets: [] },
+          {
+            tag_name: "mobile-v1.2.0",
+            html_url: "https://github.com/mobile-v1.2.0",
+            body: "New features",
+            assets: [{ name: "AMEZI_Lumina_Mobile_v1.2.0_arm64.apk", browser_download_url: "https://github.com/dl.apk" }],
+          },
+        ],
+      })
+    );
+    const info = await checkForMobileUpdate("1.1.5");
+    expect(info.updateAvailable).toBe(true);
+    expect(info.latestVersion).toBe("1.2.0");
+    expect(info.apkUrl).toBe("https://github.com/dl.apk");
+
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new Error("No internet")));
+    const off = await checkForMobileUpdate("1.1.5");
+    expect(off.updateAvailable).toBe(false);
+    expect(off.offline).toBe(true);
+  });
 });

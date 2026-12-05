@@ -9,6 +9,7 @@ import {
   type ImmichAlbum,
 } from "../services/immichService";
 import { syncPresetsFromPc, testPcServerConnection } from "../services/pcHybridClient";
+import { checkForMobileUpdate, MOBILE_APP_VERSION, type MobileUpdateInfo } from "../services/mobileUpdater";
 import { useMobileStore } from "../stores/mobileStore";
 
 export const SettingsPage: React.FC = () => {
@@ -21,6 +22,25 @@ export const SettingsPage: React.FC = () => {
   const [syncingPresets, setSyncingPresets] = useState(false);
   const [models, setModels] = useState<OnnxModelInfo[]>([]);
   const [dlProgress, setDlProgress] = useState<Record<string, number>>({});
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<MobileUpdateInfo | null>(null);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const info = await checkForMobileUpdate();
+      setUpdateInfo(info);
+      if (info.offline) {
+        showToast("Offline — unable to check GitHub updates", "info");
+      } else if (info.updateAvailable) {
+        showToast(`New version v${info.latestVersion} available!`, "success");
+      } else {
+        showToast(`You're up to date (v${info.currentVersion})`, "success");
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   const refreshModels = async () => {
     try {
@@ -142,7 +162,7 @@ export const SettingsPage: React.FC = () => {
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <header className="mobile-header">
         <h1>Immich · AI · Hybrid PC</h1>
-        <span className="badge accent">v1.1.3</span>
+        <span className="badge accent">v{MOBILE_APP_VERSION}</span>
       </header>
 
       <div className="scroll-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -320,6 +340,46 @@ export const SettingsPage: React.FC = () => {
                 </div>
               );
             })}
+          </div>
+        </div>
+
+        {/* App Updates Card */}
+        <div className="card">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+              <Download size={16} color="var(--accent)" /> App Updates
+            </div>
+            <span className="badge">v{MOBILE_APP_VERSION}</span>
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-2)" }}>
+            {updateInfo
+              ? updateInfo.offline
+                ? "Offline — connect to internet to check GitHub Releases."
+                : updateInfo.updateAvailable
+                  ? `New release v${updateInfo.latestVersion} is ready to download!`
+                  : `AMEZI Lumina Mobile v${updateInfo.currentVersion} is up to date.`
+              : "Check GitHub Releases (mobile-v*) for the latest signed Android APK."}
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              className="btn"
+              style={{ flex: 1 }}
+              disabled={checkingUpdate}
+              onClick={() => void handleCheckUpdate()}
+            >
+              <RefreshCw size={14} /> {checkingUpdate ? "Checking..." : "Check for Updates"}
+            </button>
+            {updateInfo?.updateAvailable && (
+              <a
+                className="btn btn-primary"
+                style={{ flex: 1, textDecoration: "none" }}
+                href={updateInfo.apkUrl || updateInfo.releaseUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <Download size={14} /> Download v{updateInfo.latestVersion}
+              </a>
+            )}
           </div>
         </div>
       </div>

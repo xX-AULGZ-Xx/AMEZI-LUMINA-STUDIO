@@ -113,29 +113,33 @@ function findJpegEndFallback(data: Uint8Array, start: number): number {
 }
 
 /**
- * Ensures the embedded JPEG is a displayable RGB preview (SOF0 0xC0 / SOF2 0xC2)
- * and NOT a Canon CR2 / DNG Lossless JPEG RAW Bayer strip (SOF3 0xC3).
+ * Walks JPEG marker segments properly (skipping APP1/EXIF/MakerNote/DQT/DHT payloads by segLen)
+ * so random 0xFF 0xC3 bytes inside Canon MakerNotes never cause false rejection.
+ * Accepts only standard displayable RGB JPEGs (SOF0 0xC0 / SOF1 0xC1 / SOF2 0xC2)
+ * and rejects Canon CR2 / DNG Lossless JPEG RAW Bayer strips (SOF3 0xC3).
  */
 function isDisplayableRgbJpeg(data: Uint8Array, start: number, end: number): boolean {
-  const limit = Math.min(end - 2, start + 131072);
-  let hasBaselineOrProg = false;
   let p = start + 2;
-  while (p < limit) {
-    if (data[p] === 0xff) {
-      const m = data[p + 1];
-      if (m === 0xc3 || m === 0xc7 || m === 0xcb || m === 0xcf) {
-        return false; // Lossless JPEG = RAW sensor data!
-      }
-      if (m === 0xc0 || m === 0xc1 || m === 0xc2) {
-        hasBaselineOrProg = true;
-      }
-      if (m === 0xda) break;
-      p += 2;
-      continue;
+  while (p < end - 1) {
+    if (data[p] !== 0xff) return false;
+    while (p < end && data[p] === 0xff) p++;
+    if (p >= end) return false;
+    const m = data[p++];
+
+    if (m === 0xc3 || m === 0xc7 || m === 0xcb || m === 0xcf) {
+      return false; // Lossless JPEG = RAW sensor data!
     }
-    p++;
+    if (m === 0xc0 || m === 0xc1 || m === 0xc2) {
+      return true; // Confirmed Baseline / Progressive RGB JPEG!
+    }
+    if (m === 0xda || m === 0xd9) return false;
+    if (m === 0x00 || m === 0x01 || (m >= 0xd0 && m <= 0xd8)) continue;
+    if (p + 1 >= end) return false;
+    const segLen = (data[p] << 8) | data[p + 1];
+    if (segLen < 2 || p + segLen > end) return false;
+    p += segLen;
   }
-  return hasBaselineOrProg;
+  return false;
 }
 
 /**
