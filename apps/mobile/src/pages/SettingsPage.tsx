@@ -142,7 +142,7 @@ export const SettingsPage: React.FC = () => {
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <header className="mobile-header">
         <h1>Immich · AI · Hybrid PC</h1>
-        <span className="badge accent">v1.1.1</span>
+        <span className="badge accent">v1.1.2</span>
       </header>
 
       <div className="scroll-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

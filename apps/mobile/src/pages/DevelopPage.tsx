@@ -22,7 +22,6 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { WebGLDevelopEngine } from "@studio-engine/webglDevelop";
 import {
   defaultMaskAdjustments,
   type BasicSettings,
@@ -33,6 +32,7 @@ import {
 import { decodeBase64Bytes, OnnxAi } from "../plugins/onnxAi";
 import { analyzeImageAutoTone } from "../services/autoToneService";
 import { loadHtmlImage, renderRecipeToJpegBlob, saveJpegBlobToDevice } from "../services/exportService";
+import { MobileDevelopRenderer, type RendererTier } from "../services/mobileDevelopRenderer";
 import { offloadHeavyAiToPc, type PcAiOffloadMode } from "../services/pcHybridClient";
 import { useMobileStore } from "../stores/mobileStore";
 
@@ -100,12 +100,13 @@ export const DevelopPage: React.FC = () => {
 
   const photo = photos.find((p) => p.id === activePhotoId) ?? photos[0] ?? null;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<WebGLDevelopEngine | null>(null);
+  const engineRef = useRef<MobileDevelopRenderer | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
   const imgAspectRef = useRef<number>(1.5);
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
 
   const [toolGroup, setToolGroup] = useState<ToolGroup>("light");
+  const [rendererTier, setRendererTier] = useState<RendererTier>("webgl2-mobile");
   const [hslBand, setHslBand] = useState<keyof HSLChannels>("orange");
   const [showBefore, setShowBefore] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -128,18 +129,14 @@ export const DevelopPage: React.FC = () => {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let engine: WebGLDevelopEngine | null = null;
-    try {
-      engine = new WebGLDevelopEngine(canvas);
-      engineRef.current = engine;
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "WebGL2 not supported", "error");
-    }
+    const engine = new MobileDevelopRenderer(canvas);
+    engineRef.current = engine;
+    setRendererTier(engine.tier);
     return () => {
-      engine?.dispose();
+      engine.dispose();
       engineRef.current = null;
     };
-  }, [showToast]);
+  }, [Boolean(photo)]);
 
   useEffect(() => {
     if (!photo || !engineRef.current || !canvasRef.current) return;
@@ -160,25 +157,22 @@ export const DevelopPage: React.FC = () => {
         imgAspectRef.current = w / h;
         engineRef.current.clearMaskTextures();
         engineRef.current.uploadImage(img, true);
-        engineRef.current.render(photo.recipe, showBefore ? "before" : "off", 0.5, false, w / h, false);
+        engineRef.current.render(photo.recipe, showBefore ? "before" : "off", w / h);
       })
       .catch(() => {
-        if (!cancelled) showToast("Failed to load image into WebGL2", "error");
+        if (!cancelled) showToast("Failed to decode image preview", "error");
       });
     return () => {
       cancelled = true;
     };
-  }, [photo?.id, photo?.previewUrl]);
+  }, [photo?.id, photo?.previewUrl, rendererTier]);
 
   useEffect(() => {
     if (!photo || !engineRef.current) return;
     engineRef.current.render(
       photo.recipe,
       showBefore ? "before" : "off",
-      0.5,
-      false,
-      imgAspectRef.current,
-      false
+      imgAspectRef.current
     );
   }, [photo?.recipe, showBefore]);
 
@@ -353,7 +347,7 @@ export const DevelopPage: React.FC = () => {
       const aiUrl = URL.createObjectURL(aiBlob);
       const aiImg = await loadHtmlImage(aiUrl);
       engineRef.current?.uploadImage(aiImg, false);
-      engineRef.current?.render(photo.recipe, showBefore ? "before" : "off", 0.5, false, imgAspectRef.current, false);
+      engineRef.current?.render(photo.recipe, showBefore ? "before" : "off", imgAspectRef.current);
       showToast(`PC Hybrid AI applied: ${label}`, "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "PC AI Offload failed", "error");
@@ -416,7 +410,7 @@ export const DevelopPage: React.FC = () => {
           <div style={{ fontSize: 10, color: "var(--text-2)" }}>
             {photo.exifSummary
               ? `${photo.isRaw ? "RAW · " : ""}${photo.exifSummary}`
-              : `WebGL2 16-bit · ${photo.width}×${photo.height}`}
+              : `${rendererTier === "webgl2-pro" ? "WebGL2 16-bit" : rendererTier === "webgl2-mobile" ? "WebGL2 Mobile" : "Canvas 2D"} · ${photo.width}×${photo.height}`}
           </div>
         </div>
         <div style={{ display: "flex", gap: 5 }}>

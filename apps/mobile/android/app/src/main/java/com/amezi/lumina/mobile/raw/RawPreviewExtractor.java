@@ -57,13 +57,16 @@ public final class RawPreviewExtractor {
                     || marker == 0xDB || marker == 0xC4 || marker == 0xC0 || marker == 0xC2;
                 if (validHeader) {
                     int end = findJpegEnd(data, i + 2);
+                    if (end < 0) {
+                        end = findJpegEndFallback(data, i);
+                    }
                     if (end > i) {
                         int segLen = end - i;
                         if (segLen > bestLen) {
                             bestStart = i;
                             bestLen = segLen;
                         }
-                        i = end;
+                        i += 4;
                         continue;
                     }
                 }
@@ -121,6 +124,25 @@ public final class RawPreviewExtractor {
             int segLen = ((data[p] & 0xFF) << 8) | (data[p + 1] & 0xFF);
             if (segLen < 2 || p + segLen > len) return -1;
             p += segLen;
+        }
+        return -1;
+    }
+
+    private static int findJpegEndFallback(byte[] data, int start) {
+        int maxEnd = Math.min(data.length, start + 16 * 1024 * 1024);
+        int sosLimit = Math.min(maxEnd - 2, start + 131072);
+        int sosPos = -1;
+        for (int p = start + 2; p < sosLimit; p++) {
+            if ((data[p] & 0xFF) == 0xFF && (data[p + 1] & 0xFF) == 0xDA) {
+                sosPos = p + 2;
+                break;
+            }
+        }
+        if (sosPos < 0) return -1;
+        for (int p = sosPos; p < maxEnd - 1; p++) {
+            if ((data[p] & 0xFF) == 0xFF && (data[p + 1] & 0xFF) == 0xD9) {
+                return p + 2;
+            }
         }
         return -1;
     }

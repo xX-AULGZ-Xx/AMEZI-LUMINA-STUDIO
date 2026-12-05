@@ -1,17 +1,21 @@
 /**
- * Full-Resolution Offscreen WebGL2 Render & Android Gallery Export Service.
- * Renders the exact EditRecipe through the shared WebGLDevelopEngine at full image dimensions.
+ * Full-Resolution Offscreen Render & Android Gallery Export Service.
+ * Uses MobileDevelopRenderer (Desktop WebGL2 -> Lean Mobile GLES3 -> Canvas2D)
+ * so export works reliably on every Android GPU.
  */
 
 import { Capacitor } from "@capacitor/core";
 import { Directory, Filesystem } from "@capacitor/filesystem";
-import { WebGLDevelopEngine } from "@studio-engine/webglDevelop";
 import type { EditRecipe } from "@studio-types/studio";
+import { MobileDevelopRenderer } from "./mobileDevelopRenderer";
 
 export function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = "anonymous";
+    // Do NOT set crossOrigin on blob:/data: URLs (causes Android WebView decode failures)
+    if (/^https?:\/\//i.test(src) && !src.startsWith("http://localhost")) {
+      img.crossOrigin = "anonymous";
+    }
     img.onload = () => resolve(img);
     img.onerror = () => reject(new Error("Failed to decode image"));
     img.src = src;
@@ -33,17 +37,17 @@ export async function renderRecipeToJpegBlob(
   canvas.width = w;
   canvas.height = h;
 
-  const engine = new WebGLDevelopEngine(canvas);
+  const renderer = new MobileDevelopRenderer(canvas);
   try {
-    engine.uploadImage(img, true);
-    engine.render(recipe, "off", 0.5, false, w / h, false);
+    renderer.uploadImage(img, true);
+    renderer.render(recipe, "off", w / h);
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), "image/jpeg", quality)
     );
     if (!blob) throw new Error("Failed to encode edited JPEG");
     return blob;
   } finally {
-    engine.dispose();
+    renderer.dispose();
   }
 }
 
@@ -74,7 +78,6 @@ export async function saveJpegBlobToDevice(blob: Blob, fileName: string): Promis
     return saved.uri;
   }
 
-  // Browser fallback download
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

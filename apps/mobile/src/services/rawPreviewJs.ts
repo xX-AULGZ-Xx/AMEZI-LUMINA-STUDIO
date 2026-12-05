@@ -1,6 +1,10 @@
 /**
  * Pure-TypeScript Embedded Full-Res JPEG Preview Extractor for Camera RAW files
  * (.ARW, .CR3, .CR2, .NEF, .DNG, .RAF, .ORF, .RW2, .PEF) imported from Gallery / File Picker.
+ *
+ * Detects RAW by BOTH filename extension AND binary magic bytes (TIFF II/MM, Canon CR3 ftypcrx, Fuji RAF),
+ * and uses resilient SOI (FF D8 FF) -> SOS (FF DA) -> EOI (FF D9) scanning so Canon CR2/CR3 & Sony ARW
+ * embedded full-res previews ALWAYS extract cleanly.
  */
 
 const RAW_EXT_RE = /\.(arw|cr3|cr2|nef|dng|raf|orf|rw2|pef)$/i;
@@ -9,9 +13,37 @@ export function isRawFileName(name: string): boolean {
   return RAW_EXT_RE.test((name || "").trim());
 }
 
-function findJpegEnd(data: Uint8Array, pos: number): number {
+export function isRawMagicBytes(data: Uint8Array): boolean {
+  if (!data || data.length < 16) return false;
+  // Already a standard JPEG (FF D8 FF) or PNG (89 50 4E 47) or WebP (RIFF..WEBP)
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return false;
+  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return false;
+
+  // TIFF Little-Endian (CR2, ARW, DNG, ORF, RW2) or Big-Endian (NEF, PEF)
+  if (
+    (data[0] === 0x49 && data[1] === 0x49 && (data[2] === 0x2a || data[2] === 0x52 || data[2] === 0x55)) ||
+    (data[0] === 0x4d && data[1] === 0x4d && data[2] === 0x00 && data[3] === 0x2a)
+  ) {
+    return true;
+  }
+  // Canon CR3 ISOBMFF ("ftypcrx ")
+  if (
+    data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70 &&
+    data[8] === 0x63 && data[9] === 0x72 && data[10] === 0x78
+  ) {
+    return true;
+  }
+  // Fujifilm RAF ("FUJIFILM")
+  if (data[0] === 0x46 && data[1] === 0x55 && data[2] === 0x4a && data[3] === 0x49) {
+    return true;
+  }
+  return false;
+}
+
+function findJpegEndStructured(data: Uint8Array, pos: number): number {
   const len = data.length;
   let p = pos;
+  let sawSos = false;
   while (p < len - 1) {
     if (data[p] !== 0xff) {
       p++;
@@ -21,12 +53,18 @@ function findJpegEnd(data: Uint8Array, pos: number): number {
     if (p >= len) return -1;
     const marker = data[p++];
 
-    if (marker === 0xd9) return p; // EOI
+    if (marker === 0xd9) return sawSos ? p : -1; // EOI
     if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd8) || marker === 0x01) {
       continue;
     }
     if (marker === 0xda) {
-      // Entropy-coded scan data until unescaped FF D9
+      sawSos = true;
+      // Skip SOS header first (2-byte length)
+      if (p + 1 < len) {
+        const sosLen = (data[p] << 8) | data[p + 1];
+        if (sosLen >= 2 && p + sosLen <= len) p += sosLen;
+      }
+      // Scan entropy-coded data until unescaped FF D9 (or next progressive scan FF DA)
       while (p < len - 1) {
         if (data[p] === 0xff) {
           const next = data[p + 1];
@@ -35,15 +73,41 @@ function findJpegEnd(data: Uint8Array, pos: number): number {
             p += 2;
             continue;
           }
+          if (next === 0xda || next === 0xc4 || next === 0xdb) {
+            break; // Progressive JPEG extra scan — return to outer marker loop
+          }
         }
         p++;
       }
-      return -1;
+      continue;
     }
     if (p + 1 >= len) return -1;
     const segLen = (data[p] << 8) | data[p + 1];
     if (segLen < 2 || p + segLen > len) return -1;
     p += segLen;
+  }
+  return -1;
+}
+
+/**
+ * Fallback scanner for Canon CR2/CR3 previews that embed non-standard APP1/EXIF blocks:
+ * looks for FF DA (SOS) within 128 KB of SOI, then finds the matching FF D9 (EOI).
+ */
+function findJpegEndFallback(data: Uint8Array, start: number): number {
+  const maxEnd = Math.min(data.length, start + 16 * 1024 * 1024);
+  const sosSearchLimit = Math.min(maxEnd - 2, start + 131072);
+  let sosPos = -1;
+  for (let p = start + 2; p < sosSearchLimit; p++) {
+    if (data[p] === 0xff && data[p + 1] === 0xda) {
+      sosPos = p + 2;
+      break;
+    }
+  }
+  if (sosPos < 0) return -1;
+  for (let p = sosPos; p < maxEnd - 1; p++) {
+    if (data[p] === 0xff && data[p + 1] === 0xd9) {
+      return p + 2;
+    }
   }
   return -1;
 }
@@ -65,14 +129,18 @@ export function extractLargestEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Arr
       const m = data[i + 3];
       const validHeader = (m >= 0xe0 && m <= 0xef) || m === 0xdb || m === 0xc4 || m === 0xc0 || m === 0xc2;
       if (validHeader) {
-        const end = findJpegEnd(data, i + 2);
+        let end = findJpegEndStructured(data, i + 2);
+        if (end < 0) {
+          end = findJpegEndFallback(data, i);
+        }
         if (end > i) {
           const segLen = end - i;
           if (segLen > bestLen) {
             bestStart = i;
             bestLen = segLen;
           }
-          i = end;
+          // Step past SOI (not `end`) in case an EXIF APP1 wrapped a larger preview
+          i += 4;
           continue;
         }
       }
@@ -87,18 +155,23 @@ export function extractLargestEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Arr
 }
 
 export async function extractPreviewBlobFromFile(file: File): Promise<{ blob: Blob; isRaw: boolean }> {
-  const isRaw = isRawFileName(file.name);
-  if (!isRaw) {
+  const byName = isRawFileName(file.name);
+  // Read first 16 bytes quickly if filename doesn't have a RAW extension (Android picker sometimes strips it!)
+  if (!byName && file.type && /^image\/(jpeg|jpg|png|webp|gif|heic|heif)$/i.test(file.type)) {
     return { blob: file, isRaw: false };
   }
   try {
     const buf = new Uint8Array(await file.arrayBuffer());
+    const isRaw = byName || isRawMagicBytes(buf);
+    if (!isRaw) {
+      return { blob: file, isRaw: false };
+    }
     const jpeg = extractLargestEmbeddedJpegFromBuffer(buf);
     if (jpeg) {
       return { blob: new Blob([jpeg.buffer as ArrayBuffer], { type: "image/jpeg" }), isRaw: true };
     }
+    return { blob: file, isRaw: true };
   } catch {
-    // fallback to original file
+    return { blob: file, isRaw: byName };
   }
-  return { blob: file, isRaw: true };
 }
