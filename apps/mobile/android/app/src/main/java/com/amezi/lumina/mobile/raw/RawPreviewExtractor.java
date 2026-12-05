@@ -2,7 +2,9 @@ package com.amezi.lumina.mobile.raw;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
+import android.os.Build;
 
 import androidx.exifinterface.media.ExifInterface;
 
@@ -12,25 +14,69 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * Fast Pure-Java Embedded JPEG Preview & EXIF Extractor for Camera RAW files
- * (.ARW, .CR3, .CR2, .NEF, .DNG, .RAF, .ORF, .RW2).
- * Scans SOI (FF D8 FF) .. EOI (FF D9) blocks and extracts the largest valid embedded JPEG preview.
+ * Pro Structured RAW Preview & EXIF Extractor for Android Mobile:
+ *  1. Zero-RAM RandomAccessFile header parser (TIFF IFD0/SubIFD, Nikon MakerNote PreviewIFD,
+ *     Canon CR3 ISOBMFF PRVW/THMB, Fujifilm RAF header offset) — reads only ~64KB headers + exact preview slice.
+ *  2. Resilient SOI (FF D8 FF) -> SOF0/SOF2 -> EOI (FF D9) byte-scanner fallback.
+ *  3. Android Native ImageDecoder (API 28+) real RAW decode fallback when embedded preview is missing
+ *     or smaller than minEmbeddedEdge (default 1200px), capped at maxPreviewEdge (default 2560px).
+ *  4. Automatic EXIF Orientation upright rotation so portrait .NEF/.CR2/.ARW/.JPG always render upright.
  */
 public final class RawPreviewExtractor {
+    public static final int DEFAULT_MAX_PREVIEW_EDGE = 2560;
+    public static final int DEFAULT_MIN_EMBEDDED_EDGE = 1200;
+
+    public static final class ExtractOptions {
+        public final String decodeMode; // "auto" | "embedded_only" | "image_decoder"
+        public final int maxPreviewEdge;
+        public final int minEmbeddedEdge;
+        public final boolean autoRotateExif;
+
+        public ExtractOptions(String decodeMode, int maxPreviewEdge, int minEmbeddedEdge, boolean autoRotateExif) {
+            this.decodeMode = decodeMode != null ? decodeMode : "auto";
+            this.maxPreviewEdge = Math.max(800, Math.min(4096, maxPreviewEdge > 0 ? maxPreviewEdge : DEFAULT_MAX_PREVIEW_EDGE));
+            this.minEmbeddedEdge = Math.max(320, Math.min(2400, minEmbeddedEdge > 0 ? minEmbeddedEdge : DEFAULT_MIN_EMBEDDED_EDGE));
+            this.autoRotateExif = autoRotateExif;
+        }
+
+        public static ExtractOptions defaults() {
+            return new ExtractOptions("auto", DEFAULT_MAX_PREVIEW_EDGE, DEFAULT_MIN_EMBEDDED_EDGE, true);
+        }
+    }
+
     public static final class RawInfo {
         public final File previewFile;
         public final boolean isRaw;
         public final String cameraModel;
         public final String exifSummary;
+        public final String previewSource; // "embedded" | "image_decoder" | "original"
 
         public RawInfo(File previewFile, boolean isRaw, String cameraModel, String exifSummary) {
+            this(previewFile, isRaw, cameraModel, exifSummary, isRaw ? "embedded" : "original");
+        }
+
+        public RawInfo(File previewFile, boolean isRaw, String cameraModel, String exifSummary, String previewSource) {
             this.previewFile = previewFile;
             this.isRaw = isRaw;
             this.cameraModel = cameraModel;
             this.exifSummary = exifSummary;
+            this.previewSource = previewSource != null ? previewSource : "original";
+        }
+    }
+
+    private static final class JpegSlice {
+        final long offset;
+        final int length;
+
+        JpegSlice(long offset, int length) {
+            this.offset = offset;
+            this.length = length;
         }
     }
 
@@ -40,6 +86,379 @@ public final class RawPreviewExtractor {
         return lower.endsWith(".arw") || lower.endsWith(".cr3") || lower.endsWith(".cr2")
             || lower.endsWith(".nef") || lower.endsWith(".dng") || lower.endsWith(".raf")
             || lower.endsWith(".orf") || lower.endsWith(".rw2") || lower.endsWith(".pef");
+    }
+
+    /**
+     * Structured zero-RAM RandomAccessFile extractor:
+     * parses TIFF IFD0/SubIFDs, Nikon MakerNote PreviewIFD, Canon CR3 ISOBMFF PRVW, and Fujifilm RAF offset
+     * without loading the entire 50MB RAW file into JVM memory.
+     */
+    public static byte[] extractStructuredEmbeddedJpeg(File file) {
+        if (file == null || !file.exists() || file.length() < 512) return null;
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long fileLen = raf.length();
+            byte[] head = new byte[(int) Math.min(fileLen, 64)];
+            raf.readFully(head);
+
+            // 1. Fujifilm .RAF ("FUJIFILM"): Big-Endian JPEG offset @ 0x54, length @ 0x58
+            if (head.length >= 16 && head[0] == 'F' && head[1] == 'U' && head[2] == 'J' && head[3] == 'I' && fileLen >= 0x60) {
+                raf.seek(0x54);
+                long off = raf.readInt() & 0xFFFFFFFFL;
+                int len = raf.readInt();
+                byte[] jpg = readValidatedJpegSlice(raf, fileLen, off, len);
+                if (jpg != null) return jpg;
+            }
+
+            // 2. Canon .CR3 ISOBMFF ("ftypcrx")
+            if (head.length >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
+                && head[8] == 'c' && head[9] == 'r' && head[10] == 'x') {
+                JpegSlice bestCr3 = findCr3PreviewSlice(raf, 0, fileLen, 0);
+                if (bestCr3 != null) {
+                    byte[] jpg = readValidatedJpegSlice(raf, fileLen, bestCr3.offset, bestCr3.length);
+                    if (jpg != null) return jpg;
+                }
+            }
+
+            // 3. TIFF-based RAW (.NEF, .CR2, .ARW, .DNG, .ORF, .RW2, .PEF)
+            boolean le = head[0] == 'I' && head[1] == 'I';
+            boolean be = head[0] == 'M' && head[1] == 'M';
+            if (le || be) {
+                List<JpegSlice> candidates = new ArrayList<>();
+                collectTiffJpegSlices(raf, fileLen, 0, le, candidates);
+                // Sort largest first and pick first valid displayable RGB JPEG
+                candidates.sort((a, b) -> Integer.compare(b.length, a.length));
+                for (JpegSlice s : candidates) {
+                    byte[] jpg = readValidatedJpegSlice(raf, fileLen, s.offset, s.length);
+                    if (jpg != null) return jpg;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * In-memory structured extractor (convenient for unit tests & byte arrays).
+     */
+    public static byte[] extractStructuredEmbeddedJpegFromBytes(byte[] data) {
+        if (data == null || data.length < 64) return null;
+        // 1. Fujifilm RAF
+        if (data[0] == 'F' && data[1] == 'U' && data[2] == 'J' && data[3] == 'I' && data.length >= 0x60) {
+            int off = readI32(data, 0x54, false);
+            int len = readI32(data, 0x58, false);
+            if (off > 0 && len >= 2048 && off + len <= data.length
+                && isDisplayableRgbJpeg(data, off, off + len)) {
+                byte[] out = new byte[len];
+                System.arraycopy(data, off, out, 0, len);
+                return out;
+            }
+        }
+        // 2. TIFF IFD0 / SubIFD
+        boolean le = data[0] == 'I' && data[1] == 'I';
+        boolean be = data[0] == 'M' && data[1] == 'M';
+        if (le || be) {
+            int ifd0 = readI32(data, 4, le);
+            List<JpegSlice> candidates = new ArrayList<>();
+            collectTiffSlicesInMemory(data, 0, ifd0, le, candidates, 0);
+            candidates.sort((a, b) -> Integer.compare(b.length, a.length));
+            for (JpegSlice s : candidates) {
+                int off = (int) s.offset;
+                int len = s.length;
+                if (off >= 0 && len >= 2048 && off + len <= data.length
+                    && (data[off] & 0xFF) == 0xFF && (data[off + 1] & 0xFF) == 0xD8
+                    && isDisplayableRgbJpeg(data, off, off + len)) {
+                    byte[] out = new byte[len];
+                    System.arraycopy(data, off, out, 0, len);
+                    return out;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void collectTiffSlicesInMemory(
+        byte[] data,
+        int tiffBase,
+        int ifdRel,
+        boolean le,
+        List<JpegSlice> out,
+        int depth
+    ) {
+        if (depth > 4) return;
+        int pos = tiffBase + ifdRel;
+        if (pos < tiffBase + 8 || pos + 2 > data.length) return;
+        int count = readU16(data, pos, le);
+        if (count <= 0 || count > 256) return;
+
+        int jpgOff = -1;
+        int jpgLen = -1;
+        int stripOff = -1;
+        int stripLen = -1;
+        List<Integer> subIfds = new ArrayList<>();
+
+        for (int i = 0; i < count; i++) {
+            int e = pos + 2 + i * 12;
+            if (e + 12 > data.length) break;
+            int tag = readU16(data, e, le);
+            int valCount = readI32(data, e + 4, le);
+            int val = readI32(data, e + 8, le);
+
+            if (tag == 0x0201) jpgOff = val;
+            else if (tag == 0x0202) jpgLen = val;
+            else if (tag == 0x0111 && valCount == 1) stripOff = val;
+            else if (tag == 0x0117 && valCount == 1) stripLen = val;
+            else if (tag == 0x014A) { // SubIFDs
+                if (valCount == 1) {
+                    subIfds.add(val);
+                } else if (valCount > 1 && valCount <= 16) {
+                    int arrPos = tiffBase + val;
+                    for (int k = 0; k < valCount && arrPos + (k + 1) * 4 <= data.length; k++) {
+                        subIfds.add(readI32(data, arrPos + k * 4, le));
+                    }
+                }
+            }
+        }
+
+        if (jpgOff > 0 && jpgLen >= 2048) {
+            out.add(new JpegSlice(tiffBase + (long) jpgOff, jpgLen));
+        }
+        if (stripOff > 0 && stripLen >= 2048) {
+            out.add(new JpegSlice(tiffBase + (long) stripOff, stripLen));
+        }
+        for (int sub : subIfds) {
+            collectTiffSlicesInMemory(data, tiffBase, sub, le, out, depth + 1);
+        }
+        int nextPtrPos = pos + 2 + count * 12;
+        if (nextPtrPos + 4 <= data.length) {
+            int nextIfd = readI32(data, nextPtrPos, le);
+            if (nextIfd > 0 && nextIfd != ifdRel) {
+                collectTiffSlicesInMemory(data, tiffBase, nextIfd, le, out, depth + 1);
+            }
+        }
+    }
+
+    private static void collectTiffJpegSlices(
+        RandomAccessFile raf,
+        long fileLen,
+        long tiffBase,
+        boolean le,
+        List<JpegSlice> out
+    ) throws IOException {
+        if (tiffBase + 8 > fileLen) return;
+        raf.seek(tiffBase + 4);
+        long ifd0 = readU32Raf(raf, le);
+        walkTiffIfdRaf(raf, fileLen, tiffBase, ifd0, le, out, 0);
+    }
+
+    private static void walkTiffIfdRaf(
+        RandomAccessFile raf,
+        long fileLen,
+        long tiffBase,
+        long ifdRel,
+        boolean le,
+        List<JpegSlice> out,
+        int depth
+    ) throws IOException {
+        if (depth > 4) return;
+        long pos = tiffBase + ifdRel;
+        if (pos < tiffBase + 8 || pos + 2 > fileLen) return;
+
+        raf.seek(pos);
+        int count = readU16Raf(raf, le);
+        if (count <= 0 || count > 256) return;
+
+        int entriesBytes = count * 12;
+        if (pos + 2 + entriesBytes > fileLen) return;
+        byte[] buf = new byte[entriesBytes];
+        raf.readFully(buf);
+
+        long nextIfd = 0;
+        if (pos + 2 + entriesBytes + 4 <= fileLen) {
+            nextIfd = readU32Raf(raf, le);
+        }
+
+        long jpgOff = -1;
+        int jpgLen = -1;
+        long stripOff = -1;
+        int stripLen = -1;
+        List<Long> subIfds = new ArrayList<>();
+        long exifIfd = -1;
+
+        for (int i = 0; i < count; i++) {
+            int e = i * 12;
+            int tag = readU16(buf, e, le);
+            int valCount = readI32(buf, e + 4, le);
+            long valU32 = readI32(buf, e + 8, le) & 0xFFFFFFFFL;
+
+            if (tag == 0x0201) jpgOff = valU32;
+            else if (tag == 0x0202) jpgLen = (int) Math.min(Integer.MAX_VALUE, valU32);
+            else if (tag == 0x0111 && valCount == 1) stripOff = valU32;
+            else if (tag == 0x0117 && valCount == 1) stripLen = (int) Math.min(Integer.MAX_VALUE, valU32);
+            else if (tag == 0x8769) exifIfd = valU32;
+            else if (tag == 0x014A) { // SubIFDs (Nikon NEF / DNG / ARW)
+                if (valCount == 1) {
+                    subIfds.add(valU32);
+                } else if (valCount > 1 && valCount <= 16) {
+                    long arrPos = tiffBase + valU32;
+                    if (arrPos + valCount * 4L <= fileLen) {
+                        raf.seek(arrPos);
+                        for (int k = 0; k < valCount; k++) {
+                            subIfds.add(readU32Raf(raf, le));
+                        }
+                    }
+                }
+            } else if (tag == 0x927C && valCount > 18) { // MakerNote (check Nikon Type 3 header -> PreviewIFD 0x0011)
+                long mnPos = tiffBase + valU32;
+                if (mnPos + 18 <= fileLen) {
+                    raf.seek(mnPos);
+                    byte[] mnHead = new byte[18];
+                    raf.readFully(mnHead);
+                    if (mnHead[0] == 'N' && mnHead[1] == 'i' && mnHead[2] == 'k' && mnHead[3] == 'o' && mnHead[4] == 'n') {
+                        boolean mnLe = mnHead[10] == 'I' && mnHead[11] == 'I';
+                        boolean mnBe = mnHead[10] == 'M' && mnHead[11] == 'M';
+                        if (mnLe || mnBe) {
+                            long mnTiffBase = mnPos + 10;
+                            long mnIfd0 = readI32(mnHead, 14, mnLe) & 0xFFFFFFFFL;
+                            walkNikonMakerNoteRaf(raf, fileLen, mnTiffBase, mnIfd0, mnLe, out);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (jpgOff > 0 && jpgLen >= 2048) {
+            out.add(new JpegSlice(tiffBase + jpgOff, jpgLen));
+        }
+        if (stripOff > 0 && stripLen >= 2048) {
+            out.add(new JpegSlice(tiffBase + stripOff, stripLen));
+        }
+        for (long sub : subIfds) {
+            walkTiffIfdRaf(raf, fileLen, tiffBase, sub, le, out, depth + 1);
+        }
+        if (exifIfd > 0 && depth < 2) {
+            walkTiffIfdRaf(raf, fileLen, tiffBase, exifIfd, le, out, depth + 1);
+        }
+        if (nextIfd > 0 && nextIfd != ifdRel) {
+            walkTiffIfdRaf(raf, fileLen, tiffBase, nextIfd, le, out, depth + 1);
+        }
+    }
+
+    private static void walkNikonMakerNoteRaf(
+        RandomAccessFile raf,
+        long fileLen,
+        long mnTiffBase,
+        long mnIfdRel,
+        boolean mnLe,
+        List<JpegSlice> out
+    ) throws IOException {
+        long pos = mnTiffBase + mnIfdRel;
+        if (pos < mnTiffBase + 8 || pos + 2 > fileLen) return;
+        raf.seek(pos);
+        int count = readU16Raf(raf, mnLe);
+        if (count <= 0 || count > 256 || pos + 2 + count * 12L > fileLen) return;
+        byte[] buf = new byte[count * 12];
+        raf.readFully(buf);
+        for (int i = 0; i < count; i++) {
+            int tag = readU16(buf, i * 12, mnLe);
+            if (tag == 0x0011) { // Nikon PreviewIFD
+                long previewIfd = readI32(buf, i * 12 + 8, mnLe) & 0xFFFFFFFFL;
+                walkTiffIfdRaf(raf, fileLen, mnTiffBase, previewIfd, mnLe, out, 2);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Walks Canon .CR3 ISOBMFF boxes to locate the full-res PRVW (or THMB) JPEG preview directly.
+     */
+    private static JpegSlice findCr3PreviewSlice(RandomAccessFile raf, long start, long end, int depth) throws IOException {
+        if (depth > 4) return null;
+        JpegSlice best = null;
+        long pos = start;
+        byte[] hdr = new byte[16];
+        while (pos + 8 <= end) {
+            raf.seek(pos);
+            int read = raf.read(hdr, 0, 8);
+            if (read < 8) break;
+            long size = readI32(hdr, 0, false) & 0xFFFFFFFFL;
+            String type = new String(hdr, 4, 4);
+            long hdrLen = 8;
+            if (size == 1 && pos + 16 <= end) {
+                raf.readFully(hdr, 8, 8);
+                size = ((readI32(hdr, 8, false) & 0xFFFFFFFFL) << 32) | (readI32(hdr, 12, false) & 0xFFFFFFFFL);
+                hdrLen = 16;
+            } else if (size == 0) {
+                size = end - pos;
+            }
+            if (size < hdrLen || pos + size > end) break;
+
+            long payloadStart = pos + hdrLen;
+            long payloadEnd = pos + size;
+
+            if ("moov".equals(type) || "trak".equals(type) || "mdia".equals(type)) {
+                JpegSlice sub = findCr3PreviewSlice(raf, payloadStart, payloadEnd, depth + 1);
+                if (sub != null && (best == null || sub.length > best.length)) best = sub;
+            } else if ("uuid".equals(type) && payloadStart + 16 < payloadEnd) {
+                // Canon CR3 uuid box contains child boxes (PRVW, THMB, CMT1..4) after 16-byte UUID
+                JpegSlice sub = findCr3PreviewSlice(raf, payloadStart + 16, payloadEnd, depth + 1);
+                if (sub != null && (best == null || sub.length > best.length)) best = sub;
+            } else if ("PRVW".equals(type) && payloadStart + 16 < payloadEnd) {
+                // PRVW box: 16-byte header (flags/w/h/jpegSize) followed by raw JPEG bytes
+                raf.seek(payloadStart + 12);
+                int jpgSize = raf.readInt();
+                long jpgOff = payloadStart + 16;
+                if (jpgSize >= 2048 && jpgOff + jpgSize <= payloadEnd) {
+                    JpegSlice cand = new JpegSlice(jpgOff, jpgSize);
+                    if (best == null || cand.length > best.length) best = cand;
+                }
+            }
+            pos += size;
+        }
+        return best;
+    }
+
+    private static byte[] readValidatedJpegSlice(RandomAccessFile raf, long fileLen, long offset, int length) throws IOException {
+        if (offset < 0 || length < 2048 || length > 24 * 1024 * 1024 || offset + length > fileLen) {
+            return null;
+        }
+        byte[] slice = new byte[length];
+        raf.seek(offset);
+        raf.readFully(slice);
+        if ((slice[0] & 0xFF) != 0xFF || (slice[1] & 0xFF) != 0xD8) {
+            return null;
+        }
+        if (!isDisplayableRgbJpeg(slice, 0, slice.length)) {
+            return null;
+        }
+        return slice;
+    }
+
+    private static int readU16(byte[] b, int off, boolean le) {
+        return le
+            ? (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8)
+            : ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    private static int readI32(byte[] b, int off, boolean le) {
+        return le
+            ? (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8) | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24)
+            : ((b[off] & 0xFF) << 24) | ((b[off + 1] & 0xFF) << 16) | ((b[off + 2] & 0xFF) << 8) | (b[off + 3] & 0xFF);
+    }
+
+    private static int readU16Raf(RandomAccessFile raf, boolean le) throws IOException {
+        int b0 = raf.readUnsignedByte();
+        int b1 = raf.readUnsignedByte();
+        return le ? (b0 | (b1 << 8)) : ((b0 << 8) | b1);
+    }
+
+    private static long readU32Raf(RandomAccessFile raf, boolean le) throws IOException {
+        long b0 = raf.readUnsignedByte();
+        long b1 = raf.readUnsignedByte();
+        long b2 = raf.readUnsignedByte();
+        long b3 = raf.readUnsignedByte();
+        return le
+            ? (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+            : ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
     }
 
     /**
@@ -57,7 +476,6 @@ public final class RawPreviewExtractor {
         while (i < len - 4) {
             if ((data[i] & 0xFF) == 0xFF && (data[i + 1] & 0xFF) == 0xD8 && (data[i + 2] & 0xFF) == 0xFF) {
                 int marker = data[i + 3] & 0xFF;
-                // Valid JPEG starts with APP0..APP15 (E0..EF) or DQT (DB) or DHT (C4) or SOF (C0..C2)
                 boolean validHeader = (marker >= 0xE0 && marker <= 0xEF)
                     || marker == 0xDB || marker == 0xC4 || marker == 0xC0 || marker == 0xC2;
                 if (validHeader) {
@@ -89,7 +507,6 @@ public final class RawPreviewExtractor {
 
     private static int findJpegEnd(byte[] data, int pos) {
         int len = data.length;
-        // Walk JPEG segments cleanly when possible, then scan entropy-coded stream for FF D9
         int p = pos;
         while (p < len - 1) {
             if ((data[p] & 0xFF) != 0xFF) {
@@ -102,13 +519,12 @@ public final class RawPreviewExtractor {
             p++;
 
             if (marker == 0xD9) {
-                return p; // Found EOI
+                return p;
             }
             if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD8) || marker == 0x01) {
                 continue;
             }
             if (marker == 0xDA) {
-                // Start of Scan: scan entropy data until unescaped FF D9
                 while (p < len - 1) {
                     if ((data[p] & 0xFF) == 0xFF) {
                         int next = data[p + 1] & 0xFF;
@@ -124,7 +540,6 @@ public final class RawPreviewExtractor {
                 }
                 return -1;
             }
-            // Marker with 2-byte big-endian length
             if (p + 1 >= len) return -1;
             int segLen = ((data[p] & 0xFF) << 8) | (data[p + 1] & 0xFF);
             if (segLen < 2 || p + segLen > len) return -1;
@@ -133,12 +548,6 @@ public final class RawPreviewExtractor {
         return -1;
     }
 
-    /**
-     * Walks JPEG marker segments properly (skipping APP1/EXIF/MakerNote/DQT/DHT payloads by segLen)
-     * so random 0xFF 0xC3 bytes inside Canon MakerNotes never cause false rejection.
-     * Accepts only standard displayable RGB JPEGs (SOF0 0xC0 / SOF1 0xC1 / SOF2 0xC2)
-     * and rejects Canon CR2 / DNG Lossless JPEG RAW sensor strips (SOF3 0xC3).
-     */
     private static boolean isDisplayableRgbJpeg(byte[] data, int start, int end) {
         int p = start + 2;
         while (p < end - 1) {
@@ -154,10 +563,10 @@ public final class RawPreviewExtractor {
                 return false; // Lossless JPEG = RAW Bayer sensor data!
             }
             if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
-                return true; // Confirmed Baseline / Progressive RGB JPEG!
+                return true;
             }
             if (m == 0xDA || m == 0xD9) {
-                return false; // Reached SOS/EOI without seeing SOF0/SOF2
+                return false;
             }
             if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) {
                 continue;
@@ -190,8 +599,14 @@ public final class RawPreviewExtractor {
     }
 
     public static RawInfo extractPreviewAndExif(File srcFile, File previewCacheDir) {
+        return extractPreviewAndExif(srcFile, previewCacheDir, ExtractOptions.defaults());
+    }
+
+    public static RawInfo extractPreviewAndExif(File srcFile, File previewCacheDir, ExtractOptions opts) {
+        ExtractOptions cfg = opts != null ? opts : ExtractOptions.defaults();
         boolean isRaw = isRawFileName(srcFile.getName());
         File previewFile = srcFile;
+        String previewSource = "original";
 
         String model = "";
         String summary = "";
@@ -236,28 +651,69 @@ public final class RawPreviewExtractor {
                     //noinspection ResultOfMethodCallIgnored
                     previewCacheDir.mkdirs();
                 }
-                byte[] allBytes = readUpToBytes(srcFile, 64 * 1024 * 1024);
-                byte[] jpegBytes = extractLargestEmbeddedJpeg(allBytes);
+                String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
+                File outFile = new File(previewCacheDir, base + "_preview.jpg");
+
+                boolean wantImageDecoderFirst = "image_decoder".equals(cfg.decodeMode);
+                boolean allowImageDecoderFallback = !"embedded_only".equals(cfg.decodeMode);
+
+                // Path A: User explicitly requested ImageDecoder first
+                if (wantImageDecoderFirst && decodeRawWithImageDecoder(srcFile, outFile, cfg.maxPreviewEdge)) {
+                    previewFile = outFile;
+                    previewSource = "image_decoder";
+                    return new RawInfo(previewFile, true, model, summary, previewSource);
+                }
+
+                // Path B: Zero-RAM Structured Extractor first, then byte-scanner fallback
+                byte[] jpegBytes = extractStructuredEmbeddedJpeg(srcFile);
+                if (jpegBytes == null) {
+                    byte[] allBytes = readUpToBytes(srcFile, 48 * 1024 * 1024);
+                    jpegBytes = extractLargestEmbeddedJpeg(allBytes);
+                }
+
+                int embeddedMaxEdge = 0;
                 if (jpegBytes != null) {
-                    String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
-                    File outFile = new File(previewCacheDir, base + "_preview.jpg");
-                    int effectiveOri = srcOrientation;
-                    if (effectiveOri <= ExifInterface.ORIENTATION_NORMAL) {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, bounds);
+                    embeddedMaxEdge = Math.max(bounds.outWidth, bounds.outHeight);
+                }
+
+                // Path C: Auto-upgrade via Android ImageDecoder when missing OR too small (< minEmbeddedEdge)
+                if (allowImageDecoderFallback && (jpegBytes == null || embeddedMaxEdge < cfg.minEmbeddedEdge)) {
+                    if (decodeRawWithImageDecoder(srcFile, outFile, cfg.maxPreviewEdge)) {
+                        previewFile = outFile;
+                        previewSource = "image_decoder";
+                        return new RawInfo(previewFile, true, model, summary, previewSource);
+                    }
+                }
+
+                // Path D: Use Embedded Preview (upright rotated + capped at maxPreviewEdge)
+                if (jpegBytes != null) {
+                    int effectiveOri = cfg.autoRotateExif ? srcOrientation : ExifInterface.ORIENTATION_NORMAL;
+                    if (cfg.autoRotateExif && effectiveOri <= ExifInterface.ORIENTATION_NORMAL) {
                         effectiveOri = readJpegOrientation(jpegBytes);
                     }
-                    if (!writeUprightPreviewJpeg(jpegBytes, effectiveOri, outFile)) {
+                    boolean needsResize = embeddedMaxEdge > cfg.maxPreviewEdge;
+                    if (effectiveOri > ExifInterface.ORIENTATION_NORMAL || needsResize) {
+                        if (!writeUprightPreviewJpeg(jpegBytes, effectiveOri, cfg.maxPreviewEdge, outFile)) {
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                fos.write(jpegBytes);
+                                fos.flush();
+                            }
+                        }
+                    } else {
                         try (FileOutputStream fos = new FileOutputStream(outFile)) {
                             fos.write(jpegBytes);
                             fos.flush();
                         }
                     }
                     previewFile = outFile;
+                    previewSource = "embedded";
                 }
             } catch (Exception ignored) {
             }
-        } else if (srcOrientation > ExifInterface.ORIENTATION_NORMAL) {
-            // Standard tethered portrait JPEG: write an upright preview copy so WebView + WebGL2
-            // display portrait photos upright 100% consistently while keeping srcFile untouched.
+        } else if (cfg.autoRotateExif && srcOrientation > ExifInterface.ORIENTATION_NORMAL) {
             try {
                 if (!previewCacheDir.exists()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -266,14 +722,48 @@ public final class RawPreviewExtractor {
                 byte[] jpegBytes = readUpToBytes(srcFile, 32 * 1024 * 1024);
                 String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
                 File outFile = new File(previewCacheDir, base + "_upright.jpg");
-                if (writeUprightPreviewJpeg(jpegBytes, srcOrientation, outFile)) {
+                if (writeUprightPreviewJpeg(jpegBytes, srcOrientation, cfg.maxPreviewEdge, outFile)) {
                     previewFile = outFile;
                 }
             } catch (Exception ignored) {
             }
         }
 
-        return new RawInfo(previewFile, isRaw, model, summary);
+        return new RawInfo(previewFile, isRaw, model, summary, previewSource);
+    }
+
+    /**
+     * Android API 28+ Native ImageDecoder RAW fallback (decodes DNG/NEF/CR2/ARW sensor data directly).
+     */
+    private static boolean decodeRawWithImageDecoder(File srcFile, File outFile, int maxEdge) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false;
+        Bitmap bmp = null;
+        try {
+            ImageDecoder.Source source = ImageDecoder.createSource(srcFile);
+            bmp = ImageDecoder.decodeBitmap(source, (decoder, info, s) -> {
+                int w = info.getSize().getWidth();
+                int h = info.getSize().getHeight();
+                int longest = Math.max(w, h);
+                if (longest > maxEdge && longest > 0) {
+                    float scale = (float) maxEdge / (float) longest;
+                    decoder.setTargetSize(
+                        Math.max(1, Math.round(w * scale)),
+                        Math.max(1, Math.round(h * scale))
+                    );
+                }
+                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+            });
+            if (bmp == null) return false;
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                bmp.compress(Bitmap.CompressFormat.JPEG, 94, fos);
+                fos.flush();
+            }
+            return outFile.exists() && outFile.length() > 0;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (bmp != null) bmp.recycle();
+        }
     }
 
     private static int readJpegOrientation(byte[] jpegBytes) {
@@ -288,20 +778,16 @@ public final class RawPreviewExtractor {
         }
     }
 
-    private static boolean writeUprightPreviewJpeg(byte[] jpegBytes, int orientation, File outFile) {
-        if (orientation <= ExifInterface.ORIENTATION_NORMAL) {
-            return false;
-        }
+    private static boolean writeUprightPreviewJpeg(byte[] jpegBytes, int orientation, int maxEdge, File outFile) {
         Bitmap src = null;
-        Bitmap rotated = null;
+        Bitmap transformed = null;
         try {
-            // Check bounds first to avoid OOM on 45MP+ previews
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, bounds);
             int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
             int sample = 1;
-            while (maxDim / sample > 3200) {
+            while (maxDim / sample > maxEdge * 2) {
                 sample *= 2;
             }
 
@@ -311,45 +797,51 @@ public final class RawPreviewExtractor {
             if (src == null) return false;
 
             Matrix matrix = new Matrix();
+            int curMax = Math.max(src.getWidth(), src.getHeight());
+            float scale = curMax > maxEdge ? ((float) maxEdge / (float) curMax) : 1.0f;
+            if (scale < 1.0f) {
+                matrix.postScale(scale, scale);
+            }
+
             switch (orientation) {
                 case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
-                    matrix.setScale(-1f, 1f);
+                    matrix.postScale(-1f, 1f);
                     break;
                 case ExifInterface.ORIENTATION_ROTATE_180:
-                    matrix.setRotate(180f);
+                    matrix.postRotate(180f);
                     break;
                 case ExifInterface.ORIENTATION_FLIP_VERTICAL:
-                    matrix.setRotate(180f);
+                    matrix.postRotate(180f);
                     matrix.postScale(-1f, 1f);
                     break;
                 case ExifInterface.ORIENTATION_TRANSPOSE:
-                    matrix.setRotate(90f);
+                    matrix.postRotate(90f);
                     matrix.postScale(-1f, 1f);
                     break;
                 case ExifInterface.ORIENTATION_ROTATE_90:
-                    matrix.setRotate(90f);
+                    matrix.postRotate(90f);
                     break;
                 case ExifInterface.ORIENTATION_TRANSVERSE:
-                    matrix.setRotate(-90f);
+                    matrix.postRotate(-90f);
                     matrix.postScale(-1f, 1f);
                     break;
                 case ExifInterface.ORIENTATION_ROTATE_270:
-                    matrix.setRotate(270f);
+                    matrix.postRotate(270f);
                     break;
                 default:
-                    return false;
+                    break;
             }
 
-            rotated = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), matrix, true);
+            transformed = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), matrix, true);
             try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                rotated.compress(Bitmap.CompressFormat.JPEG, 94, fos);
+                transformed.compress(Bitmap.CompressFormat.JPEG, 94, fos);
                 fos.flush();
             }
             return outFile.exists() && outFile.length() > 0;
         } catch (Throwable ignored) {
             return false;
         } finally {
-            if (rotated != null && rotated != src) rotated.recycle();
+            if (transformed != null && transformed != src) transformed.recycle();
             if (src != null) src.recycle();
         }
     }

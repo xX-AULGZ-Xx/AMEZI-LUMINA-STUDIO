@@ -12,25 +12,33 @@ import {
   savePersistedPhoto,
   updatePersistedPhotoMeta,
 } from "../services/libraryDb";
+import { demosaicRawOnPc } from "../services/pcHybridClient";
 import { extractPreviewBlobFromFile } from "../services/rawPreviewJs";
 import { parseXmpPreset } from "../services/xmpParser";
 import type {
+  DisplaySettings,
   ExportSettings,
   ImmichSettings,
   MobilePhoto,
   MobilePreset,
   MobileTab,
   PcHybridSettings,
+  RawEngineSettings,
   TetherSettings,
 } from "../types/mobile";
 
 const STORAGE_KEY = "amezi_lumina_mobile_settings_v1";
+
+/** In-memory reference to original Gallery RAW File objects for PC Hybrid 16-bit Demosaic */
+const rawFilesMap = new Map<string, File>();
 
 interface PersistedConfig {
   immich?: Partial<ImmichSettings>;
   pcHybrid?: Partial<PcHybridSettings>;
   tether?: Partial<TetherSettings>;
   exportSettings?: Partial<ExportSettings>;
+  rawEngine?: Partial<RawEngineSettings>;
+  display?: Partial<DisplaySettings>;
   syncedPresets?: MobilePreset[];
   userPresets?: MobilePreset[];
 }
@@ -71,11 +79,13 @@ const DEFAULT_PC: PcHybridSettings = {
   serverUrl: "",
   pin: "",
   connected: false,
+  autoDecodeRawViaPc: false,
   ...(saved.pcHybrid ?? {}),
 };
 
 const DEFAULT_TETHER: TetherSettings = {
   channel: "wifi_ftp",
+  fileFilter: "all",
   autoPresetId: "",
   autoUploadImmich: false,
   ftpPort: 2121,
@@ -86,6 +96,21 @@ const DEFAULT_TETHER: TetherSettings = {
   statusDetail: "Idle",
   ...(saved.tether ?? {}),
   active: false,
+};
+
+const DEFAULT_RAW_ENGINE: RawEngineSettings = {
+  decodeMode: "auto",
+  previewMaxEdge: 2560,
+  minEmbeddedEdge: 1200,
+  autoRotateExif: true,
+  ...(saved.rawEngine ?? {}),
+};
+
+const DEFAULT_DISPLAY: DisplaySettings = {
+  libraryFit: "contain",
+  libraryColumns: 3,
+  showRawSourceBadge: true,
+  ...(saved.display ?? {}),
 };
 
 const DEFAULT_EXPORT: ExportSettings = {
@@ -140,6 +165,8 @@ interface MobileStoreState {
   pcHybrid: PcHybridSettings;
   tether: TetherSettings;
   exportSettings: ExportSettings;
+  rawEngine: RawEngineSettings;
+  display: DisplaySettings;
   toast: { message: string; kind: "info" | "success" | "error" } | null;
 
   hydrateLibrary: () => Promise<void>;
@@ -160,10 +187,14 @@ interface MobileStoreState {
   setPhotoFlag: (photoId: string, flag: MobilePhoto["pickFlag"]) => void;
   deletePhoto: (photoId: string) => void;
   deletePhotos: (photoIds: string[]) => void;
+  clearLibrary: () => void;
+  decodeRawViaPc: (photoId: string) => Promise<boolean>;
   updateImmich: (patch: Partial<ImmichSettings>) => void;
   updatePcHybrid: (patch: Partial<PcHybridSettings>) => void;
   updateTether: (patch: Partial<TetherSettings>) => void;
   updateExportSettings: (patch: Partial<ExportSettings>) => void;
+  updateRawEngine: (patch: Partial<RawEngineSettings>) => void;
+  updateDisplay: (patch: Partial<DisplaySettings>) => void;
   mergeSyncedPresets: (pcPresets: MobilePreset[]) => void;
   uploadPhotoToImmich: (photoId: string, retryDelaysMs?: number[]) => Promise<boolean>;
   uploadPickedToImmich: () => Promise<void>;
@@ -177,6 +208,8 @@ function persistAllConfig(s: MobileStoreState) {
     pcHybrid: s.pcHybrid,
     tether: s.tether,
     exportSettings: s.exportSettings,
+    rawEngine: s.rawEngine,
+    display: s.display,
     syncedPresets: s.presets.filter((p) => p.source === "pc_sync"),
     userPresets: s.presets.filter((p) => p.source === "user"),
   });
@@ -197,6 +230,8 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
   pcHybrid: DEFAULT_PC,
   tether: DEFAULT_TETHER,
   exportSettings: DEFAULT_EXPORT,
+  rawEngine: DEFAULT_RAW_ENGINE,
+  display: DEFAULT_DISPLAY,
   toast: null,
 
   hydrateLibrary: async () => {
@@ -226,8 +261,11 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
         : undefined;
 
     const added: MobilePhoto[] = [];
+    const { rawEngine, pcHybrid } = get();
     for (const file of files) {
-      const { blob, isRaw } = await extractPreviewBlobFromFile(file);
+      const { blob, isRaw } = await extractPreviewBlobFromFile(file, {
+        autoRotateExif: rawEngine.autoRotateExif,
+      });
       const previewUrl = URL.createObjectURL(blob);
       let width = 0;
       let height = 0;
@@ -247,8 +285,12 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       if (autoPreset) {
         recipe = applyPresetToRecipe(recipe, autoPreset);
       }
+      const photoId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (isRaw) {
+        rawFilesMap.set(photoId, file);
+      }
       const photo: MobilePhoto = {
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        id: photoId,
         fileName: file.name || `IMG_${Date.now()}.jpg`,
         mimeType: blob.type || file.type || "image/jpeg",
         sizeBytes: file.size,
@@ -258,6 +300,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
         source,
         previewUrl,
         isRaw,
+        rawSource: isRaw ? "embedded" : "original",
         rating: 0,
         pickFlag: "none",
         recipe,
@@ -274,6 +317,15 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
 
     if (added.length > 0) {
       get().showToast(`Imported ${added.length} photo${added.length > 1 ? "s" : ""}`, "success");
+    }
+
+    // Auto-Decode RAW via PC Hybrid if enabled and connected
+    if (pcHybrid.connected && pcHybrid.serverUrl && (pcHybrid.autoDecodeRawViaPc || rawEngine.decodeMode === "pc_16bit")) {
+      for (const p of added) {
+        if (p.isRaw) {
+          void get().decodeRawViaPc(p.id);
+        }
+      }
     }
 
     if (source !== "gallery" && tether.autoUploadImmich && get().immich.serverUrl && get().immich.apiKey) {
@@ -314,7 +366,9 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       source: ev.channel || "wifi_ftp",
       previewUrl,
       nativeUri: sourcePreviewPath,
+      rawFilePath: ev.isRaw ? ev.filePath : undefined,
       isRaw: Boolean(ev.isRaw),
+      rawSource: ev.previewSource || (ev.isRaw ? "embedded" : "original"),
       cameraModel: ev.cameraModel || undefined,
       exifSummary: ev.exifSummary || undefined,
       rating: 0,
@@ -333,6 +387,15 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       void Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
     }
     get().showToast(`Tether: ${photo.fileName}`, "success");
+
+    if (
+      photo.isRaw &&
+      state.pcHybrid.connected &&
+      state.pcHybrid.serverUrl &&
+      (state.pcHybrid.autoDecodeRawViaPc || state.rawEngine.decodeMode === "pc_16bit")
+    ) {
+      void get().decodeRawViaPc(photo.id);
+    }
 
     if (state.tether.autoUploadImmich && state.immich.serverUrl && state.immich.apiKey) {
       void get().uploadPhotoToImmich(photo.id);
@@ -517,6 +580,82 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       persistAllConfig(next);
       return { exportSettings: merged };
     }),
+
+  updateRawEngine: (patch) =>
+    set((s) => {
+      const next = { ...s, rawEngine: { ...s.rawEngine, ...patch } };
+      persistAllConfig(next);
+      return { rawEngine: next.rawEngine };
+    }),
+
+  updateDisplay: (patch) =>
+    set((s) => {
+      const next = { ...s, display: { ...s.display, ...patch } };
+      persistAllConfig(next);
+      return { display: next.display };
+    }),
+
+  clearLibrary: () => {
+    const existing = get().photos;
+    for (const p of existing) {
+      rawFilesMap.delete(p.id);
+      void deletePersistedPhoto(p.id);
+    }
+    set({ photos: [], activePhotoId: null });
+    get().showToast(`Cleared ${existing.length} photos from Library`, "info");
+  },
+
+  decodeRawViaPc: async (photoId) => {
+    const state = get();
+    const photo = state.photos.find((p) => p.id === photoId);
+    if (!photo) return false;
+    if (!state.pcHybrid.serverUrl) {
+      state.showToast("Configure Hybrid PC Server URL in Settings first", "error");
+      return false;
+    }
+
+    try {
+      let rawBlob: Blob | null = rawFilesMap.get(photoId) ?? null;
+      if (!rawBlob && photo.rawFilePath && Capacitor.isNativePlatform()) {
+        const res = await fetch(Capacitor.convertFileSrc(photo.rawFilePath));
+        if (res.ok) rawBlob = await res.blob();
+      }
+      if (!rawBlob) {
+        const res = await fetch(photo.previewUrl);
+        if (res.ok) rawBlob = await res.blob();
+      }
+      if (!rawBlob) {
+        throw new Error("Original RAW file not available on device");
+      }
+
+      const decodedBlob = await demosaicRawOnPc({
+        serverUrl: state.pcHybrid.serverUrl,
+        pin: state.pcHybrid.pin,
+        blob: rawBlob,
+        fileName: photo.fileName,
+        maxEdge: state.rawEngine.previewMaxEdge,
+      });
+
+      const nextUrl = URL.createObjectURL(decodedBlob);
+      set((s) => ({
+        photos: s.photos.map((p) => {
+          if (p.id !== photoId) return p;
+          const updated: MobilePhoto = {
+            ...p,
+            previewUrl: nextUrl,
+            rawSource: "pc_demosaic",
+          };
+          void savePersistedPhoto(updated, decodedBlob);
+          return updated;
+        }),
+      }));
+      get().showToast(`16-bit PC RAW decoded: ${photo.fileName}`, "success");
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : "PC RAW Demosaic failed", "error");
+      return false;
+    }
+  },
 
   mergeSyncedPresets: (pcPresets) =>
     set((s) => {

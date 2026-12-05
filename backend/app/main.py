@@ -3159,6 +3159,74 @@ connect();
         Image.fromarray(out_u8).save(out_buf, format="JPEG", quality=93)
         return Response(content=out_buf.getvalue(), media_type="image/jpeg")
 
+    @app.post("/api/mobile/demosaic-raw")
+    async def mobile_demosaic_raw(
+        file: UploadFile = File(...),
+        max_edge: int = Form(2560),
+    ) -> Response:
+        """Phase 80 Hybrid PC 16-bit RAW Demosaic: decodes camera RAW (.NEF/.CR3/.CR2/.ARW/.DNG)
+        via Desktop LibRaw (rawpy 16-bit) with camera WB & highlight recovery for AMEZI Lumina Mobile."""
+        import tempfile
+        from PIL import ImageOps
+        from app.core.raw_loader import is_raw_file, open_raw_safe
+
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty RAW upload")
+
+        target_max = int(max(800, min(4096, max_edge or 2560)))
+        suffix = Path(file.filename or "photo.dng").suffix or ".dng"
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                tf.write(raw_bytes)
+                tmp_path = Path(tf.name)
+
+            pil_img: Image.Image | None = None
+            if is_raw_file(tmp_path):
+                try:
+                    with open_raw_safe(tmp_path) as raw:
+                        rgb16 = raw.postprocess(
+                            use_camera_wb=True,
+                            output_bps=16,
+                            no_auto_bright=False,
+                            bright=1.0,
+                            highlight_mode=2,
+                        )
+                    rgb8 = np.clip(rgb16.astype(np.float32) / 257.0, 0, 255).astype(np.uint8)
+                    pil_img = Image.fromarray(rgb8, mode="RGB")
+                except Exception:
+                    pil_img = None
+
+            if pil_img is None:
+                try:
+                    pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Unable to decode RAW/image: {exc}") from exc
+
+            w, h = pil_img.size
+            longest = max(w, h)
+            if longest > target_max:
+                scale = target_max / float(longest)
+                pil_img = pil_img.resize(
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
+
+            out_buf = io.BytesIO()
+            pil_img.save(out_buf, format="JPEG", quality=95, subsampling=0)
+            return Response(
+                content=out_buf.getvalue(),
+                media_type="image/jpeg",
+                headers={"X-Amezi-Raw-Source": "pc_demosaic"},
+            )
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     # Single-Port Studio Server: serve built React SPA (supports PyInstaller frozen bundle & dev repo)
     repo_root = Path(__file__).resolve().parents[2]
     frozen_meipass = getattr(sys, "_MEIPASS", None)

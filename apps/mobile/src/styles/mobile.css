@@ -12,6 +12,8 @@
   --ok: #38d996;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
 }
 
 * {
@@ -39,6 +41,15 @@ body,
   width: 100%;
   height: 100%;
   padding-top: var(--safe-top);
+}
+
+.mobile-content-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .mobile-header {
@@ -164,7 +175,7 @@ body,
 
 .photo-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(var(--grid-cols, 3), 1fr);
   gap: 6px;
 }
 
@@ -283,4 +294,133 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
 .toast.error {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+/* Sub-tabs inside Settings Hub */
+.sub-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--bg-0);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.sub-tab {
+  flex-shrink: 0;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sub-tab.active {
+  background: var(--accent);
+  color: #061417;
+  border-color: var(--accent);
+}
+
+/* Develop Workspace (Portrait default: stacked; Landscape: Split-Screen) */
+.develop-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.develop-viewport {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: #05070a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  position: relative;
+  touch-action: none;
+}
+
+.develop-deck {
+  background: var(--bg-1);
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 10px;
+  max-height: 42vh;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.landscape-two-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Studio Split-Screen Landscape & Tablet Responsive Mode */
+@media (orientation: landscape) and (min-width: 600px) {
+  .mobile-shell {
+    flex-direction: row;
+    padding-top: 0;
+  }
+
+  .bottom-nav {
+    order: -1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 10px;
+    width: calc(68px + var(--safe-left));
+    padding: 12px 6px 12px calc(6px + var(--safe-left));
+    border-top: none;
+    border-right: 1px solid var(--border);
+  }
+
+  .nav-btn {
+    padding: 8px 4px;
+    border-radius: 8px;
+  }
+
+  .nav-btn.active {
+    background: var(--accent-dim);
+  }
+
+  .mobile-header {
+    padding: 6px calc(12px + var(--safe-right)) 6px 12px;
+  }
+
+  .scroll-body {
+    padding: 10px calc(12px + var(--safe-right)) 12px 12px;
+  }
+
+  .photo-grid {
+    grid-template-columns: repeat(var(--grid-cols-landscape, 5), 1fr);
+  }
+
+  .develop-workspace {
+    flex-direction: row;
+  }
+
+  .develop-deck {
+    width: clamp(270px, 34vw, 340px);
+    max-height: none;
+    height: 100%;
+    border-top: none;
+    border-left: 1px solid var(--border);
+    padding: 8px calc(12px + var(--safe-right)) 10px 10px;
+  }
+
+  .landscape-two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+  }
 }

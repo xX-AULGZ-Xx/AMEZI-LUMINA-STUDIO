@@ -32,10 +32,11 @@ export const LibraryPage: React.FC = () => {
     deletePhotos,
     immich,
     pcHybrid,
+    display,
+    updateDisplay,
   } = useMobileStore();
 
   const [filter, setFilter] = useState<LibFilter>("all");
-  const [gridFit, setGridFit] = useState<"contain" | "cover">("contain");
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchExportOpen, setBatchExportOpen] = useState(false);
@@ -141,9 +142,9 @@ export const LibraryPage: React.FC = () => {
               className="btn"
               style={{ padding: "3px 8px", fontSize: 11 }}
               title="Toggle Fit (Full Portrait) / Fill (Square Crop)"
-              onClick={() => setGridFit((v) => (v === "contain" ? "cover" : "contain"))}
+              onClick={() => updateDisplay({ libraryFit: display.libraryFit === "contain" ? "cover" : "contain" })}
             >
-              {gridFit === "contain" ? "Fit" : "Fill"}
+              {display.libraryFit === "contain" ? "Fit" : "Fill"}
             </button>
             {immich.serverUrl && pickedCount > 0 && (
               <button
@@ -187,9 +188,23 @@ export const LibraryPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="photo-grid">
+          <div
+            className="photo-grid"
+            style={
+              {
+                "--grid-cols": String(display.libraryColumns),
+                "--grid-cols-landscape": String(Math.min(6, display.libraryColumns + 2)),
+              } as React.CSSProperties
+            }
+          >
             {visiblePhotos.map((photo) => {
               const isSelected = selectMode ? selectedIds.includes(photo.id) : photo.id === activePhotoId;
+              const rawBadgeLabel =
+                photo.rawSource === "pc_demosaic"
+                  ? "RAW·PC"
+                  : photo.rawSource === "image_decoder"
+                  ? "RAW·DEC"
+                  : "RAW";
               return (
                 <div
                   key={photo.id}
@@ -209,14 +224,14 @@ export const LibraryPage: React.FC = () => {
                     alt={photo.fileName}
                     loading="lazy"
                     style={{
-                      objectFit: gridFit,
-                      background: gridFit === "contain" ? "#0b0f17" : undefined,
+                      objectFit: display.libraryFit,
+                      background: display.libraryFit === "contain" ? "#0b0f17" : undefined,
                     }}
                   />
                   <div style={{ position: "absolute", top: 4, left: 4, display: "flex", gap: 3 }}>
                     {photo.isRaw && (
                       <span className="badge accent" style={{ background: "rgba(0,0,0,0.75)" }}>
-                        RAW
+                        {display.showRawSourceBadge ? rawBadgeLabel : "RAW"}
                       </span>
                     )}
                     {photo.pickFlag === "pick" && (

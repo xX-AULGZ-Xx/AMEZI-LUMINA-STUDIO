@@ -416,4 +416,41 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     expect(computeExportDimensions(6000, 4000, 2048, 270)).toEqual({ w: 1365, h: 2048 });
     expect(computeExportDimensions(4000, 6000, 2048, 0)).toEqual({ w: 1365, h: 2048 });
   });
+
+  it("extracts structured RAF preview offset and updates RawEngine & Display settings in store", async () => {
+    const { extractStructuredEmbeddedJpegFromBuffer } = await import("../services/rawPreviewJs");
+    const { useMobileStore } = await import("../stores/mobileStore");
+
+    // Build minimal displayable baseline JPEG >= 2048 bytes
+    const jpg = new Uint8Array(2100);
+    jpg.set([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x4a, 0x46, 0xff, 0xc0, 0x00, 0x04, 0x08, 0x01, 0xff, 0xda], 0);
+    jpg[jpg.length - 2] = 0xff;
+    jpg[jpg.length - 1] = 0xd9;
+
+    // Synthetic Fujifilm .RAF
+    const off = 0x80;
+    const raf = new Uint8Array(off + jpg.length);
+    const magic = "FUJIFILMCCD-RAW ";
+    for (let i = 0; i < magic.length; i++) raf[i] = magic.charCodeAt(i);
+    raf[0x54] = (off >>> 24) & 0xff;
+    raf[0x55] = (off >>> 16) & 0xff;
+    raf[0x56] = (off >>> 8) & 0xff;
+    raf[0x57] = off & 0xff;
+    raf[0x58] = (jpg.length >>> 24) & 0xff;
+    raf[0x59] = (jpg.length >>> 16) & 0xff;
+    raf[0x5a] = (jpg.length >>> 8) & 0xff;
+    raf[0x5b] = jpg.length & 0xff;
+    raf.set(jpg, off);
+
+    const extracted = extractStructuredEmbeddedJpegFromBuffer(raf);
+    expect(extracted).not.toBeNull();
+    expect(extracted!.length).toBe(jpg.length);
+
+    useMobileStore.getState().updateRawEngine({ decodeMode: "image_decoder", previewMaxEdge: 4096 });
+    useMobileStore.getState().updateDisplay({ libraryColumns: 4, libraryFit: "cover" });
+    expect(useMobileStore.getState().rawEngine.decodeMode).toBe("image_decoder");
+    expect(useMobileStore.getState().rawEngine.previewMaxEdge).toBe(4096);
+    expect(useMobileStore.getState().display.libraryColumns).toBe(4);
+    expect(useMobileStore.getState().display.libraryFit).toBe("cover");
+  });
 });

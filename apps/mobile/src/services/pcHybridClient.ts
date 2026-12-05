@@ -99,3 +99,31 @@ export async function offloadHeavyAiToPc(params: {
   }
   return res.blob();
 }
+
+export async function demosaicRawOnPc(params: {
+  serverUrl: string;
+  pin: string;
+  blob: Blob;
+  fileName: string;
+  maxEdge?: number;
+}): Promise<Blob> {
+  const base = normalizeServerUrl(params.serverUrl);
+  if (!base) throw new Error("PC Server URL is not configured");
+
+  const form = new FormData();
+  form.append("file", params.blob, params.fileName || "photo.dng");
+  form.append("max_edge", String(params.maxEdge ?? 2560));
+
+  const headers = buildPcHeaders(params.pin);
+  delete headers.Accept;
+
+  const res = await fetch(`${base}/api/mobile/demosaic-raw`, {
+    method: "POST",
+    headers,
+    body: form,
+  });
+  if (!res.ok) {
+    throw new Error(`PC 16-bit RAW Demosaic failed (HTTP ${res.status})`);
+  }
+  return res.blob();
+}

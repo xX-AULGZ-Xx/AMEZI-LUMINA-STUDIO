@@ -3,12 +3,13 @@ import QRCode from "qrcode";
 import { FolderSearch, QrCode, Radio, RefreshCw, Usb, Wifi, Upload, type LucideIcon } from "lucide-react";
 import { MobileTether } from "../plugins/mobileTether";
 import { useMobileStore } from "../stores/mobileStore";
-import type { TetherChannel } from "../types/mobile";
+import type { TetherChannel, TetherFileFilter } from "../types/mobile";
 
 export const TetherPage: React.FC = () => {
   const {
     tether,
     updateTether,
+    rawEngine,
     presets,
     immich,
     photos,
@@ -60,6 +61,11 @@ export const TetherPage: React.FC = () => {
       } else {
         const res = await MobileTether.startTether({
           channel: tether.channel,
+          fileFilter: tether.fileFilter,
+          rawDecodeMode: rawEngine.decodeMode,
+          rawMaxPreviewEdge: rawEngine.previewMaxEdge,
+          rawMinEmbeddedEdge: rawEngine.minEmbeddedEdge,
+          autoRotateExif: rawEngine.autoRotateExif,
           ftpPort: tether.ftpPort,
           ftpUser: tether.ftpUser,
           ftpPass: tether.ftpPass,
@@ -122,7 +128,8 @@ export const TetherPage: React.FC = () => {
         </button>
       </header>
 
-      <div className="scroll-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="scroll-body">
+        <div className="landscape-two-col">
         {/* Channel Selector */}
         <div className="card">
           <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
@@ -153,6 +160,31 @@ export const TetherPage: React.FC = () => {
                 </button>
               );
             })}
+          </div>
+          {/* Native File Filter */}
+          <div style={{ marginTop: 4 }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", marginBottom: 5 }}>
+              Tether File Filter (Native Skip)
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+              {(
+                [
+                  ["all", "All (RAW+JPG)"],
+                  ["jpeg_only", "JPEG Only"],
+                  ["raw_only", "RAW Only"],
+                ] as Array<[TetherFileFilter, string]>
+              ).map(([fid, flabel]) => (
+                <button
+                  key={fid}
+                  className={`btn ${tether.fileFilter === fid ? "btn-primary" : ""}`}
+                  disabled={tether.active}
+                  style={{ padding: "6px 6px", fontSize: 11 }}
+                  onClick={() => updateTether({ fileFilter: fid })}
+                >
+                  {flabel}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -355,6 +387,7 @@ export const TetherPage: React.FC = () => {
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

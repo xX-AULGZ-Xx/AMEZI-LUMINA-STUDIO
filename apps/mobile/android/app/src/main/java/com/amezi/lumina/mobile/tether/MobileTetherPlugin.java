@@ -30,6 +30,7 @@ public class MobileTetherPlugin extends Plugin {
     private String activeChannel = "";
     private String statusDetail = "Idle";
     private int receivedCount = 0;
+    private volatile RawPreviewExtractor.ExtractOptions rawExtractOptions = RawPreviewExtractor.ExtractOptions.defaults();
 
     private File getIncomingDir() {
         File dir = new File(getContext().getCacheDir(), "tether_incoming");
@@ -48,13 +49,14 @@ public class MobileTetherPlugin extends Plugin {
             iso.setTimeZone(TimeZone.getTimeZone("UTC"));
 
             File rawCache = new File(getContext().getCacheDir(), "raw_previews");
-            RawPreviewExtractor.RawInfo rawInfo = RawPreviewExtractor.extractPreviewAndExif(file, rawCache);
+            RawPreviewExtractor.RawInfo rawInfo = RawPreviewExtractor.extractPreviewAndExif(file, rawCache, rawExtractOptions);
 
             JSObject payload = new JSObject();
             payload.put("fileName", originalName);
             payload.put("filePath", file.getAbsolutePath());
             payload.put("previewPath", rawInfo.previewFile.getAbsolutePath());
             payload.put("isRaw", rawInfo.isRaw);
+            payload.put("previewSource", rawInfo.previewSource);
             payload.put("cameraModel", rawInfo.cameraModel);
             payload.put("exifSummary", rawInfo.exifSummary);
             payload.put("sizeBytes", file.length());
@@ -121,6 +123,17 @@ public class MobileTetherPlugin extends Plugin {
         String ftpPass = call.getString("ftpPass", "1234");
         String ccapiHost = call.getString("ccapiHost", "");
         String watchedFolder = call.getString("watchedFolder", "DCIM/Camera");
+        String fileFilter = EmbeddedFtpServer.normalizeFileFilter(call.getString("fileFilter", "all"));
+        String rawDecodeMode = call.getString("rawDecodeMode", "auto");
+        int rawMaxPreviewEdge = call.getInt("rawMaxPreviewEdge", RawPreviewExtractor.DEFAULT_MAX_PREVIEW_EDGE);
+        int rawMinEmbeddedEdge = call.getInt("rawMinEmbeddedEdge", RawPreviewExtractor.DEFAULT_MIN_EMBEDDED_EDGE);
+        boolean autoRotateExif = Boolean.TRUE.equals(call.getBoolean("autoRotateExif", true));
+        rawExtractOptions = new RawPreviewExtractor.ExtractOptions(
+            rawDecodeMode,
+            rawMaxPreviewEdge,
+            rawMinEmbeddedEdge,
+            autoRotateExif
+        );
 
         File incomingDir = getIncomingDir();
         active = true;
@@ -128,19 +141,19 @@ public class MobileTetherPlugin extends Plugin {
 
         try {
             if ("wifi_ftp".equals(channel)) {
-                ftpServer = new EmbeddedFtpServer(ftpPort, ftpUser, ftpPass, incomingDir, sharedCallback);
+                ftpServer = new EmbeddedFtpServer(ftpPort, ftpUser, ftpPass, incomingDir, sharedCallback, fileFilter);
                 ftpServer.start();
                 if (ccapiHost != null && !ccapiHost.trim().isEmpty()) {
-                    ccapiPoller = new CanonCcapiPoller(ccapiHost.trim(), incomingDir, sharedCallback);
+                    ccapiPoller = new CanonCcapiPoller(ccapiHost.trim(), incomingDir, sharedCallback, fileFilter);
                     ccapiPoller.start();
                 }
                 startForegroundKeepAlive("WiFi Tether Active", "FTP :" + ftpServer.getBoundPort() + " listening");
             } else if ("usb_otg".equals(channel)) {
-                usbManager = new UsbOtgTetherManager(getContext(), incomingDir, sharedCallback);
+                usbManager = new UsbOtgTetherManager(getContext(), incomingDir, sharedCallback, fileFilter);
                 usbManager.start();
                 startForegroundKeepAlive("USB-C OTG Tether Active", "Pulling new camera shots over USB");
             } else {
-                folderWatcher = new FolderWatcherManager(getContext(), watchedFolder, incomingDir, sharedCallback);
+                folderWatcher = new FolderWatcherManager(getContext(), watchedFolder, incomingDir, sharedCallback, fileFilter);
                 folderWatcher.start();
                 startForegroundKeepAlive("Watched Folder Active", "Monitoring " + (watchedFolder.isEmpty() ? "Gallery" : watchedFolder));
             }

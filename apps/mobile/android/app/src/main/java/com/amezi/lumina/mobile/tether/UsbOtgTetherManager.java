@@ -42,6 +42,7 @@ public class UsbOtgTetherManager {
     private final Context context;
     private final File incomingDir;
     private final TetherCallback callback;
+    private final String fileFilter;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Set<Integer> knownHandles = Collections.synchronizedSet(new HashSet<>());
 
@@ -52,9 +53,14 @@ public class UsbOtgTetherManager {
     private volatile NikonUsbPtpSession activeNikon;
 
     public UsbOtgTetherManager(Context context, File incomingDir, TetherCallback callback) {
+        this(context, incomingDir, callback, "all");
+    }
+
+    public UsbOtgTetherManager(Context context, File incomingDir, TetherCallback callback, String fileFilter) {
         this.context = context.getApplicationContext();
         this.incomingDir = incomingDir;
         this.callback = callback;
+        this.fileFilter = EmbeddedFtpServer.normalizeFileFilter(fileFilter);
     }
 
     public static boolean isCanonDevice(UsbDevice device) {
@@ -248,7 +254,8 @@ public class UsbOtgTetherManager {
                     conn,
                     incomingDir,
                     callback,
-                    running
+                    running,
+                    fileFilter
                 );
                 canonSession.run();
             } finally {
@@ -267,7 +274,8 @@ public class UsbOtgTetherManager {
                 conn,
                 incomingDir,
                 callback,
-                running
+                running,
+                fileFilter
             );
             activeNikon = nikonSession;
             boolean handled = false;
@@ -392,7 +400,7 @@ public class UsbOtgTetherManager {
             MtpObjectInfo info = mtp.getObjectInfo(handle);
             if (info == null) return false;
             String name = EmbeddedFtpServer.sanitizeFileName(info.getName());
-            if (!EmbeddedFtpServer.isSupportedImageName(name)) return false;
+            if (!EmbeddedFtpServer.matchesFileFilter(name, fileFilter)) return false;
 
             File dest = EmbeddedFtpServer.uniqueFile(incomingDir, name);
             boolean ok = mtp.importFile(handle, dest.getAbsolutePath());

@@ -19,6 +19,7 @@ import java.util.regex.Pattern;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -95,5 +96,18 @@ public class EmbeddedFtpServerTest {
         } finally {
             server.stop();
         }
+    }
+
+    @Test
+    public void testMatchesFileFilterAllJpegRaw() {
+        assertTrue(EmbeddedFtpServer.matchesFileFilter("DSC_0001.NEF", "all"));
+        assertTrue(EmbeddedFtpServer.matchesFileFilter("DSC_0001.JPG", "all"));
+        assertTrue(EmbeddedFtpServer.matchesFileFilter("DSC_0001.JPG", "jpeg_only"));
+        assertFalse(EmbeddedFtpServer.matchesFileFilter("DSC_0001.NEF", "jpeg_only"));
+        assertFalse(EmbeddedFtpServer.matchesFileFilter("IMG_0001.CR3", "jpeg_only"));
+        assertTrue(EmbeddedFtpServer.matchesFileFilter("DSC_0001.NEF", "raw_only"));
+        assertTrue(EmbeddedFtpServer.matchesFileFilter("IMG_0001.CR3", "raw_only"));
+        assertFalse(EmbeddedFtpServer.matchesFileFilter("DSC_0001.JPG", "raw_only"));
+        assertFalse(EmbeddedFtpServer.matchesFileFilter("NOTES.TXT", "all"));
     }
 }

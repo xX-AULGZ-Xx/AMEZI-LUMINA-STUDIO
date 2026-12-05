@@ -103,6 +103,7 @@ export const DevelopPage: React.FC = () => {
     importXmpPresets,
     setPhotoFlag,
     uploadPhotoToImmich,
+    decodeRawViaPc,
     showToast,
     setActiveTab,
   } = useMobileStore();
@@ -127,6 +128,7 @@ export const DevelopPage: React.FC = () => {
   const [newPresetName, setNewPresetName] = useState("");
   const [newPresetCat, setNewPresetCat] = useState("My Presets");
   const [aiBusy, setAiBusy] = useState(false);
+  const [pcRawBusy, setPcRawBusy] = useState(false);
   const [activeAiMaskLabel, setActiveAiMaskLabel] = useState<string>("");
 
   // 2-Finger Pinch-to-Zoom & 1-Finger Pan gesture state
@@ -434,8 +436,8 @@ export const DevelopPage: React.FC = () => {
           </div>
           <div style={{ fontSize: 10, color: "var(--text-2)" }}>
             {photo.exifSummary
-              ? `${photo.isRaw ? "RAW · " : ""}${photo.exifSummary}`
-              : `${rendererTier === "webgl2-pro" ? "WebGL2 16-bit" : rendererTier === "webgl2-mobile" ? "WebGL2 Mobile" : "Canvas 2D"} · ${photo.width}×${photo.height}`}
+              ? `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${photo.exifSummary}`
+              : `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${rendererTier === "webgl2-pro" ? "WebGL2 16-bit" : rendererTier === "webgl2-mobile" ? "WebGL2 Mobile" : "Canvas 2D"} · ${photo.width}×${photo.height}`}
           </div>
         </div>
         <div style={{ display: "flex", gap: 5 }}>
@@ -505,6 +507,24 @@ export const DevelopPage: React.FC = () => {
           </button>
         </div>
         <div style={{ display: "flex", gap: 5 }}>
+          {photo.isRaw && pcHybrid.serverUrl && (
+            <button
+              className={`btn ${photo.rawSource === "pc_demosaic" ? "btn-primary" : ""}`}
+              style={{ padding: "3px 8px", fontSize: 11 }}
+              disabled={pcRawBusy}
+              onClick={async () => {
+                setPcRawBusy(true);
+                try {
+                  await decodeRawViaPc(photo.id);
+                } finally {
+                  setPcRawBusy(false);
+                }
+              }}
+              title="Decode full 16-bit RAW on connected PC Server"
+            >
+              <Server size={11} /> {pcRawBusy ? "Decoding..." : photo.rawSource === "pc_demosaic" ? "16-bit PC ✓" : "16-bit PC RAW"}
+            </button>
+          )}
           <button className="btn" style={{ padding: "3px 8px", fontSize: 11 }} onClick={copyActiveRecipe}>
             <Copy size={11} /> Copy
           </button>
@@ -519,69 +539,51 @@ export const DevelopPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Viewport with 2-Finger Pinch-to-Zoom & 1-Finger Pan */}
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          background: "#05070a",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          overflow: "hidden",
-          position: "relative",
-          touchAction: "none",
-        }}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onDoubleClick={() => {
-          if (zoom > 1.05) {
-            setZoom(1);
-            setPan({ x: 0, y: 0 });
-          } else {
-            setZoom(2.2);
-          }
-        }}
-      >
-        <canvas
-          ref={canvasRef}
-          style={{
-            width: "auto",
-            height: "auto",
-            maxWidth: "100%",
-            maxHeight: "100%",
-            aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
-            objectFit: "contain",
-            display: "block",
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            transition: gestureRef.current.dragging || gestureRef.current.pinchDist > 0 ? "none" : "transform 140ms ease-out",
+      {/* Split-Screen Responsive Workspace (Stacked in Portrait, Side-by-Side in Landscape) */}
+      <div className="develop-workspace">
+        {/* Viewport with 2-Finger Pinch-to-Zoom & 1-Finger Pan */}
+        <div
+          className="develop-viewport"
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
+          onDoubleClick={() => {
+            if (zoom > 1.05) {
+              setZoom(1);
+              setPan({ x: 0, y: 0 });
+            } else {
+              setZoom(2.2);
+            }
           }}
-        />
-        {showBefore && (
-          <div className="badge accent" style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.78)" }}>
-            BEFORE (ORIGINAL)
-          </div>
-        )}
-        {zoom > 1.05 && (
-          <div className="badge" style={{ position: "absolute", top: 10, right: 10, background: "rgba(0,0,0,0.75)" }}>
-            {zoom.toFixed(1)}×
-          </div>
-        )}
-      </div>
+        >
+          <canvas
+            ref={canvasRef}
+            style={{
+              width: "auto",
+              height: "auto",
+              maxWidth: "100%",
+              maxHeight: "100%",
+              aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
+              objectFit: "contain",
+              display: "block",
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+              transition: gestureRef.current.dragging || gestureRef.current.pinchDist > 0 ? "none" : "transform 140ms ease-out",
+            }}
+          />
+          {showBefore && (
+            <div className="badge accent" style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.78)" }}>
+              BEFORE (ORIGINAL)
+            </div>
+          )}
+          {zoom > 1.05 && (
+            <div className="badge" style={{ position: "absolute", top: 10, right: 10, background: "rgba(0,0,0,0.75)" }}>
+              {zoom.toFixed(1)}×
+            </div>
+          )}
+        </div>
 
-      {/* Horizontally Scrollable Pro Touch Control Deck */}
-      <div
-        style={{
-          background: "var(--bg-1)",
-          borderTop: "1px solid var(--border)",
-          padding: "8px 12px 10px",
-          maxHeight: "42vh",
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-        }}
-      >
+        {/* Horizontally Scrollable Pro Touch Control Deck */}
+        <div className="develop-deck">
         <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
           {toolTabs.map(([id, label, Icon]) => (
             <button
@@ -1023,6 +1025,7 @@ export const DevelopPage: React.FC = () => {
             </div>
           )}
         </div>
+      </div>
       </div>
       <ExportModal open={exportModalOpen} photos={[photo]} onClose={() => setExportModalOpen(false)} />
     </div>

@@ -78,6 +78,7 @@ public class NikonUsbPtpSession {
     private final File incomingDir;
     private final TetherCallback callback;
     private final AtomicBoolean running;
+    private final String fileFilter;
     private final Object ioLock = new Object();
 
     private UsbInterface ptpInterface;
@@ -93,11 +94,23 @@ public class NikonUsbPtpSession {
         TetherCallback callback,
         AtomicBoolean running
     ) {
+        this(device, conn, incomingDir, callback, running, "all");
+    }
+
+    public NikonUsbPtpSession(
+        UsbDevice device,
+        UsbDeviceConnection conn,
+        File incomingDir,
+        TetherCallback callback,
+        AtomicBoolean running,
+        String fileFilter
+    ) {
         this.device = device;
         this.conn = conn;
         this.incomingDir = incomingDir;
         this.callback = callback;
         this.running = running;
+        this.fileFilter = EmbeddedFtpServer.normalizeFileFilter(fileFilter);
     }
 
     /**
@@ -236,7 +249,7 @@ public class NikonUsbPtpSession {
             if (cleanName.isEmpty()) {
                 cleanName = (isSdram ? "DSC_SDRAM_" : "DSC_") + System.currentTimeMillis() + ".JPG";
             }
-            if (!EmbeddedFtpServer.isSupportedImageName(cleanName)) {
+            if (!EmbeddedFtpServer.matchesFileFilter(cleanName, fileFilter)) {
                 return false;
             }
 

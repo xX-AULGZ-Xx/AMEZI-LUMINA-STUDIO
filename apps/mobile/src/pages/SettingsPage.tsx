@@ -1,6 +1,22 @@
-import React, { useEffect, useState } from "react";
-import { Cloud, Cpu, Download, Link2, QrCode, RefreshCw, Server, Trash2 } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Cloud,
+  Cpu,
+  Download,
+  FolderOpen,
+  HardDrive,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  QrCode,
+  RefreshCw,
+  Server,
+  Sliders,
+  Trash2,
+} from "lucide-react";
+import { ExportFolder } from "../plugins/exportFolder";
 import { OnnxAi, type OnnxModelInfo } from "../plugins/onnxAi";
+import { RawPreview, type NativeCacheStats } from "../plugins/rawPreview";
 import {
   createImmichAlbum,
   createImmichSharedLink,
@@ -8,13 +24,38 @@ import {
   testImmichConnection,
   type ImmichAlbum,
 } from "../services/immichService";
-import { syncPresetsFromPc, testPcServerConnection } from "../services/pcHybridClient";
 import { checkForMobileUpdate, MOBILE_APP_VERSION, type MobileUpdateInfo } from "../services/mobileUpdater";
+import { syncPresetsFromPc, testPcServerConnection } from "../services/pcHybridClient";
 import { useMobileStore } from "../stores/mobileStore";
+import type { ExportFormat, RawDecodeMode } from "../types/mobile";
+
+type SettingsSubTab = "raw_display" | "export_storage" | "immich_ai" | "system";
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 MB";
+  const mb = bytes / (1024 * 1024);
+  return mb < 0.1 ? `${Math.round(bytes / 1024)} KB` : `${mb.toFixed(1)} MB`;
+}
 
 export const SettingsPage: React.FC = () => {
-  const { immich, updateImmich, pcHybrid, updatePcHybrid, mergeSyncedPresets, showToast } = useMobileStore();
+  const {
+    photos,
+    immich,
+    updateImmich,
+    pcHybrid,
+    updatePcHybrid,
+    rawEngine,
+    updateRawEngine,
+    display,
+    updateDisplay,
+    exportSettings,
+    updateExportSettings,
+    clearLibrary,
+    mergeSyncedPresets,
+    showToast,
+  } = useMobileStore();
 
+  const [subTab, setSubTab] = useState<SettingsSubTab>("raw_display");
   const [testingImmich, setTestingImmich] = useState(false);
   const [albums, setAlbums] = useState<ImmichAlbum[]>([]);
   const [newAlbumName, setNewAlbumName] = useState("");
@@ -24,6 +65,42 @@ export const SettingsPage: React.FC = () => {
   const [dlProgress, setDlProgress] = useState<Record<string, number>>({});
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<MobileUpdateInfo | null>(null);
+  const [cacheStats, setCacheStats] = useState<NativeCacheStats | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [confirmClearLib, setConfirmClearLib] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshCacheStats = async () => {
+    try {
+      const stats = await RawPreview.getCacheStats();
+      setCacheStats(stats);
+    } catch {
+      // ignore on web
+    }
+  };
+
+  const refreshModels = async () => {
+    try {
+      const list = await OnnxAi.listModels();
+      setModels(list);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void refreshModels();
+    void refreshCacheStats();
+    let handle: { remove: () => Promise<void> } | null = null;
+    void OnnxAi.onDownloadProgress((ev) => {
+      setDlProgress((prev) => ({ ...prev, [ev.modelId]: ev.progress }));
+    }).then((h) => {
+      handle = h;
+    });
+    return () => {
+      void handle?.remove();
+    };
+  }, []);
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
@@ -42,27 +119,50 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const refreshModels = async () => {
+  const handleClearNativeCache = async () => {
+    setClearingCache(true);
     try {
-      const list = await OnnxAi.listModels();
-      setModels(list);
+      const res = await RawPreview.clearCache();
+      showToast(`Cleared ${res.clearedFiles} cached files (${formatBytes(res.clearedBytes)})`, "success");
+      await refreshCacheStats();
     } catch {
-      // ignore
+      showToast("Cache clear failed", "error");
+    } finally {
+      setClearingCache(false);
     }
   };
 
-  useEffect(() => {
-    void refreshModels();
-    let handle: { remove: () => Promise<void> } | null = null;
-    void OnnxAi.onDownloadProgress((ev) => {
-      setDlProgress((prev) => ({ ...prev, [ev.modelId]: ev.progress }));
-    }).then((h) => {
-      handle = h;
-    });
-    return () => {
-      void handle?.remove();
-    };
-  }, []);
+  const handlePickSafFolder = async () => {
+    try {
+      const picked = await ExportFolder.pickFolder();
+      updateExportSettings({
+        locationMode: "saf",
+        safTreeUri: picked.treeUri,
+        safDisplayName: picked.displayName,
+      });
+      showToast(`Default folder: ${picked.displayName}`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Folder picker cancelled", "info");
+    }
+  };
+
+  const handlePickLogo = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const reader = new FileReader();
+      const dataUrl = await new Promise<string>((res, rej) => {
+        reader.onload = () => res(String(reader.result || ""));
+        reader.onerror = () => rej(new Error("Failed to read PNG logo"));
+        reader.readAsDataURL(file);
+      });
+      updateExportSettings({
+        watermark: { ...exportSettings.watermark, mode: "logo", logoDataUrl: dataUrl },
+      });
+      showToast(`Loaded logo: ${file.name}`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Logo load failed", "error");
+    }
+  };
 
   const handleDownloadModel = async (modelId: string) => {
     setDlProgress((prev) => ({ ...prev, [modelId]: 1 }));
@@ -158,230 +258,616 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const wm = exportSettings.watermark;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <header className="mobile-header">
-        <h1>Immich · AI · Hybrid PC</h1>
+        <h1>Settings Hub</h1>
         <span className="badge accent">v{MOBILE_APP_VERSION}</span>
       </header>
 
-      <div className="scroll-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        {/* Immich Direct Upload Card */}
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
-            <Cloud size={16} color="var(--accent)" /> Immich Direct Upload
-          </div>
-          <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
-            Immich Server URL
-            <input
-              className="input"
-              placeholder="http://192.168.1.100:2283 or https://photos.yourdomain.com"
-              value={immich.serverUrl}
-              onChange={(e) => updateImmich({ serverUrl: e.target.value })}
-            />
-          </label>
-          <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
-            API Key
-            <input
-              className="input"
-              type="password"
-              placeholder="Paste Immich API Key"
-              value={immich.apiKey}
-              onChange={(e) => updateImmich({ apiKey: e.target.value })}
-            />
-          </label>
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-            <input
-              type="checkbox"
-              checked={immich.uploadEdited}
-              onChange={(e) => updateImmich({ uploadEdited: e.target.checked })}
-            />
-            <span>Render 16-bit WebGL2 Edits before uploading</span>
-          </label>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button className="btn btn-primary" style={{ flex: 1 }} disabled={testingImmich} onClick={() => void handleTestImmich()}>
-              <Link2 size={14} /> {testingImmich ? "Testing..." : "Test & Load Albums"}
-            </button>
-            <button className="btn" onClick={() => void handleCreateShareLink()}>
-              <QrCode size={14} /> Guest QR
-            </button>
-          </div>
+      {/* 4 Sub-Tabs */}
+      <div className="sub-tabs">
+        {(
+          [
+            ["raw_display", "RAW & Display"],
+            ["export_storage", "Export & Storage"],
+            ["immich_ai", "Immich & AI"],
+            ["system", "System"],
+          ] as Array<[SettingsSubTab, string]>
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            className={`sub-tab ${subTab === id ? "active" : ""}`}
+            onClick={() => {
+              setSubTab(id);
+              if (id === "export_storage") void refreshCacheStats();
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
-          {albums.length > 0 && (
-            <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
-              Target Album
-              <select
-                className="select"
-                value={immich.albumId}
-                onChange={(e) => {
-                  const found = albums.find((a) => a.id === e.target.value);
-                  updateImmich({ albumId: e.target.value, albumName: found?.albumName ?? "" });
+      <div className="scroll-body">
+        {/* TAB 1: RAW & DISPLAY */}
+        {subTab === "raw_display" && (
+          <div className="landscape-two-col">
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                <Layers size={16} color="var(--accent)" /> RAW Engine &amp; Preview Decoder
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.45 }}>
+                Structured Zero-RAM parser (TIFF IFD/SubIFD · Nikon PreviewIFD · Canon CR3 PRVW · Fuji RAF) with
+                automatic Android ImageDecoder fallback.
+              </div>
+              <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                RAW Decode Mode
+                <select
+                  className="select"
+                  value={rawEngine.decodeMode}
+                  onChange={(e) => updateRawEngine({ decodeMode: e.target.value as RawDecodeMode })}
+                >
+                  <option value="auto">Auto (Embedded Preview → ImageDecoder if &lt; min size)</option>
+                  <option value="embedded_only">Embedded Preview Only (Fastest)</option>
+                  <option value="image_decoder">Android ImageDecoder First (Real RAW Decode)</option>
+                  <option value="pc_16bit">PC Hybrid 16-bit Auto (when PC Server connected)</option>
+                </select>
+              </label>
+
+              <div>
+                <div style={{ fontSize: 11.5, marginBottom: 5 }}>Preview Cache Max Resolution</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                  {([1600, 2560, 4096] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      className={`btn ${rawEngine.previewMaxEdge === sz ? "btn-primary" : ""}`}
+                      style={{ padding: "6px 4px", fontSize: 11.5 }}
+                      onClick={() => updateRawEngine({ previewMaxEdge: sz })}
+                    >
+                      {sz}px
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div style={{ fontSize: 11.5, marginBottom: 5 }}>ImageDecoder Fallback Threshold</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                  {([800, 1200, 1600] as const).map((sz) => (
+                    <button
+                      key={sz}
+                      className={`btn ${rawEngine.minEmbeddedEdge === sz ? "btn-primary" : ""}`}
+                      style={{ padding: "6px 4px", fontSize: 11.5 }}
+                      onClick={() => updateRawEngine({ minEmbeddedEdge: sz })}
+                    >
+                      &lt; {sz}px
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                <input
+                  type="checkbox"
+                  checked={rawEngine.autoRotateExif}
+                  onChange={(e) => updateRawEngine({ autoRotateExif: e.target.checked })}
+                />
+                Auto-rotate Portrait RAW/JPEG by EXIF Orientation
+              </label>
+            </div>
+
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                <Sliders size={16} color="var(--accent)" /> Display &amp; Library Preferences
+              </div>
+
+              <div>
+                <div style={{ fontSize: 11.5, marginBottom: 5 }}>Default Library Thumbnail Fit</div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <button
+                    className={`btn ${display.libraryFit === "contain" ? "btn-primary" : ""}`}
+                    style={{ fontSize: 12 }}
+                    onClick={() => updateDisplay({ libraryFit: "contain" })}
+                  >
+                    Fit (Full Portrait)
+                  </button>
+                  <button
+                    className={`btn ${display.libraryFit === "cover" ? "btn-primary" : ""}`}
+                    style={{ fontSize: 12 }}
+                    onClick={() => updateDisplay({ libraryFit: "cover" })}
+                  >
+                    Fill (Square Crop)
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div style={{ fontSize: 11.5, marginBottom: 5 }}>Library Grid Columns (Portrait / Auto +2 in Landscape)</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                  {([2, 3, 4] as const).map((cols) => (
+                    <button
+                      key={cols}
+                      className={`btn ${display.libraryColumns === cols ? "btn-primary" : ""}`}
+                      style={{ fontSize: 12 }}
+                      onClick={() => updateDisplay({ libraryColumns: cols })}
+                    >
+                      {cols} Cols
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                <input
+                  type="checkbox"
+                  checked={display.showRawSourceBadge}
+                  onChange={(e) => updateDisplay({ showRawSourceBadge: e.target.checked })}
+                />
+                Show RAW Decode Source Badge (RAW / RAW·DEC / RAW·PC)
+              </label>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: EXPORT & STORAGE */}
+        {subTab === "export_storage" && (
+          <div className="landscape-two-col">
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                <Download size={16} color="var(--accent)" /> Default Export &amp; Watermark
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                  Long Edge Size
+                  <select
+                    className="select"
+                    value={exportSettings.maxEdge}
+                    onChange={(e) => updateExportSettings({ maxEdge: Number(e.target.value) })}
+                  >
+                    <option value={0}>Original</option>
+                    <option value={4096}>4096px (4K+)</option>
+                    <option value={2048}>2048px (Web/FB)</option>
+                    <option value={1600}>1600px (Fast)</option>
+                    <option value={1080}>1080px (IG)</option>
+                  </select>
+                </label>
+                <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                  Format
+                  <select
+                    className="select"
+                    value={exportSettings.format}
+                    onChange={(e) => updateExportSettings({ format: e.target.value as ExportFormat })}
+                  >
+                    <option value="jpeg">JPEG</option>
+                    <option value="webp">WebP</option>
+                    <option value="png">PNG</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="slider-row">
+                <div className="slider-header">
+                  <span>Quality</span>
+                  <strong>{exportSettings.quality}%</strong>
+                </div>
+                <input
+                  type="range"
+                  className="studio-slider"
+                  min={60}
+                  max={100}
+                  step={1}
+                  value={exportSettings.quality}
+                  onChange={(e) => updateExportSettings({ quality: Number(e.target.value) })}
+                />
+              </div>
+
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <button className="btn" style={{ flex: 1, fontSize: 12 }} onClick={() => void handlePickSafFolder()}>
+                  <FolderOpen size={13} />
+                  {exportSettings.locationMode === "saf" && exportSettings.safDisplayName
+                    ? `Folder: ${exportSettings.safDisplayName}`
+                    : `Save Root: ${exportSettings.locationMode.toUpperCase()}`}
+                </button>
+              </div>
+
+              <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                Default Subfolder (optional)
+                <input
+                  className="input"
+                  placeholder="e.g. AMEZI_Exports"
+                  value={exportSettings.subfolder}
+                  onChange={(e) => updateExportSettings({ subfolder: e.target.value })}
+                />
+              </label>
+
+              <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>Watermark Default</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                  {(["off", "text", "logo"] as const).map((m) => (
+                    <button
+                      key={m}
+                      className={`btn ${wm.mode === m ? "btn-primary" : ""}`}
+                      style={{ fontSize: 11.5, padding: "6px 4px" }}
+                      onClick={() => updateExportSettings({ watermark: { ...wm, mode: m } })}
+                    >
+                      {m === "off" ? "Off" : m === "text" ? "Text" : "PNG Logo"}
+                    </button>
+                  ))}
+                </div>
+                {wm.mode === "text" && (
+                  <input
+                    className="input"
+                    value={wm.text}
+                    placeholder="© AMEZI Studio"
+                    onChange={(e) => updateExportSettings({ watermark: { ...wm, text: e.target.value } })}
+                  />
+                )}
+                {wm.mode === "logo" && (
+                  <>
+                    <button className="btn" style={{ fontSize: 12 }} onClick={() => logoInputRef.current?.click()}>
+                      <ImageIcon size={13} /> {wm.logoDataUrl ? "Change PNG Logo" : "Pick PNG Logo"}
+                    </button>
+                    <input
+                      ref={logoInputRef}
+                      type="file"
+                      accept="image/png,image/webp"
+                      style={{ display: "none" }}
+                      onChange={(e) => void handlePickLogo(e.target.files?.[0] ?? null)}
+                    />
+                  </>
+                )}
+                {wm.mode !== "off" && (
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={wm.applyOnImmich}
+                      onChange={(e) => updateExportSettings({ watermark: { ...wm, applyOnImmich: e.target.checked } })}
+                    />
+                    Apply Watermark &amp; Resize on Immich Upload
+                  </label>
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                  <HardDrive size={16} color="var(--accent)" /> Storage &amp; Cache Management
+                </div>
+                <button className="btn" style={{ padding: "4px 8px", fontSize: 11 }} onClick={() => void refreshCacheStats()}>
+                  <RefreshCw size={11} /> Refresh
+                </button>
+              </div>
+
+              <div
+                style={{
+                  padding: "10px",
+                  borderRadius: 8,
+                  background: "var(--bg-0)",
+                  border: "1px solid var(--border)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  fontSize: 12,
                 }}
               >
-                <option value="">Timeline Only (No Album)</option>
-                {albums.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.albumName}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span style={{ color: "var(--text-2)" }}>Library Photos (IndexedDB)</span>
+                  <strong>{photos.length} photos</strong>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span style={{ color: "var(--text-2)" }}>RAW Preview Cache</span>
+                  <strong>
+                    {cacheStats ? `${formatBytes(cacheStats.rawCacheBytes)} (${cacheStats.rawCacheFiles} files)` : "0 MB"}
+                  </strong>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span style={{ color: "var(--text-2)" }}>Tether Incoming Temp</span>
+                  <strong>
+                    {cacheStats
+                      ? `${formatBytes(cacheStats.tetherCacheBytes)} (${cacheStats.tetherCacheFiles} files)`
+                      : "0 MB"}
+                  </strong>
+                </div>
+              </div>
 
-          <div style={{ display: "flex", gap: 6 }}>
-            <input
-              className="input"
-              placeholder="New album name (e.g. Wedding_Dec05)"
-              value={newAlbumName}
-              onChange={(e) => setNewAlbumName(e.target.value)}
-            />
-            <button className="btn" onClick={() => void handleCreateAlbum()}>
-              Create
-            </button>
-          </div>
-        </div>
+              <button className="btn" disabled={clearingCache} onClick={() => void handleClearNativeCache()}>
+                <Trash2 size={13} /> {clearingCache ? "Clearing..." : "Clear RAW & Tether Temp Cache"}
+              </button>
 
-        {/* Hybrid PC Server Card */}
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
-              <Server size={16} color="var(--accent)" /> Hybrid PC Server (LAN / Tailscale)
+              {!confirmClearLib ? (
+                <button
+                  className="btn"
+                  style={{ color: "var(--danger)", borderColor: "var(--danger)" }}
+                  disabled={photos.length === 0}
+                  onClick={() => setConfirmClearLib(true)}
+                >
+                  <Trash2 size={13} /> Clear All Library Photos ({photos.length})
+                </button>
+              ) : (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="btn"
+                    style={{ flex: 1, background: "var(--danger)", color: "#fff", borderColor: "var(--danger)" }}
+                    onClick={() => {
+                      clearLibrary();
+                      setConfirmClearLib(false);
+                    }}
+                  >
+                    Confirm Clear Library
+                  </button>
+                  <button className="btn" onClick={() => setConfirmClearLib(false)}>
+                    Cancel
+                  </button>
+                </div>
+              )}
             </div>
-            <span className={`badge ${pcHybrid.connected ? "ok" : ""}`}>
-              {pcHybrid.connected ? "Connected" : "Offline"}
-            </span>
           </div>
-          <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
-            AMEZI Desktop Backend URL
-            <input
-              className="input"
-              placeholder="http://100.x.y.z:8765 or http://192.168.1.50:8765"
-              value={pcHybrid.serverUrl}
-              onChange={(e) => updatePcHybrid({ serverUrl: e.target.value })}
-            />
-          </label>
-          <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
-            Studio PIN (Optional)
-            <input
-              className="input"
-              type="password"
-              placeholder="Leave blank if no PIN"
-              value={pcHybrid.pin}
-              onChange={(e) => updatePcHybrid({ pin: e.target.value })}
-            />
-          </label>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button className="btn btn-primary" style={{ flex: 1 }} disabled={testingPc} onClick={() => void handleTestPc()}>
-              {testingPc ? "Checking..." : "Test PC Connection"}
-            </button>
-            <button
-              className="btn"
-              disabled={!pcHybrid.connected || syncingPresets}
-              onClick={() => void handleSyncPcPresets()}
-            >
-              <RefreshCw size={14} /> Sync Presets
-            </button>
-          </div>
-        </div>
+        )}
 
-        {/* On-Device ONNX AI Model Manager */}
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
-              <Cpu size={16} color="var(--accent)" /> On-Device ONNX AI Models
+        {/* TAB 3: IMMICH & AI */}
+        {subTab === "immich_ai" && (
+          <div className="landscape-two-col">
+            {/* Immich Direct Upload Card */}
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                <Cloud size={16} color="var(--accent)" /> Immich Direct Upload
+              </div>
+              <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
+                Immich Server URL
+                <input
+                  className="input"
+                  placeholder="http://192.168.1.100:2283 or https://photos.yourdomain.com"
+                  value={immich.serverUrl}
+                  onChange={(e) => updateImmich({ serverUrl: e.target.value })}
+                />
+              </label>
+              <label style={{ fontSize: 11.5, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 4 }}>
+                Immich API Key
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="Paste API Key from Immich Account Settings"
+                  value={immich.apiKey}
+                  onChange={(e) => updateImmich({ apiKey: e.target.value })}
+                />
+              </label>
+              <button className="btn btn-primary" disabled={testingImmich} onClick={() => void handleTestImmich()}>
+                <RefreshCw size={13} /> {testingImmich ? "Connecting..." : "Test & Load Immich Albums"}
+              </button>
+
+              {albums.length > 0 && (
+                <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                  Target Event Album
+                  <select
+                    className="select"
+                    value={immich.albumId}
+                    onChange={(e) => {
+                      const found = albums.find((a) => a.id === e.target.value);
+                      updateImmich({ albumId: e.target.value, albumName: found?.albumName ?? "" });
+                    }}
+                  >
+                    <option value="">-- No Album (Timeline only) --</option>
+                    {albums.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.albumName} ({a.assetCount ?? 0})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="input"
+                  placeholder="New Event Album name..."
+                  value={newAlbumName}
+                  onChange={(e) => setNewAlbumName(e.target.value)}
+                />
+                <button className="btn" onClick={() => void handleCreateAlbum()}>
+                  Create
+                </button>
+              </div>
+
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button className="btn" onClick={() => void handleCreateShareLink()}>
+                  <QrCode size={13} /> Generate Guest QR Link
+                </button>
+              </div>
+              {immich.shareUrl && (
+                <div style={{ fontSize: 11, color: "var(--ok)", wordBreak: "break-all" }}>
+                  <Link2 size={11} style={{ verticalAlign: "middle" }} /> {immich.shareUrl}
+                </div>
+              )}
+
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+                <input
+                  type="checkbox"
+                  checked={immich.uploadEdited}
+                  onChange={(e) => updateImmich({ uploadEdited: e.target.checked })}
+                />
+                Render edited Develop recipe before uploading
+              </label>
             </div>
-            <span className="badge">NNAPI / GPU</span>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {/* Optional Hybrid PC Server Card */}
+              <div className="card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                    <Server size={16} color="var(--accent)" /> Hybrid PC Server (Optional)
+                  </div>
+                  <span className={`badge ${pcHybrid.connected ? "ok" : ""}`}>
+                    {pcHybrid.connected ? `Online (${pcHybrid.serverVersion ?? "PC"})` : "Offline Mode"}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.45 }}>
+                  Connect over LAN / Tailscale for 16-bit RAW Demosaic (`rawpy`), Heavy GPU AI Offload, and Desktop
+                  Preset Sync.
+                </div>
+                <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                  PC Server URL (LAN / Tailscale)
+                  <input
+                    className="input"
+                    placeholder="http://192.168.1.50:8765"
+                    value={pcHybrid.serverUrl}
+                    onChange={(e) => updatePcHybrid({ serverUrl: e.target.value })}
+                  />
+                </label>
+                <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                  Studio PIN (Optional)
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="Leave blank if no PIN set on PC"
+                    value={pcHybrid.pin}
+                    onChange={(e) => updatePcHybrid({ pin: e.target.value })}
+                  />
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={pcHybrid.autoDecodeRawViaPc}
+                    onChange={(e) => updatePcHybrid({ autoDecodeRawViaPc: e.target.checked })}
+                  />
+                  Auto-Decode RAW to 16-bit on PC when connected
+                </label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn btn-primary" style={{ flex: 1 }} disabled={testingPc} onClick={() => void handleTestPc()}>
+                    {testingPc ? "Testing..." : "Test PC"}
+                  </button>
+                  <button className="btn" style={{ flex: 1 }} disabled={syncingPresets} onClick={() => void handleSyncPcPresets()}>
+                    {syncingPresets ? "Syncing..." : "Sync Presets"}
+                  </button>
+                </div>
+              </div>
+
+              {/* On-Device ONNX AI Model Manager Card */}
+              <div className="card">
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                  <Cpu size={16} color="var(--accent)" /> On-Device AI Models (ONNX Offline)
+                </div>
+                {models.map((m) => {
+                  const pct = dlProgress[m.id];
+                  const downloading = pct !== undefined;
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        background: "var(--bg-0)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 700 }}>{m.name}</div>
+                        <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                          {m.approxMb} MB · {m.installed ? "Installed (Offline Ready)" : "Not installed"}
+                        </div>
+                        {downloading && (
+                          <div style={{ height: 4, background: "var(--bg-2)", borderRadius: 4, marginTop: 5, overflow: "hidden" }}>
+                            <div style={{ width: `${pct}%`, height: "100%", background: "var(--accent)" }} />
+                          </div>
+                        )}
+                      </div>
+                      {m.installed ? (
+                        <button className="btn" style={{ padding: "6px 8px" }} onClick={() => void handleDeleteModel(m.id)}>
+                          <Trash2 size={13} />
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-primary"
+                          style={{ padding: "6px 10px", fontSize: 11.5 }}
+                          disabled={downloading}
+                          onClick={() => void handleDownloadModel(m.id)}
+                        >
+                          <Download size={12} /> {downloading ? `${pct}%` : "Download"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--text-2)" }}>
-            Download only the AI models you need for 100% offline Android masking. Auto-unloads after 30s idle.
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {models.map((m) => {
-              const pct = dlProgress[m.id];
-              const isDownloading = pct !== undefined;
-              return (
+        )}
+
+        {/* TAB 4: SYSTEM */}
+        {subTab === "system" && (
+          <div className="landscape-two-col">
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                  <Download size={16} color="var(--accent)" /> App Updates (GitHub Releases)
+                </div>
+                <span className="badge accent">v{MOBILE_APP_VERSION}</span>
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.45 }}>
+                Checks GitHub Releases (`mobile-v*`) safely when online. Never blocks offline tethering or editing.
+              </div>
+              <button className="btn btn-primary" disabled={checkingUpdate} onClick={() => void handleCheckUpdate()}>
+                <RefreshCw size={13} /> {checkingUpdate ? "Checking..." : "Check for Updates"}
+              </button>
+              {updateInfo && (
                 <div
-                  key={m.id}
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
                     padding: "8px 10px",
                     borderRadius: 8,
                     background: "var(--bg-0)",
-                    border: "1px solid var(--border)",
+                    border: `1px solid ${updateInfo.updateAvailable ? "var(--accent)" : "var(--border)"}`,
+                    fontSize: 12,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
                   }}
                 >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>{m.name}</div>
-                    <div style={{ fontSize: 10.5, color: "var(--text-2)" }}>
-                      {m.installed
-                        ? `Installed (${(m.sizeBytes / (1024 * 1024)).toFixed(1)} MB)`
-                        : isDownloading
-                          ? `Downloading ${pct}%...`
-                          : `~${m.approxMb} MB · On-demand`}
-                    </div>
+                  <div>
+                    {updateInfo.offline ? (
+                      <span style={{ color: "var(--text-2)" }}>Offline — cannot reach GitHub right now.</span>
+                    ) : updateInfo.updateAvailable ? (
+                      <span style={{ color: "var(--accent)", fontWeight: 700 }}>
+                        New update v{updateInfo.latestVersion} available!
+                      </span>
+                    ) : (
+                      <span style={{ color: "var(--ok)", fontWeight: 600 }}>
+                        Up to date (v{updateInfo.currentVersion})
+                      </span>
+                    )}
                   </div>
-                  {m.installed ? (
-                    <button className="btn" style={{ padding: "6px 8px" }} onClick={() => void handleDeleteModel(m.id)}>
-                      <Trash2 size={13} />
-                    </button>
-                  ) : (
-                    <button
+                  {updateInfo.updateAvailable && (
+                    <a
                       className="btn btn-primary"
-                      style={{ padding: "6px 10px", fontSize: 11.5 }}
-                      disabled={isDownloading}
-                      onClick={() => void handleDownloadModel(m.id)}
+                      href={updateInfo.apkUrl || updateInfo.releaseUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ textDecoration: "none" }}
                     >
-                      <Download size={13} /> {isDownloading ? `${pct}%` : "Get"}
-                    </button>
+                      <Download size={13} /> Download v{updateInfo.latestVersion} APK
+                    </a>
                   )}
                 </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* App Updates Card */}
-        <div className="card">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
-              <Download size={16} color="var(--accent)" /> App Updates
+              )}
             </div>
-            <span className="badge">v{MOBILE_APP_VERSION}</span>
+
+            <div className="card">
+              <div style={{ fontWeight: 700, fontSize: 13.5 }}>AMEZI Lumina Mobile Engine</div>
+              <div style={{ fontSize: 12, color: "var(--text-2)", lineHeight: 1.6 }}>
+                • WebGL2 GLES3 Bradford WB + 4-Zone HDR + 8-Band HSL
+                <br />• Native Canon EOS (Zero-BUSY PTP) &amp; Nikon (0x90C7 Event Mode) USB-C OTG
+                <br />• Structured Zero-RAM RAW Parser + Android ImageDecoder Fallback
+                <br />• Studio Split-Screen Landscape &amp; Tablet Responsive UI
+              </div>
+            </div>
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-            {updateInfo
-              ? updateInfo.offline
-                ? "Offline — connect to internet to check GitHub Releases."
-                : updateInfo.updateAvailable
-                  ? `New release v${updateInfo.latestVersion} is ready to download!`
-                  : `AMEZI Lumina Mobile v${updateInfo.currentVersion} is up to date.`
-              : "Check GitHub Releases (mobile-v*) for the latest signed Android APK."}
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              className="btn"
-              style={{ flex: 1 }}
-              disabled={checkingUpdate}
-              onClick={() => void handleCheckUpdate()}
-            >
-              <RefreshCw size={14} /> {checkingUpdate ? "Checking..." : "Check for Updates"}
-            </button>
-            {updateInfo?.updateAvailable && (
-              <a
-                className="btn btn-primary"
-                style={{ flex: 1, textDecoration: "none" }}
-                href={updateInfo.apkUrl || updateInfo.releaseUrl}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <Download size={14} /> Download v{updateInfo.latestVersion}
-              </a>
-            )}
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

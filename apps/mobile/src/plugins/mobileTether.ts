@@ -1,11 +1,12 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
-import type { TetherChannel } from "../types/mobile";
+import type { RawDecodeMode, RawPreviewSource, TetherChannel, TetherFileFilter } from "../types/mobile";
 
 export interface NativeTetherPhotoEvent {
   fileName: string;
   filePath: string;
   previewPath?: string;
   isRaw?: boolean;
+  previewSource?: RawPreviewSource;
   cameraModel?: string;
   exifSummary?: string;
   sizeBytes: number;
@@ -23,6 +24,11 @@ export interface NativeTetherStatusEvent {
 
 export interface StartTetherOptions {
   channel: TetherChannel;
+  fileFilter?: TetherFileFilter;
+  rawDecodeMode?: RawDecodeMode;
+  rawMaxPreviewEdge?: number;
+  rawMinEmbeddedEdge?: number;
+  autoRotateExif?: boolean;
   ftpPort?: number;
   ftpUser?: string;
   ftpPass?: string;

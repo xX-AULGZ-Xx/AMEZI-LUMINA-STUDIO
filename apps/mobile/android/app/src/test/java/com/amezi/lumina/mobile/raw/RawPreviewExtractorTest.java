@@ -48,4 +48,29 @@ public class RawPreviewExtractorTest {
         assertNotNull("Should extract full baseline RGB JPEG preview", extracted);
         assertArrayEquals("Must pick 32KB Baseline preview, NOT 120KB Lossless C3 RAW strip!", fullPreview, extracted);
     }
+
+    @Test
+    public void testStructuredRafAndTiffExtractorDirectlyReadsHeaderOffsets() throws Exception {
+        byte[] preview = buildFakeJpeg(4096, 0xC0);
+
+        // Synthetic Fujifilm .RAF header: "FUJIFILM" + offset @ 0x54, length @ 0x58
+        int jpegOff = 0x80;
+        byte[] raf = new byte[jpegOff + preview.length];
+        byte[] magic = "FUJIFILMCCD-RAW ".getBytes("US-ASCII");
+        System.arraycopy(magic, 0, raf, 0, magic.length);
+        raf[0x54] = (byte) ((jpegOff >>> 24) & 0xFF);
+        raf[0x55] = (byte) ((jpegOff >>> 16) & 0xFF);
+        raf[0x56] = (byte) ((jpegOff >>> 8) & 0xFF);
+        raf[0x57] = (byte) (jpegOff & 0xFF);
+        int len = preview.length;
+        raf[0x58] = (byte) ((len >>> 24) & 0xFF);
+        raf[0x59] = (byte) ((len >>> 16) & 0xFF);
+        raf[0x5A] = (byte) ((len >>> 8) & 0xFF);
+        raf[0x5B] = (byte) (len & 0xFF);
+        System.arraycopy(preview, 0, raf, jpegOff, preview.length);
+
+        byte[] extractedRaf = RawPreviewExtractor.extractStructuredEmbeddedJpegFromBytes(raf);
+        assertNotNull("RAF structured extractor should locate JPEG by header offset", extractedRaf);
+        assertArrayEquals(preview, extractedRaf);
+    }
 }

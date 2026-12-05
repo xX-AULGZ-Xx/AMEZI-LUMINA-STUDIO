@@ -3,6 +3,9 @@ import type { EditRecipe } from "@studio-types/studio";
 export type MobileTab = "library" | "develop" | "tether" | "settings";
 
 export type TetherChannel = "usb_otg" | "wifi_ftp" | "watched_folder";
+export type TetherFileFilter = "all" | "jpeg_only" | "raw_only";
+export type RawDecodeMode = "auto" | "embedded_only" | "image_decoder" | "pc_16bit";
+export type RawPreviewSource = "embedded" | "image_decoder" | "pc_demosaic" | "original";
 
 export type ImmichUploadStatus = "idle" | "queued" | "uploading" | "uploaded" | "error";
 
@@ -17,9 +20,12 @@ export interface MobilePhoto {
   source: "gallery" | "usb_otg" | "wifi_ftp" | "watched_folder";
   /** Object URL or data URL for fast display & WebGL2 texture upload */
   previewUrl: string;
-  /** Optional native Android file URI */
+  /** Optional native Android preview file URI */
   nativeUri?: string;
+  /** Optional native Android original RAW file path (for PC Hybrid 16-bit demosaic) */
+  rawFilePath?: string;
   isRaw?: boolean;
+  rawSource?: RawPreviewSource;
   cameraModel?: string;
   exifSummary?: string;
   rating: number;
@@ -53,12 +59,27 @@ export interface PcHybridSettings {
   serverUrl: string;
   pin: string;
   connected: boolean;
+  autoDecodeRawViaPc: boolean;
   lastCheckedAt?: string;
   serverVersion?: string;
 }
 
+export interface RawEngineSettings {
+  decodeMode: RawDecodeMode;
+  previewMaxEdge: 1600 | 2560 | 4096;
+  minEmbeddedEdge: 800 | 1200 | 1600;
+  autoRotateExif: boolean;
+}
+
+export interface DisplaySettings {
+  libraryFit: "contain" | "cover";
+  libraryColumns: 2 | 3 | 4;
+  showRawSourceBadge: boolean;
+}
+
 export interface TetherSettings {
   channel: TetherChannel;
+  fileFilter: TetherFileFilter;
   active: boolean;
   autoPresetId: string;
   autoUploadImmich: boolean;

@@ -1,5 +1,7 @@
 package com.amezi.lumina.mobile.tether;
 
+import com.amezi.lumina.mobile.raw.RawPreviewExtractor;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
@@ -34,6 +36,7 @@ public class EmbeddedFtpServer {
     private final String expectedPass;
     private final File incomingDir;
     private final TetherCallback callback;
+    private final String fileFilter;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private ServerSocket serverSocket;
@@ -47,11 +50,38 @@ public class EmbeddedFtpServer {
         File incomingDir,
         TetherCallback callback
     ) {
+        this(port, expectedUser, expectedPass, incomingDir, callback, "all");
+    }
+
+    public EmbeddedFtpServer(
+        int port,
+        String expectedUser,
+        String expectedPass,
+        File incomingDir,
+        TetherCallback callback,
+        String fileFilter
+    ) {
         this.port = port;
         this.expectedUser = expectedUser != null ? expectedUser.trim() : "";
         this.expectedPass = expectedPass != null ? expectedPass.trim() : "";
         this.incomingDir = incomingDir;
         this.callback = callback;
+        this.fileFilter = normalizeFileFilter(fileFilter);
+    }
+
+    public static String normalizeFileFilter(String filter) {
+        if ("jpeg_only".equalsIgnoreCase(filter)) return "jpeg_only";
+        if ("raw_only".equalsIgnoreCase(filter)) return "raw_only";
+        return "all";
+    }
+
+    public static boolean matchesFileFilter(String fileName, String filter) {
+        if (!isSupportedImageName(fileName)) return false;
+        String norm = normalizeFileFilter(filter);
+        boolean isRaw = RawPreviewExtractor.isRawFileName(fileName);
+        if ("jpeg_only".equals(norm)) return !isRaw;
+        if ("raw_only".equals(norm)) return isRaw;
+        return true;
     }
 
     public int getBoundPort() {
@@ -241,8 +271,13 @@ public class EmbeddedFtpServer {
 
                             File saved = receiveFileAtomic(dataSocket.getInputStream(), cleanName);
                             send(out, "226 Transfer complete");
-                            if (saved != null && isSupportedImageName(saved.getName())) {
-                                callback.onPhotoCaptured(saved, "wifi_ftp", cleanName);
+                            if (saved != null) {
+                                if (matchesFileFilter(saved.getName(), fileFilter)) {
+                                    callback.onPhotoCaptured(saved, "wifi_ftp", cleanName);
+                                } else {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    saved.delete();
+                                }
                             }
                         } catch (Exception ex) {
                             send(out, "426 Transfer aborted: " + ex.getMessage());

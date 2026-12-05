@@ -59,59 +59,61 @@ export const App: React.FC = () => {
     { id: "library", label: "Library", Icon: Images },
     { id: "develop", label: "Develop", Icon: Sliders },
     { id: "tether", label: "Tether", Icon: Radio },
-    { id: "settings", label: "Immich & AI", Icon: Settings },
+    { id: "settings", label: "Settings", Icon: Settings },
   ];
 
   return (
     <div className="mobile-shell">
       {toast && <div className={`toast ${toast.kind}`}>{toast.message}</div>}
 
-      {updateBanner && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "6px 12px",
-            background: "var(--accent-dim)",
-            borderBottom: "1px solid var(--accent)",
-            fontSize: 12,
-            gap: 8,
-          }}
-        >
-          <a
-            href={updateBanner.apkUrl || updateBanner.releaseUrl}
-            target="_blank"
-            rel="noreferrer"
+      <div className="mobile-content-wrap">
+        {updateBanner && (
+          <div
             style={{
-              color: "var(--accent)",
-              fontWeight: 700,
-              textDecoration: "none",
               display: "flex",
               alignItems: "center",
-              gap: 6,
-              flex: 1,
+              justifyContent: "space-between",
+              padding: "6px 12px",
+              background: "var(--accent-dim)",
+              borderBottom: "1px solid var(--accent)",
+              fontSize: 12,
+              gap: 8,
             }}
           >
-            <Download size={14} /> Update v{updateBanner.latestVersion} available — Tap to download APK
-          </a>
-          <button
-            className="btn-ghost"
-            style={{ padding: 2 }}
-            onClick={() => setUpdateBanner(null)}
-            title="Dismiss"
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
+            <a
+              href={updateBanner.apkUrl || updateBanner.releaseUrl}
+              target="_blank"
+              rel="noreferrer"
+              style={{
+                color: "var(--accent)",
+                fontWeight: 700,
+                textDecoration: "none",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flex: 1,
+              }}
+            >
+              <Download size={14} /> Update v{updateBanner.latestVersion} available — Tap to download APK
+            </a>
+            <button
+              className="btn-ghost"
+              style={{ padding: 2 }}
+              onClick={() => setUpdateBanner(null)}
+              title="Dismiss"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
 
-      <main className="mobile-main">
-        {activeTab === "library" && <LibraryPage />}
-        {activeTab === "develop" && <DevelopPage />}
-        {activeTab === "tether" && <TetherPage />}
-        {activeTab === "settings" && <SettingsPage />}
-      </main>
+        <main className="mobile-main">
+          {activeTab === "library" && <LibraryPage />}
+          {activeTab === "develop" && <DevelopPage />}
+          {activeTab === "tether" && <TetherPage />}
+          {activeTab === "settings" && <SettingsPage />}
+        </main>
+      </div>
 
       <nav className="bottom-nav">
         {navItems.map(({ id, label, Icon }) => (

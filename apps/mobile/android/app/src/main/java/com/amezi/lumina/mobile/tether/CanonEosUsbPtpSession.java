@@ -83,6 +83,7 @@ public class CanonEosUsbPtpSession {
     private final File incomingDir;
     private final TetherCallback callback;
     private final AtomicBoolean running;
+    private final String fileFilter;
 
     private UsbInterface ptpInterface;
     private UsbEndpoint bulkOut;
@@ -97,11 +98,23 @@ public class CanonEosUsbPtpSession {
         TetherCallback callback,
         AtomicBoolean running
     ) {
+        this(device, conn, incomingDir, callback, running, "all");
+    }
+
+    public CanonEosUsbPtpSession(
+        UsbDevice device,
+        UsbDeviceConnection conn,
+        File incomingDir,
+        TetherCallback callback,
+        AtomicBoolean running,
+        String fileFilter
+    ) {
         this.device = device;
         this.conn = conn;
         this.incomingDir = incomingDir;
         this.callback = callback;
         this.running = running;
+        this.fileFilter = EmbeddedFtpServer.normalizeFileFilter(fileFilter);
     }
 
     public void run() {
@@ -175,7 +188,7 @@ public class CanonEosUsbPtpSession {
         if (cleanName.isEmpty()) {
             cleanName = "EOS_" + System.currentTimeMillis() + ".JPG";
         }
-        if (!EmbeddedFtpServer.isSupportedImageName(cleanName)) {
+        if (!EmbeddedFtpServer.matchesFileFilter(cleanName, fileFilter)) {
             if (obj.requiresTransferComplete) {
                 try {
                     sendSimpleCommand(CANON_OC_CANCEL_TRANSFER, nextTx(), new int[]{obj.objectHandle});

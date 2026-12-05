@@ -23,11 +23,16 @@ public class CanonCcapiPoller {
     private final String baseUrl;
     private final File incomingDir;
     private final TetherCallback callback;
+    private final String fileFilter;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Set<String> seenUrls = new HashSet<>();
     private Thread worker;
 
     public CanonCcapiPoller(String cameraHost, File incomingDir, TetherCallback callback) {
+        this(cameraHost, incomingDir, callback, "all");
+    }
+
+    public CanonCcapiPoller(String cameraHost, File incomingDir, TetherCallback callback, String fileFilter) {
         String h = cameraHost.trim().replaceAll("/+$", "");
         if (!h.startsWith("http://") && !h.startsWith("https://")) {
             h = "http://" + h;
@@ -38,6 +43,7 @@ public class CanonCcapiPoller {
         this.baseUrl = h;
         this.incomingDir = incomingDir;
         this.callback = callback;
+        this.fileFilter = EmbeddedFtpServer.normalizeFileFilter(fileFilter);
     }
 
     public void start() {
@@ -86,7 +92,7 @@ public class CanonCcapiPoller {
 
     private void downloadImage(String urlStr) {
         String fileName = EmbeddedFtpServer.sanitizeFileName(urlStr);
-        if (fileName.isEmpty() || !EmbeddedFtpServer.isSupportedImageName(fileName)) return;
+        if (fileName.isEmpty() || !EmbeddedFtpServer.matchesFileFilter(fileName, fileFilter)) return;
 
         HttpURLConnection conn = null;
         File tmp = new File(incomingDir, fileName + "." + System.nanoTime() + ".amezi_tmp");

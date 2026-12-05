@@ -29,6 +29,7 @@ public class FolderWatcherManager {
     private final String folderFilter;
     private final File incomingDir;
     private final TetherCallback callback;
+    private final String fileFilter;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Set<Long> seenIds = new HashSet<>();
     private ContentObserver observer;
@@ -36,10 +37,15 @@ public class FolderWatcherManager {
     private long startTimestampSec;
 
     public FolderWatcherManager(Context context, String folderFilter, File incomingDir, TetherCallback callback) {
+        this(context, folderFilter, incomingDir, callback, "all");
+    }
+
+    public FolderWatcherManager(Context context, String folderFilter, File incomingDir, TetherCallback callback, String fileFilter) {
         this.context = context.getApplicationContext();
         this.folderFilter = folderFilter != null ? folderFilter.trim().toLowerCase(Locale.US) : "";
         this.incomingDir = incomingDir;
         this.callback = callback;
+        this.fileFilter = EmbeddedFtpServer.normalizeFileFilter(fileFilter);
     }
 
     public void start() {
@@ -127,7 +133,7 @@ public class FolderWatcherManager {
                 if (!folderFilter.isEmpty() && !normPath.contains(folderFilter)) {
                     continue;
                 }
-                if (!EmbeddedFtpServer.isSupportedImageName(name)) {
+                if (!EmbeddedFtpServer.matchesFileFilter(name, fileFilter)) {
                     seenIds.add(id);
                     continue;
                 }

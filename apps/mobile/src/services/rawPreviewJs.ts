@@ -144,6 +144,169 @@ function isDisplayableRgbJpeg(data: Uint8Array, start: number, end: number): boo
   return false;
 }
 
+function readU16(data: Uint8Array, off: number, le: boolean): number {
+  if (off < 0 || off + 2 > data.length) return 0;
+  return le ? data[off] | (data[off + 1] << 8) : (data[off] << 8) | data[off + 1];
+}
+
+function readU32(data: Uint8Array, off: number, le: boolean): number {
+  if (off < 0 || off + 4 > data.length) return 0;
+  return le
+    ? (data[off] | (data[off + 1] << 8) | (data[off + 2] << 16) | (data[off + 3] << 24)) >>> 0
+    : ((data[off] << 24) | (data[off + 1] << 16) | (data[off + 2] << 8) | data[off + 3]) >>> 0;
+}
+
+function collectTiffJpegSlices(
+  data: Uint8Array,
+  tiffBase: number,
+  ifdRel: number,
+  le: boolean,
+  out: Array<{ offset: number; length: number }>,
+  depth = 0
+): void {
+  if (depth > 4) return;
+  const pos = tiffBase + ifdRel;
+  if (pos < tiffBase + 8 || pos + 2 > data.length) return;
+  const count = readU16(data, pos, le);
+  if (count <= 0 || count > 256) return;
+
+  let jpgOff = -1;
+  let jpgLen = -1;
+  let stripOff = -1;
+  let stripLen = -1;
+  const subIfds: number[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const e = pos + 2 + i * 12;
+    if (e + 12 > data.length) break;
+    const tag = readU16(data, e, le);
+    const valCount = readU32(data, e + 4, le);
+    const val = readU32(data, e + 8, le);
+
+    if (tag === 0x0201) jpgOff = val;
+    else if (tag === 0x0202) jpgLen = val;
+    else if (tag === 0x0111 && valCount === 1) stripOff = val;
+    else if (tag === 0x0117 && valCount === 1) stripLen = val;
+    else if (tag === 0x014a) {
+      if (valCount === 1) {
+        subIfds.push(val);
+      } else if (valCount > 1 && valCount <= 16) {
+        const arrPos = tiffBase + val;
+        for (let k = 0; k < valCount && arrPos + (k + 1) * 4 <= data.length; k++) {
+          subIfds.push(readU32(data, arrPos + k * 4, le));
+        }
+      }
+    }
+  }
+
+  if (jpgOff > 0 && jpgLen >= 2048) out.push({ offset: tiffBase + jpgOff, length: jpgLen });
+  if (stripOff > 0 && stripLen >= 2048) out.push({ offset: tiffBase + stripOff, length: stripLen });
+  for (const sub of subIfds) {
+    collectTiffJpegSlices(data, tiffBase, sub, le, out, depth + 1);
+  }
+  const nextPtr = pos + 2 + count * 12;
+  if (nextPtr + 4 <= data.length) {
+    const nextIfd = readU32(data, nextPtr, le);
+    if (nextIfd > 0 && nextIfd !== ifdRel) {
+      collectTiffJpegSlices(data, tiffBase, nextIfd, le, out, depth + 1);
+    }
+  }
+}
+
+function findCr3PrvwSlice(
+  data: Uint8Array,
+  start: number,
+  end: number,
+  depth = 0
+): { offset: number; length: number } | null {
+  if (depth > 4) return null;
+  let best: { offset: number; length: number } | null = null;
+  let pos = start;
+  while (pos + 8 <= end) {
+    let size = readU32(data, pos, false);
+    const type = String.fromCharCode(data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]);
+    let hdrLen = 8;
+    if (size === 0) {
+      size = end - pos;
+    } else if (size === 1 && pos + 16 <= end) {
+      size = readU32(data, pos + 12, false);
+      hdrLen = 16;
+    }
+    if (size < hdrLen || pos + size > end) break;
+    const pStart = pos + hdrLen;
+    const pEnd = pos + size;
+
+    if (type === "moov" || type === "trak" || type === "mdia") {
+      const sub = findCr3PrvwSlice(data, pStart, pEnd, depth + 1);
+      if (sub && (!best || sub.length > best.length)) best = sub;
+    } else if (type === "uuid" && pStart + 16 < pEnd) {
+      const sub = findCr3PrvwSlice(data, pStart + 16, pEnd, depth + 1);
+      if (sub && (!best || sub.length > best.length)) best = sub;
+    } else if (type === "PRVW" && pStart + 16 < pEnd) {
+      const jpgSize = readU32(data, pStart + 12, false);
+      const jpgOff = pStart + 16;
+      if (jpgSize >= 2048 && jpgOff + jpgSize <= pEnd) {
+        if (!best || jpgSize > best.length) best = { offset: jpgOff, length: jpgSize };
+      }
+    }
+    pos += size;
+  }
+  return best;
+}
+
+/**
+ * Fast structured header-guided RAW preview extractor:
+ *  - Fujifilm .RAF (offset @ 0x54, len @ 0x58)
+ *  - Canon .CR3 ISOBMFF (moov -> uuid -> PRVW)
+ *  - TIFF IFD0/SubIFDs (.NEF Big-Endian MM, .CR2/.ARW/.DNG/.ORF/.RW2 Little-Endian II)
+ */
+export function extractStructuredEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Array | null {
+  if (!data || data.length < 64) return null;
+
+  // 1. Fujifilm .RAF
+  if (data[0] === 0x46 && data[1] === 0x55 && data[2] === 0x4a && data[3] === 0x49 && data.length >= 0x60) {
+    const off = readU32(data, 0x54, false);
+    const len = readU32(data, 0x58, false);
+    if (off > 0 && len >= 2048 && off + len <= data.length && isDisplayableRgbJpeg(data, off, off + len)) {
+      return data.slice(off, off + len);
+    }
+  }
+
+  // 2. Canon .CR3 ISOBMFF
+  if (
+    data[4] === 0x66 && data[5] === 0x74 && data[6] === 0x79 && data[7] === 0x70 &&
+    data[8] === 0x63 && data[9] === 0x72 && data[10] === 0x78
+  ) {
+    const cr3 = findCr3PrvwSlice(data, 0, data.length, 0);
+    if (cr3 && isDisplayableRgbJpeg(data, cr3.offset, cr3.offset + cr3.length)) {
+      return data.slice(cr3.offset, cr3.offset + cr3.length);
+    }
+  }
+
+  // 3. TIFF IFD0 / SubIFD
+  const le = data[0] === 0x49 && data[1] === 0x49;
+  const be = data[0] === 0x4d && data[1] === 0x4d;
+  if (le || be) {
+    const ifd0 = readU32(data, 4, le);
+    const slices: Array<{ offset: number; length: number }> = [];
+    collectTiffJpegSlices(data, 0, ifd0, le, slices, 0);
+    slices.sort((a, b) => b.length - a.length);
+    for (const s of slices) {
+      if (
+        s.offset >= 0 &&
+        s.length >= 2048 &&
+        s.offset + s.length <= data.length &&
+        data[s.offset] === 0xff &&
+        data[s.offset + 1] === 0xd8 &&
+        isDisplayableRgbJpeg(data, s.offset, s.offset + s.length)
+      ) {
+        return data.slice(s.offset, s.offset + s.length);
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Scans raw file bytes for embedded JPEG streams (FF D8 FF .. FF D9)
  * and returns the largest valid displayable RGB JPEG slice, or null if not found.
@@ -186,7 +349,11 @@ export function extractLargestEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Arr
   return null;
 }
 
-export async function extractPreviewBlobFromFile(file: File): Promise<{ blob: Blob; isRaw: boolean }> {
+export async function extractPreviewBlobFromFile(
+  file: File,
+  options?: { autoRotateExif?: boolean }
+): Promise<{ blob: Blob; isRaw: boolean }> {
+  const autoRotateExif = options?.autoRotateExif ?? true;
   const byName = isRawFileName(file.name);
   // Read first 16 bytes quickly if filename doesn't have a RAW extension (Android picker sometimes strips it!)
   if (!byName && file.type && /^image\/(jpeg|jpg|png|webp|gif|heic|heif)$/i.test(file.type)) {
@@ -198,15 +365,19 @@ export async function extractPreviewBlobFromFile(file: File): Promise<{ blob: Bl
     if (!isRaw) {
       return { blob: file, isRaw: false };
     }
-    const jpeg = extractLargestEmbeddedJpegFromBuffer(buf);
+    const jpeg =
+      extractStructuredEmbeddedJpegFromBuffer(buf) ??
+      extractLargestEmbeddedJpegFromBuffer(buf);
     if (jpeg) {
       let previewBlob: Blob = new Blob([jpeg.buffer as ArrayBuffer], { type: "image/jpeg" });
-      // Canon .CR2 and Nikon .NEF store portrait Orientation (6/8) in TIFF IFD0,
-      // while the embedded JPEG preview is stored unrotated without Orientation!
-      const rawOri = readTiffOrientation(buf);
-      const jpegOri = readJpegExifOrientation(jpeg);
-      if (rawOri > 1 && jpegOri <= 1) {
-        previewBlob = await rotateBlobToUpright(previewBlob, rawOri);
+      if (autoRotateExif) {
+        // Canon .CR2 and Nikon .NEF store portrait Orientation (6/8) in TIFF IFD0,
+        // while the embedded JPEG preview is stored unrotated without Orientation!
+        const rawOri = readTiffOrientation(buf);
+        const jpegOri = readJpegExifOrientation(jpeg);
+        if (rawOri > 1 && jpegOri <= 1) {
+          previewBlob = await rotateBlobToUpright(previewBlob, rawOri);
+        }
       }
       return { blob: previewBlob, isRaw: true };
     }
