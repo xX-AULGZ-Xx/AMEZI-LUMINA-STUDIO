@@ -17,14 +17,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Raw USB Bulk Sony PC Remote SDIO PTP Session (Sony Alpha A7/A9/A1/A6xxx/ZV/FX Series).
  *
- * Completes Sony's 3-phase SDIO handshake over USB-C OTG:
- *   1. OpenSession (0x1002)
- *   2. SDIO_Connect (0x9201) Phase 1 -> Phase 2 -> SDIO_GetExtDeviceInfo (0x9202) -> Phase 3
- *      (transitions `-PC-` indicator on Sony camera LCD from ORANGE to WHITE!)
- *   3. Polls SDIO_GetAllExtDevicePropInfo (0x9209) / GetDevicePropValue (0x1015) for ObjectInMemory (0xD215 >= 0x8000)
- *   4. Streams captured RAW (.ARW) / JPEG directly from Sony RAM handle 0xFFFFC001 in 64KB chunks (zero OOM)
- *   5. Supports Remote Shutter via SDIO_ControlDevice (0x9207: 0xD2C1 AF + 0xD2C2 Shutter)
- *   6. Returns false cleanly if camera is in MTP mode (0x9201 unsupported) so caller falls back to MtpDevice.
+ * Phase 84 Hardened USB-PTP Implementation:
+ *  1. Strictly prefers USB Interface Class 6 (USB_CLASS_STILL_IMAGE / PTP) over Audio/Composite interfaces.
+ *  2. Unified DATA + RESPONSE container reader (handles optional DATA packets during 0x9201/0x9202 and combined USB transfers).
+ *  3. Exact Sony USB Boot & 3-Phase SDIO Handshake:
+ *       GetDeviceInfo (0x1001) -> OpenSession (0x1002) ->
+ *       0x9201([1,0,0]) -> 0x9201([2,0,0]) -> 0x9202([0x12C] / [0xC8]) -> 0x9201([3,0,0])
+ *     with automatic DeviceBusy (0x2019) retry -> transitions `-PC-` from ORANGE to WHITE!
+ *  4. Streams RAW (.ARW) / JPEG from Sony RAM handle 0xFFFFC001 in 64KB chunks (zero OOM) + Remote Shutter (0x9207).
  */
 public class SonyUsbPtpSession {
     static final int PTP_CONTAINER_COMMAND = 1;
@@ -32,6 +32,7 @@ public class SonyUsbPtpSession {
     static final int PTP_CONTAINER_RESPONSE = 3;
 
     // Standard PTP Opcodes & Response Codes
+    static final int PTP_OC_GET_DEVICE_INFO = 0x1001;
     static final int PTP_OC_OPEN_SESSION = 0x1002;
     static final int PTP_OC_CLOSE_SESSION = 0x1003;
     static final int PTP_OC_GET_OBJECT_INFO = 0x1008;
@@ -52,6 +53,16 @@ public class SonyUsbPtpSession {
     static final int SONY_PROP_SHUTTER_FULL = 0xD2C2;
     static final int SONY_RAM_OBJECT_HANDLE = 0xFFFFC001;
 
+    private static final class PtpResult {
+        final int rc;
+        final byte[] data;
+
+        PtpResult(int rc, byte[] data) {
+            this.rc = rc;
+            this.data = data != null ? data : new byte[0];
+        }
+    }
+
     private final UsbDevice device;
     private final UsbDeviceConnection conn;
     private final File incomingDir;
@@ -65,6 +76,7 @@ public class SonyUsbPtpSession {
     private UsbEndpoint bulkIn;
     private int txId = 1;
     private volatile boolean sdioReady = false;
+    private volatile String lastDiagnostic = "";
 
     public SonyUsbPtpSession(
         UsbDevice device,
@@ -82,42 +94,54 @@ public class SonyUsbPtpSession {
         this.fileFilter = EmbeddedFtpServer.normalizeFileFilter(fileFilter);
     }
 
+    public String getLastDiagnostic() {
+        return lastDiagnostic;
+    }
+
     /**
      * Runs the Sony PC Remote SDIO session.
      * @return true if handled by Sony SDIO, false if camera is in MTP mode (caller should fall back to MtpDevice).
      */
     public boolean run() {
         if (!claimPtpEndpoints()) {
+            lastDiagnostic = "No USB PTP interface";
             return false;
         }
 
         String camName = device.getProductName() != null ? device.getProductName() : "Sony Camera";
         boolean sessionOpened = false;
         try {
-            // 1. OpenSession (txId = 0)
-            int rc;
+            // 1. Wake Sony USB-PTP pipe with GetDeviceInfo (txId = 0)
             synchronized (ioLock) {
-                rc = sendSimpleCommand(PTP_OC_OPEN_SESSION, 0, new int[]{1});
+                try {
+                    sendPtpCommand(PTP_OC_GET_DEVICE_INFO, 0, new int[0], 3000);
+                } catch (Exception ignored) {
+                }
             }
-            if (rc != PTP_RC_OK && rc != PTP_RC_SESSION_ALREADY_OPEN) {
+
+            // 2. OpenSession (txId = 1, sessionId = 1)
+            PtpResult openRes;
+            synchronized (ioLock) {
+                openRes = sendPtpWithRetry(PTP_OC_OPEN_SESSION, new int[]{1}, 4000, 3);
+            }
+            if (openRes.rc != PTP_RC_OK && openRes.rc != PTP_RC_SESSION_ALREADY_OPEN) {
+                lastDiagnostic = "OpenSession rc=0x" + Integer.toHexString(openRes.rc);
                 return false;
             }
             sessionOpened = true;
 
-            // 2. Sony 3-Phase SDIO Handshake (turns -PC- from ORANGE to WHITE)
+            // 3. Sony 3-Phase SDIO Handshake (turns -PC- from ORANGE to WHITE)
             if (!performSonySdioHandshake()) {
-                // Camera is likely in MTP / Mass Storage mode instead of PC Remote -> fall back to MtpDevice
                 return false;
             }
             sdioReady = true;
             callback.onStatusChanged("listening", "Sony PC Remote Active (-PC- Ready): " + camName);
 
-            // 3. Poll ObjectInMemory (0xD215 >= 0x8000) and stream RAM handle 0xFFFFC001
+            // 4. Poll ObjectInMemory (0xD215 >= 0x8000) and stream RAM handle 0xFFFFC001
             while (running.get()) {
                 int objInMem = pollObjectInMemory();
                 if ((objInMem & 0x8000) != 0) {
                     downloadRamShot();
-                    // Check immediately again in case RAW+JPEG queued a second object in RAM
                     continue;
                 }
                 Thread.sleep(200);
@@ -126,6 +150,7 @@ public class SonyUsbPtpSession {
         } catch (InterruptedException ignored) {
             return true;
         } catch (Exception ex) {
+            lastDiagnostic = "Exception: " + ex.getMessage();
             if (running.get()) {
                 callback.onStatusChanged("error", "Sony USB session ended: " + ex.getMessage());
             }
@@ -135,7 +160,7 @@ public class SonyUsbPtpSession {
             if (sessionOpened) {
                 try {
                     synchronized (ioLock) {
-                        sendSimpleCommand(PTP_OC_CLOSE_SESSION, nextTx(), new int[0]);
+                        sendPtpCommand(PTP_OC_CLOSE_SESSION, nextTx(), new int[0], 2000);
                     }
                 } catch (Exception ignored) {
                 }
@@ -149,10 +174,6 @@ public class SonyUsbPtpSession {
         }
     }
 
-    /**
-     * Triggers Sony Remote Shutter via SDIO_ControlDevice (0x9207):
-     * Half-press AF (0xD2C1=2) -> Full Shutter (0xD2C2=2) -> Release both (=1).
-     */
     public boolean triggerShutter() {
         if (!sdioReady || !running.get()) return false;
         synchronized (ioLock) {
@@ -172,9 +193,6 @@ public class SonyUsbPtpSession {
         }
     }
 
-    /**
-     * On-demand check & pull of any pending shot sitting in Sony RAM (0xFFFFC001).
-     */
     public int pullNewShotsOnce() {
         if (!sdioReady) return 0;
         int pulled = 0;
@@ -193,20 +211,40 @@ public class SonyUsbPtpSession {
     private boolean performSonySdioHandshake() {
         synchronized (ioLock) {
             try {
-                int r1 = sendSimpleCommand(SONY_OC_SDIO_CONNECT, nextTx(), new int[]{1, 0, 0});
-                if (r1 != PTP_RC_OK) return false;
-
-                int r2 = sendSimpleCommand(SONY_OC_SDIO_CONNECT, nextTx(), new int[]{2, 0, 0});
-                if (r2 != PTP_RC_OK) return false;
-
-                byte[] ext = sendCommandWithDataIn(SONY_OC_SDIO_GET_EXT_DEV_INFO, nextTx(), new int[]{0x00C8, 0, 0});
-                if (ext == null) {
-                    sendCommandWithDataIn(SONY_OC_SDIO_GET_EXT_DEV_INFO, nextTx(), new int[]{0x012C, 0, 0});
+                // Phase 1: SDIO_Connect(1, 0, 0)
+                PtpResult r1 = sendPtpWithRetry(SONY_OC_SDIO_CONNECT, new int[]{1, 0, 0}, 4000, 4);
+                if (r1.rc != PTP_RC_OK) {
+                    lastDiagnostic = "0x9201(1) rc=0x" + Integer.toHexString(r1.rc);
+                    return false;
                 }
 
-                int r3 = sendSimpleCommand(SONY_OC_SDIO_CONNECT, nextTx(), new int[]{3, 0, 0});
-                return r3 == PTP_RC_OK;
-            } catch (Exception ignored) {
+                // Phase 2: SDIO_Connect(2, 0, 0)
+                PtpResult r2 = sendPtpWithRetry(SONY_OC_SDIO_CONNECT, new int[]{2, 0, 0}, 4000, 4);
+                if (r2.rc != PTP_RC_OK) {
+                    lastDiagnostic = "0x9201(2) rc=0x" + Integer.toHexString(r2.rc);
+                    return false;
+                }
+
+                // Query Sony Extended Device Info: try v300 (0x012C, 1 param) first, then v200 (0x00C8, 1 param)
+                PtpResult rExt = sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x0000012C}, 5000, 2);
+                if (rExt.rc != PTP_RC_OK) {
+                    rExt = sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x000000C8}, 5000, 2);
+                }
+                if (rExt.rc != PTP_RC_OK) {
+                    sendPtpWithRetry(SONY_OC_SDIO_GET_EXT_DEV_INFO, new int[]{0x000000C8, 0, 0}, 5000, 1);
+                }
+
+                // Phase 3: SDIO_Connect(3, 0, 0) -> turns -PC- from ORANGE to WHITE!
+                PtpResult r3 = sendPtpWithRetry(SONY_OC_SDIO_CONNECT, new int[]{3, 0, 0}, 4000, 4);
+                if (r3.rc != PTP_RC_OK) {
+                    lastDiagnostic = "0x9201(3) rc=0x" + Integer.toHexString(r3.rc);
+                    return false;
+                }
+
+                lastDiagnostic = "SDIO Ready";
+                return true;
+            } catch (Exception ex) {
+                lastDiagnostic = "Handshake err: " + ex.getMessage();
                 return false;
             }
         }
@@ -216,19 +254,20 @@ public class SonyUsbPtpSession {
         synchronized (ioLock) {
             try {
                 // 1. Primary Sony Alpha / ZV / FX method: SDIO_GetAllExtDevicePropInfo (0x9209)
-                byte[] blob = sendCommandWithDataIn(SONY_OC_SDIO_GET_ALL_EXT_PROP_INFO, nextTx(), new int[]{0, 0});
-                if (blob != null && blob.length >= 10) {
-                    int val = parseObjectInMemoryFrom9209(blob);
+                PtpResult r = sendPtpCommand(SONY_OC_SDIO_GET_ALL_EXT_PROP_INFO, nextTx(), new int[]{0, 0}, 4000);
+                if (r.rc == PTP_RC_OK && r.data.length >= 10) {
+                    int val = parseObjectInMemoryFrom9209(r.data);
                     if (val >= 0) return val;
                 }
                 // 2. Fallback: standard GetDevicePropValue (0x1015) for 0xD215
-                byte[] prop = sendCommandWithDataIn(
+                PtpResult p = sendPtpCommand(
                     PTP_OC_GET_DEVICE_PROP_VALUE,
                     nextTx(),
-                    new int[]{SONY_PROP_OBJECT_IN_MEMORY}
+                    new int[]{SONY_PROP_OBJECT_IN_MEMORY},
+                    4000
                 );
-                if (prop != null && prop.length >= 2) {
-                    return parseObjectInMemoryFrom1015(prop);
+                if (p.rc == PTP_RC_OK && p.data.length >= 2) {
+                    return parseObjectInMemoryFrom1015(p.data);
                 }
             } catch (Exception ignored) {
             }
@@ -239,26 +278,22 @@ public class SonyUsbPtpSession {
     private boolean downloadRamShot() {
         synchronized (ioLock) {
             try {
-                byte[] infoBytes = null;
-                for (int attempt = 0; attempt < 6 && running.get(); attempt++) {
-                    infoBytes = sendCommandWithDataIn(
-                        PTP_OC_GET_OBJECT_INFO,
-                        nextTx(),
-                        new int[]{SONY_RAM_OBJECT_HANDLE}
-                    );
-                    if (infoBytes != null && infoBytes.length >= 53) break;
-                    Thread.sleep(200);
-                }
-                if (infoBytes == null) return false;
+                PtpResult infoRes = sendPtpWithRetry(
+                    PTP_OC_GET_OBJECT_INFO,
+                    new int[]{SONY_RAM_OBJECT_HANDLE},
+                    6000,
+                    6
+                );
+                if (infoRes.rc != PTP_RC_OK || infoRes.data.length < 53) return false;
 
-                NikonUsbPtpSession.ObjectMeta meta = NikonUsbPtpSession.parsePtpObjectInfo(infoBytes);
+                NikonUsbPtpSession.ObjectMeta meta = NikonUsbPtpSession.parsePtpObjectInfo(infoRes.data);
                 String cleanName = meta != null ? EmbeddedFtpServer.sanitizeFileName(meta.fileName) : "";
                 if (cleanName.isEmpty()) {
                     cleanName = "DSC_" + System.currentTimeMillis() + ".JPG";
                 }
 
-                // If filtered out by fileFilter (e.g. JPEG Only skipping .ARW), we MUST still drain 0xFFFFC001
-                // so Sony's camera RAM buffer clears and never stalls subsequent shots!
+                // If filtered out by fileFilter (e.g. JPEG Only skipping .ARW), still drain 0xFFFFC001
+                // so Sony's RAM buffer clears and never stalls subsequent shots!
                 if (!EmbeddedFtpServer.matchesFileFilter(cleanName, fileFilter)) {
                     drainCommandData(PTP_OC_GET_OBJECT, nextTx(), new int[]{SONY_RAM_OBJECT_HANDLE});
                     return false;
@@ -286,23 +321,32 @@ public class SonyUsbPtpSession {
         }
     }
 
+    /**
+     * Pass 1: Strictly claim USB_CLASS_STILL_IMAGE (class 6 = PTP/MTP).
+     * Pass 2: Fallback to any interface with Bulk OUT + Bulk IN.
+     */
     private boolean claimPtpEndpoints() {
-        for (int i = 0; i < device.getInterfaceCount(); i++) {
-            UsbInterface iface = device.getInterface(i);
-            UsbEndpoint outEp = null;
-            UsbEndpoint inEp = null;
-            for (int e = 0; e < iface.getEndpointCount(); e++) {
-                UsbEndpoint ep = iface.getEndpoint(e);
-                if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
-                    if (ep.getDirection() == UsbConstants.USB_DIR_OUT) outEp = ep;
-                    else if (ep.getDirection() == UsbConstants.USB_DIR_IN) inEp = ep;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < device.getInterfaceCount(); i++) {
+                UsbInterface iface = device.getInterface(i);
+                if (pass == 0 && iface.getInterfaceClass() != UsbConstants.USB_CLASS_STILL_IMAGE) {
+                    continue;
                 }
-            }
-            if (outEp != null && inEp != null && conn.claimInterface(iface, true)) {
-                this.ptpInterface = iface;
-                this.bulkOut = outEp;
-                this.bulkIn = inEp;
-                return true;
+                UsbEndpoint outEp = null;
+                UsbEndpoint inEp = null;
+                for (int e = 0; e < iface.getEndpointCount(); e++) {
+                    UsbEndpoint ep = iface.getEndpoint(e);
+                    if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                        if (ep.getDirection() == UsbConstants.USB_DIR_OUT) outEp = ep;
+                        else if (ep.getDirection() == UsbConstants.USB_DIR_IN) inEp = ep;
+                    }
+                }
+                if (outEp != null && inEp != null && conn.claimInterface(iface, true)) {
+                    this.ptpInterface = iface;
+                    this.bulkOut = outEp;
+                    this.bulkIn = inEp;
+                    return true;
+                }
             }
         }
         return false;
@@ -314,11 +358,76 @@ public class SonyUsbPtpSession {
         return cur;
     }
 
-    private int sendSimpleCommand(int opcode, int tx, int[] params) throws IOException {
+    private PtpResult sendPtpWithRetry(int opcode, int[] params, int timeoutMs, int maxAttempts)
+        throws IOException, InterruptedException {
+        PtpResult last = new PtpResult(0, new byte[0]);
+        for (int i = 0; i < maxAttempts; i++) {
+            last = sendPtpCommand(opcode, nextTx(), params, timeoutMs);
+            if (last.rc == PTP_RC_OK || last.rc == PTP_RC_SESSION_ALREADY_OPEN) {
+                return last;
+            }
+            if (last.rc != PTP_RC_DEVICE_BUSY && last.rc != 0) {
+                return last;
+            }
+            Thread.sleep(250);
+        }
+        return last;
+    }
+
+    /**
+     * Unified PTP command executor: sends COMMAND container, then transparently consumes
+     * optional DATA container(s) until the final RESPONSE container arrives.
+     */
+    private PtpResult sendPtpCommand(int opcode, int tx, int[] params, int timeoutMs) throws IOException {
         byte[] cmd = CanonEosUsbPtpSession.buildCommandPacket(opcode, tx, params);
-        int sent = conn.bulkTransfer(bulkOut, cmd, cmd.length, 3000);
+        int sent = conn.bulkTransfer(bulkOut, cmd, cmd.length, timeoutMs);
         if (sent < 0) throw new IOException("USB bulk OUT failed for 0x" + Integer.toHexString(opcode));
-        return readResponseCode();
+
+        byte[] buf = new byte[65536];
+        ByteArrayOutputStream dataOut = new ByteArrayOutputStream();
+
+        for (int guard = 0; guard < 16; guard++) {
+            int n = conn.bulkTransfer(bulkIn, buf, buf.length, timeoutMs);
+            if (n < 12) return new PtpResult(0, dataOut.toByteArray());
+
+            ByteBuffer hdr = ByteBuffer.wrap(buf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);
+            long totalLen = hdr.getInt() & 0xFFFFFFFFL;
+            int type = hdr.getShort() & 0xFFFF;
+            int code = hdr.getShort() & 0xFFFF;
+
+            if (type == PTP_CONTAINER_RESPONSE) {
+                return new PtpResult(code, dataOut.toByteArray());
+            }
+
+            if (type == PTP_CONTAINER_DATA) {
+                int firstDataBytes = (int) Math.min(n - 12, Math.max(0, totalLen - 12));
+                if (firstDataBytes > 0) {
+                    dataOut.write(buf, 12, firstDataBytes);
+                }
+                long readSoFar = n;
+                // Handle case where RESPONSE arrived appended inside the same bulk read after DATA
+                if (totalLen > 0 && n > totalLen && n - (int) totalLen >= 12) {
+                    int respOff = (int) totalLen;
+                    ByteBuffer rh = ByteBuffer.wrap(buf, respOff, 12).order(ByteOrder.LITTLE_ENDIAN);
+                    rh.getInt();
+                    int rType = rh.getShort() & 0xFFFF;
+                    int rCode = rh.getShort() & 0xFFFF;
+                    if (rType == PTP_CONTAINER_RESPONSE) {
+                        return new PtpResult(rCode, dataOut.toByteArray());
+                    }
+                }
+                while (readSoFar < totalLen) {
+                    int r = conn.bulkTransfer(bulkIn, buf, buf.length, timeoutMs);
+                    if (r <= 0) break;
+                    int toWrite = (int) Math.min(r, totalLen - readSoFar);
+                    if (toWrite > 0) dataOut.write(buf, 0, toWrite);
+                    readSoFar += r;
+                }
+                // Next loop iteration reads the RESPONSE container
+                continue;
+            }
+        }
+        return new PtpResult(0, dataOut.toByteArray());
     }
 
     private int sendCommandWithDataOut(int opcode, int tx, int[] params, byte[] payload) throws IOException {
@@ -339,39 +448,6 @@ public class SonyUsbPtpSession {
         return readResponseCode();
     }
 
-    private byte[] sendCommandWithDataIn(int opcode, int tx, int[] params) throws IOException {
-        byte[] cmd = CanonEosUsbPtpSession.buildCommandPacket(opcode, tx, params);
-        int sent = conn.bulkTransfer(bulkOut, cmd, cmd.length, 3000);
-        if (sent < 0) throw new IOException("USB bulk OUT failed for 0x" + Integer.toHexString(opcode));
-
-        byte[] buf = new byte[65536];
-        int n = conn.bulkTransfer(bulkIn, buf, buf.length, 5000);
-        if (n < 12) return null;
-
-        ByteBuffer hdr = ByteBuffer.wrap(buf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);
-        long totalLen = hdr.getInt() & 0xFFFFFFFFL;
-        int type = hdr.getShort() & 0xFFFF;
-        int code = hdr.getShort() & 0xFFFF;
-
-        if (type == PTP_CONTAINER_RESPONSE) {
-            return (code == PTP_RC_OK || code == PTP_RC_DEVICE_BUSY) ? new byte[0] : null;
-        }
-        if (type != PTP_CONTAINER_DATA) return null;
-
-        ByteArrayOutputStream payload = new ByteArrayOutputStream();
-        if (n > 12) payload.write(buf, 12, n - 12);
-        long readSoFar = n;
-        while (readSoFar < totalLen) {
-            int r = conn.bulkTransfer(bulkIn, buf, buf.length, 5000);
-            if (r <= 0) break;
-            payload.write(buf, 0, r);
-            readSoFar += r;
-        }
-        int rc = readResponseCode();
-        if (rc != PTP_RC_OK) return null;
-        return payload.toByteArray();
-    }
-
     private boolean streamCommandDataToFile(int opcode, int tx, int[] params, File outFile) throws IOException {
         byte[] cmd = CanonEosUsbPtpSession.buildCommandPacket(opcode, tx, params);
         int sent = conn.bulkTransfer(bulkOut, cmd, cmd.length, 4000);
@@ -387,12 +463,14 @@ public class SonyUsbPtpSession {
         if (type != PTP_CONTAINER_DATA || totalLen <= 12) return false;
 
         try (FileOutputStream fos = new FileOutputStream(outFile)) {
-            if (n > 12) fos.write(buf, 12, n - 12);
+            int firstBytes = (int) Math.min(n - 12, totalLen - 12);
+            if (firstBytes > 0) fos.write(buf, 12, firstBytes);
             long readSoFar = n;
             while (readSoFar < totalLen && running.get()) {
                 int r = conn.bulkTransfer(bulkIn, buf, buf.length, 15000);
                 if (r <= 0) break;
-                fos.write(buf, 0, r);
+                int toWrite = (int) Math.min(r, totalLen - readSoFar);
+                if (toWrite > 0) fos.write(buf, 0, toWrite);
                 readSoFar += r;
             }
             fos.flush();
@@ -435,12 +513,6 @@ public class SonyUsbPtpSession {
         return hdr.getShort() & 0xFFFF;
     }
 
-    /**
-     * Scans Sony SDIO_GetAllExtDevicePropInfo (0x9209) binary blob for property 0xD215
-     * (ObjectInMemory, DataType=0x0004 uint16).
-     * Layout: [0x15, 0xD2] propCode, [0x04, 0x00] dataType, [getSet], [isEnable], [factoryDefault:2], [currentValue:2]
-     * Returns uint16 value (0..65535), or -1 if not found.
-     */
     public static int parseObjectInMemoryFrom9209(byte[] data) {
         if (data == null || data.length < 10) return -1;
         for (int i = 0; i <= data.length - 10; i++) {

@@ -343,6 +343,10 @@ public class UsbOtgTetherManager {
                 }
                 return;
             }
+            String diag = sonySession.getLastDiagnostic();
+            if (diag != null && !diag.isEmpty()) {
+                callback.onStatusChanged("waiting", "Sony SDIO fallback (" + diag + ") -> MTP...");
+            }
             // Camera is in MTP mode instead of PC Remote -> fall through cleanly to MtpDevice below
         }
 
