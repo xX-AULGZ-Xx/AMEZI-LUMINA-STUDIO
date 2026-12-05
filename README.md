@@ -1,10 +1,10 @@
-# AMEZI Lumina Studio (`v2.5.11`) & Mobile (`v1.4.0`)
+# AMEZI Lumina Studio (`v2.5.11`) & Mobile (`v1.4.1`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.5.11` · Mobile `v1.4.0`)
+## Key Highlights (Desktop `v2.5.11` · Mobile `v1.4.1`)
 
 ### 16-bit RAW Develop, Pro Bradford WB & Capture One Pro 4-Zone HDR
 - **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGB16F / RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
@@ -54,7 +54,7 @@
 - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB (64-bit EDSDK + STA Message Pump + WPD Guard)**, **Direct USB WPD/MTP Pull (Sony / Nikon / Fuji)**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
 - Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
 
-### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.5.11` + `mobile-v1.4.0`)
+### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.5.11` + `mobile-v1.4.1`)
 - **Wi-Fi LAN / Tailscale Live Receiver (`Mobile Sync` Modal):** Displays a scannable **Pairing QR Code** (real LAN / Tailscale IP + Port + PIN status), **`Select Folder...`** destination picker (`Pictures/AMEZI_Mobile_Inbox/YYYY-MM-DD`), automatic Collection creation (`Mobile Sync · ...`), duplicate skip, and a **Live Incoming Feed with Thumbnails** featuring automatic Catalog & image auto-reload (SSE + 3s fallback poll), auto-select, chime, and clickable `Develop` Toast notifications.
 - **Non-Destructive Studio Handoff:** Receives original **RAW / JPEG + `EditRecipe` + Pick/Reject Flag + Star Rating** from AMEZI Lumina Mobile so you can seamlessly continue grading on Desktop GPU (or receive Baked Edited JPEGs with watermark/resize).
 - **USB Android Phone Pull:** Detects USB-connected Android phones (Windows WPD/MTP) and pulls photos from `AMEZI_Lumina` / `Pictures` / `DCIM` straight into the PC Catalog.
@@ -75,14 +75,14 @@
 - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
 - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
 
-### AMEZI Lumina Mobile (Android APK `v1.4.0` — `apps/mobile/`)
+### AMEZI Lumina Mobile (Android APK `v1.4.1` — `apps/mobile/`)
 - **Hybrid Standalone + 1-Tap QR PC Pairing (`Scan QR`):** Scan the PC `Mobile Sync` QR code with the rear camera (`BarcodeDetector` + offline `jsQR` fallback + `Scan from Image`) to pair over LAN/Tailscale and auto-test connection — send single, Picked, multi-selected, or auto-tethered photos (`RAW + EditRecipe` or `Baked JPEG`) straight to PC Studio.
 - **Pro Mobile RAW Engine & Portrait EXIF Support:**
   - Zero-RAM `RandomAccessFile` structured parser (TIFF IFD0/SubIFD `II`/`MM`, Nikon MakerNote `PreviewIFD`, Canon `.CR3` ISOBMFF `PRVW`, Fujifilm `.RAF` offset) with automatic **Android `ImageDecoder` (API 28+)** real RAW fallback when embedded previews are missing or `< 1200px`, plus **16-bit PC RAW Demosaic**.
   - End-to-end **Portrait EXIF Orientation (`0x0112`)** upright rotation for `.NEF`/`.CR2`/`.ARW`/`.JPG`, dynamic `w ↔ h` canvas & export aspect swap on `90°/270°` rotation, vertical crop ratios (`4:5`, `2:3`, `9:16`), and Library `Fit / Fill` toggle.
 - **3-Channel Native Android Tethering + Native File Filter (`All` / `JPEG Only` / `RAW Only`):**
-  - **High-Speed Burst Tether & Zero-Lag Performance (`v1.4.0`):** Non-blocking 2-thread Async Preview Executor, 4× larger `256 KB` USB Bulk-IN buffers, lightweight `320px` Grid Thumbnails (50× less WebView RAM), Serial FIFO Background Upload Queue (`Queue: N`), and **Fast Tether Mode (`1600px Burst Preview`)**.
-  - **Sony Alpha / ZV / FX USB-C OTG (`SonyUsbPtpSession`):** Native 3-phase SDIO PC Remote handshake (`0x9201`/`0x9202`/`0x9209`, 30s LCD Pairing confirmation wait), zero-OOM `0xFFFFC001` RAM streaming (`.ARW`/`.JPG`), **Remote Shutter (`0x9207`)**, and automatic MTP fallback.
+  - **High-Speed Burst Tether & Zero-Lag Performance (`v1.4.1`):** Non-blocking 2-thread Async Preview Executor, Android kernel-safe `64 KB` USB Bulk-IN buffers, lightweight `320px` Grid Thumbnails (50× less WebView RAM), Serial FIFO Background Upload Queue (`Queue: N`), and **Fast Tether Mode (`1600px Burst Preview`)**.
+  - **Sony Alpha / ZV / FX USB-C OTG (`SonyUsbPtpSession`):** Native 3-phase SDIO PC Remote handshake (`0x9201`/`0x9202`/`0x9209`, 30s LCD Pairing confirmation wait, automatic `0x201E` session reset on reconnect), zero-OOM `0xFFFFC001` RAM streaming (`.ARW`/`.JPG`), **Remote Shutter (`0x9207`)**, and automatic MTP fallback.
   - **Canon EOS Zero-BUSY USB-C OTG (`CanonEosUsbPtpSession`):** Raw USB Bulk PTP (`0x9114`/`0x9115`/`0xD11C`/`0x9116`/`0x9117`) unlocks the physical shutter with zero BUSY blink.
   - **Nikon DSLR & Z-Series USB-C OTG (`NikonUsbPtpSession`):** Non-blocking Nikon vendor `GetEvent (0x90C7)` + `0xC101` SDRAM & streaming `GetObject` for 50MB+ `.NEF` files without locking the shutter.
   - Embedded WiFi FTP Server (`:2121`) + Canon CCAPI, generic MTP fallback, and Scoped-Storage `MediaStore` Watched Folder with Background Foreground Service.
@@ -118,7 +118,7 @@
 ## Architecture
 
 - **`apps/desktop/`** — React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
-- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.4.0`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
+- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.4.1`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
 - **`backend/`** — Python 3.12 FastAPI local worker, SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
 - **`installer/`** — PyInstaller standalone packager (`amezi_lumina.spec`) and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
@@ -171,4 +171,4 @@ Requires JDK 21 & Android SDK (`android-35`):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\apps\mobile\scripts\build_release_apk.ps1
 ```
-Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.4.0_arm64.apk`
+Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.4.1_arm64.apk`

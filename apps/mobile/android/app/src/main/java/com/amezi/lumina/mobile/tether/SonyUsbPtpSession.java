@@ -120,10 +120,18 @@ public class SonyUsbPtpSession {
                 }
             }
 
-            // 2. OpenSession (txId = 1, sessionId = 1)
+            // 2. OpenSession (txId = 1, sessionId = 1) — if SessionAlreadyOpen (0x201E), reset cleanly first!
             PtpResult openRes;
             synchronized (ioLock) {
                 openRes = sendPtpWithRetry(PTP_OC_OPEN_SESSION, new int[]{1}, 4000, 3);
+                if (openRes.rc == PTP_RC_SESSION_ALREADY_OPEN) {
+                    try {
+                        sendPtpCommand(PTP_OC_CLOSE_SESSION, nextTx(), new int[0], 2000);
+                        Thread.sleep(150);
+                        openRes = sendPtpWithRetry(PTP_OC_OPEN_SESSION, new int[]{1}, 4000, 3);
+                    } catch (Exception ignored) {
+                    }
+                }
             }
             if (openRes.rc != PTP_RC_OK && openRes.rc != PTP_RC_SESSION_ALREADY_OPEN) {
                 lastDiagnostic = "OpenSession rc=0x" + Integer.toHexString(openRes.rc);
@@ -145,7 +153,7 @@ public class SonyUsbPtpSession {
                     downloadRamShot();
                     continue;
                 }
-                Thread.sleep(120);
+                Thread.sleep(180);
             }
             return true;
         } catch (InterruptedException ignored) {
@@ -482,7 +490,7 @@ public class SonyUsbPtpSession {
         int sent = conn.bulkTransfer(bulkOut, cmd, cmd.length, 4000);
         if (sent < 0) return false;
 
-        byte[] buf = new byte[262144]; // 256KB bulk buffer (4x fewer USB JNI round-trips)
+        byte[] buf = new byte[65536]; // Keep <= 64KB (Android usbdevfs bulkTransfer limit)
         int n = conn.bulkTransfer(bulkIn, buf, buf.length, 15000);
         if (n < 12) return false;
 
@@ -513,7 +521,7 @@ public class SonyUsbPtpSession {
             byte[] cmd = CanonEosUsbPtpSession.buildCommandPacket(opcode, tx, params);
             if (conn.bulkTransfer(bulkOut, cmd, cmd.length, 4000) < 0) return;
 
-            byte[] buf = new byte[262144];
+            byte[] buf = new byte[65536];
             int n = conn.bulkTransfer(bulkIn, buf, buf.length, 10000);
             if (n < 12) return;
             ByteBuffer hdr = ByteBuffer.wrap(buf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);
