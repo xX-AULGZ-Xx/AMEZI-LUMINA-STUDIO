@@ -8,6 +8,8 @@ export type RawDecodeMode = "auto" | "embedded_only" | "image_decoder" | "pc_16b
 export type RawPreviewSource = "embedded" | "image_decoder" | "pc_demosaic" | "original";
 
 export type ImmichUploadStatus = "idle" | "queued" | "uploading" | "uploaded" | "error";
+export type PcSyncStatus = "idle" | "uploading" | "synced" | "error";
+export type PcSendMode = "original_with_recipe" | "baked_jpeg";
 
 export interface MobilePhoto {
   id: string;
@@ -34,6 +36,7 @@ export interface MobilePhoto {
   immichStatus: ImmichUploadStatus;
   immichAssetId?: string;
   immichError?: string;
+  pcSyncStatus?: PcSyncStatus;
 }
 
 export interface MobilePreset {
@@ -60,6 +63,8 @@ export interface PcHybridSettings {
   pin: string;
   connected: boolean;
   autoDecodeRawViaPc: boolean;
+  autoSyncTetherToPc: boolean;
+  sendMode: PcSendMode;
   lastCheckedAt?: string;
   serverVersion?: string;
 }

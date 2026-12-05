@@ -8,6 +8,7 @@ import {
   Download,
   ImagePlus,
   Loader2,
+  Server,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -29,6 +30,8 @@ export const LibraryPage: React.FC = () => {
     setPhotoFlag,
     uploadPhotoToImmich,
     uploadPickedToImmich,
+    sendPhotoToPc,
+    sendPickedToPc,
     deletePhotos,
     immich,
     pcHybrid,
@@ -62,6 +65,14 @@ export const LibraryPage: React.FC = () => {
   const handleBatchUpload = async () => {
     for (const id of selectedIds) {
       await uploadPhotoToImmich(id);
+    }
+    setSelectMode(false);
+    setSelectedIds([]);
+  };
+
+  const handleBatchSendPc = async () => {
+    for (const id of selectedIds) {
+      await sendPhotoToPc(id);
     }
     setSelectMode(false);
     setSelectedIds([]);
@@ -146,6 +157,16 @@ export const LibraryPage: React.FC = () => {
             >
               {display.libraryFit === "contain" ? "Fit" : "Fill"}
             </button>
+            {pcHybrid.serverUrl && pickedCount > 0 && (
+              <button
+                className="btn"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                onClick={() => void sendPickedToPc()}
+                title="Send Picked photos + recipes to PC Studio"
+              >
+                <Server size={12} /> → PC
+              </button>
+            )}
             {immich.serverUrl && pickedCount > 0 && (
               <button
                 className="btn"
@@ -303,6 +324,15 @@ export const LibraryPage: React.FC = () => {
           >
             <Download size={13} /> Export
           </button>
+          {pcHybrid.serverUrl && (
+            <button
+              className="btn"
+              style={{ fontSize: 11.5, padding: "6px 8px" }}
+              onClick={() => void handleBatchSendPc()}
+            >
+              <Server size={13} /> PC
+            </button>
+          )}
           <button
             className="btn"
             style={{ fontSize: 11.5, padding: "6px 8px" }}

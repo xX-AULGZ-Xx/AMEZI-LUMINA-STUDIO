@@ -104,6 +104,7 @@ export const DevelopPage: React.FC = () => {
     setPhotoFlag,
     uploadPhotoToImmich,
     decodeRawViaPc,
+    sendPhotoToPc,
     showToast,
     setActiveTab,
   } = useMobileStore();
@@ -454,6 +455,21 @@ export const DevelopPage: React.FC = () => {
           <button className="btn" style={{ padding: "6px 7px" }} onClick={resetActiveRecipe} title="Reset">
             <RotateCcw size={14} />
           </button>
+          {pcHybrid.serverUrl && (
+            <button
+              className="btn"
+              style={{
+                padding: "6px 7px",
+                borderColor: photo.pcSyncStatus === "synced" ? "var(--ok)" : undefined,
+                color: photo.pcSyncStatus === "synced" ? "var(--ok)" : undefined,
+              }}
+              disabled={photo.pcSyncStatus === "uploading"}
+              onClick={() => void sendPhotoToPc(photo.id)}
+              title="Send Photo + EditRecipe to PC Studio"
+            >
+              <Server size={14} />
+            </button>
+          )}
           <button
             className="btn"
             style={{ padding: "6px 7px" }}

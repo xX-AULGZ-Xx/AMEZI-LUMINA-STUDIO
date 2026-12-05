@@ -127,3 +127,39 @@ export async function demosaicRawOnPc(params: {
   }
   return res.blob();
 }
+
+export async function uploadPhotoToPc(params: {
+  serverUrl: string;
+  pin: string;
+  blob: Blob;
+  fileName: string;
+  recipeJson?: string;
+  pickFlag?: string;
+  rating?: number;
+  deviceName?: string;
+  isBaked?: boolean;
+}): Promise<{ ok: boolean; duplicate: boolean; fileName: string; itemId?: string | null }> {
+  const base = normalizeServerUrl(params.serverUrl);
+  if (!base) throw new Error("PC Server URL is not configured");
+
+  const form = new FormData();
+  form.append("file", params.blob, params.fileName || "MobilePhoto.jpg");
+  form.append("recipe_json", params.recipeJson ?? "");
+  form.append("pick_flag", params.pickFlag ?? "none");
+  form.append("rating", String(params.rating ?? 0));
+  form.append("device_name", params.deviceName ?? "AMEZI Mobile");
+  form.append("is_baked", params.isBaked ? "true" : "false");
+
+  const headers = buildPcHeaders(params.pin);
+  delete headers.Accept;
+
+  const res = await fetch(`${base}/api/mobile/upload-photo`, {
+    method: "POST",
+    headers,
+    body: form,
+  });
+  if (!res.ok) {
+    throw new Error(`Send to PC failed (HTTP ${res.status})`);
+  }
+  return (await res.json()) as { ok: boolean; duplicate: boolean; fileName: string; itemId?: string | null };
+}

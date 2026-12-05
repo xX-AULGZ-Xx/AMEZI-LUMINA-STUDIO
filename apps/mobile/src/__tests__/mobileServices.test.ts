@@ -453,4 +453,29 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     expect(useMobileStore.getState().display.libraryColumns).toBe(4);
     expect(useMobileStore.getState().display.libraryFit).toBe("cover");
   });
+
+  it("uploads photo + EditRecipe + Pick/Rating from Mobile to PC Studio", async () => {
+    const { uploadPhotoToPc } = await import("../services/pcHybridClient");
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ ok: true, duplicate: false, fileName: "DSC_5001.NEF", itemId: "vc_99" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await uploadPhotoToPc({
+      serverUrl: "http://192.168.1.50:8765",
+      pin: "4321",
+      blob: new Blob(["rawbytes"], { type: "application/octet-stream" }),
+      fileName: "DSC_5001.NEF",
+      recipeJson: JSON.stringify({ basic: { exposure: 0.5 } }),
+      pickFlag: "pick",
+      rating: 4,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.itemId).toBe("vc_99");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://192.168.1.50:8765/api/mobile/upload-photo",
+      expect.objectContaining({ method: "POST" })
+    );
+  });
 });

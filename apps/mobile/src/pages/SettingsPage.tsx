@@ -735,6 +735,29 @@ export const SettingsPage: React.FC = () => {
                   />
                   Auto-Decode RAW to 16-bit on PC when connected
                 </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={pcHybrid.autoSyncTetherToPc}
+                    onChange={(e) => updatePcHybrid({ autoSyncTetherToPc: e.target.checked })}
+                  />
+                  Auto-Send incoming Tether shots to PC Studio
+                </label>
+                <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                  Send to PC Mode
+                  <select
+                    className="select"
+                    value={pcHybrid.sendMode}
+                    onChange={(e) =>
+                      updatePcHybrid({
+                        sendMode: e.target.value as "original_with_recipe" | "baked_jpeg",
+                      })
+                    }
+                  >
+                    <option value="original_with_recipe">Original RAW/JPEG + EditRecipe (Non-Destructive)</option>
+                    <option value="baked_jpeg">Baked Edited JPEG (with Watermark/Resize)</option>
+                  </select>
+                </label>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button className="btn btn-primary" style={{ flex: 1 }} disabled={testingPc} onClick={() => void handleTestPc()}>
                     {testingPc ? "Testing..." : "Test PC"}

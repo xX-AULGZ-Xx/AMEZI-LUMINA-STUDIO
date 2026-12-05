@@ -1165,6 +1165,33 @@ export const studioApi = {
 
   getTetherStatus: () => req<import("../types/studio").TetherStatus>("/api/tether/status"),
 
+  getMobileSyncStatus: () => req<MobileSyncStatus>("/api/mobile/sync/status"),
+
+  updateMobileSyncConfig: (patch: {
+    destFolder?: string;
+    organizeByDate?: boolean;
+    autoCollection?: boolean;
+    skipDuplicates?: boolean;
+    sessionName?: string;
+  }) =>
+    req<MobileSyncStatus>("/api/mobile/sync/config", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+
+  mobileSyncEventsUrl: () => `${API_BASE}/api/mobile/sync/events`,
+
+  listMobileUsbDevices: () => req<{ devices: MobileUsbDevice[] }>("/api/mobile/usb/devices"),
+
+  pullMobileUsbPhotos: (body: { deviceName: string; folderHint: string; maxFiles?: number }) =>
+    req<{ ok: boolean; pulledCount: number; importedCount: number; destFolder: string }>(
+      "/api/mobile/usb/pull",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
   startTether: (options: import("../types/studio").TetherStartOptions) =>
     req<import("../types/studio").TetherStatus>("/api/tether/start", {
       method: "POST",
@@ -1583,4 +1610,38 @@ export interface BackdropJobRecord {
   trigger: string;
   errors: string[];
   createdAt: string;
+}
+
+export interface MobileUploadRecord {
+  id: string | null;
+  fileName: string;
+  savedPath: string;
+  sizeBytes: number;
+  isRaw: boolean;
+  hasRecipe: boolean;
+  isBaked: boolean;
+  pickFlag: string;
+  rating: number;
+  deviceName: string;
+  receivedAt: string;
+  duplicate: boolean;
+}
+
+export interface MobileSyncStatus {
+  destFolder: string;
+  organizeByDate: boolean;
+  autoCollection: boolean;
+  skipDuplicates: boolean;
+  sessionName: string;
+  receivedCount: number;
+  recentUploads: MobileUploadRecord[];
+  lanIps: string[];
+  port: number;
+  primaryUrl: string;
+  pinEnabled: boolean;
+}
+
+export interface MobileUsbDevice {
+  name: string;
+  instanceId: string;
 }

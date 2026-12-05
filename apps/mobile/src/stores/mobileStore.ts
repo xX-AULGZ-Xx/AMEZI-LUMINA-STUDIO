@@ -12,7 +12,7 @@ import {
   savePersistedPhoto,
   updatePersistedPhotoMeta,
 } from "../services/libraryDb";
-import { demosaicRawOnPc } from "../services/pcHybridClient";
+import { demosaicRawOnPc, uploadPhotoToPc } from "../services/pcHybridClient";
 import { extractPreviewBlobFromFile } from "../services/rawPreviewJs";
 import { parseXmpPreset } from "../services/xmpParser";
 import type {
@@ -80,6 +80,8 @@ const DEFAULT_PC: PcHybridSettings = {
   pin: "",
   connected: false,
   autoDecodeRawViaPc: false,
+  autoSyncTetherToPc: false,
+  sendMode: "original_with_recipe",
   ...(saved.pcHybrid ?? {}),
 };
 
@@ -189,6 +191,8 @@ interface MobileStoreState {
   deletePhotos: (photoIds: string[]) => void;
   clearLibrary: () => void;
   decodeRawViaPc: (photoId: string) => Promise<boolean>;
+  sendPhotoToPc: (photoId: string) => Promise<boolean>;
+  sendPickedToPc: () => Promise<void>;
   updateImmich: (patch: Partial<ImmichSettings>) => void;
   updatePcHybrid: (patch: Partial<PcHybridSettings>) => void;
   updateTether: (patch: Partial<TetherSettings>) => void;
@@ -399,6 +403,9 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
 
     if (state.tether.autoUploadImmich && state.immich.serverUrl && state.immich.apiKey) {
       void get().uploadPhotoToImmich(photo.id);
+    }
+    if (state.pcHybrid.autoSyncTetherToPc && state.pcHybrid.serverUrl) {
+      void get().sendPhotoToPc(photo.id);
     }
   },
 
@@ -654,6 +661,93 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : "PC RAW Demosaic failed", "error");
       return false;
+    }
+  },
+
+  sendPhotoToPc: async (photoId) => {
+    const state = get();
+    const photo = state.photos.find((p) => p.id === photoId);
+    if (!photo) return false;
+    if (!state.pcHybrid.serverUrl) {
+      state.showToast("Configure Hybrid PC Server URL in Settings first", "error");
+      return false;
+    }
+
+    set((s) => ({
+      photos: s.photos.map((p) => (p.id === photoId ? { ...p, pcSyncStatus: "uploading" } : p)),
+    }));
+
+    try {
+      const sendBaked = state.pcHybrid.sendMode === "baked_jpeg";
+      let blob: Blob | null = null;
+      let sendFileName = photo.fileName;
+
+      if (sendBaked && typeof document !== "undefined") {
+        blob = await renderRecipeToJpegBlob(photo.previewUrl, photo.recipe, state.exportSettings.quality / 100, 4096, {
+          maxEdge: state.exportSettings.maxEdge,
+          format: "jpeg",
+          quality: state.exportSettings.quality / 100,
+          watermark:
+            state.exportSettings.watermark.mode !== "off" ? state.exportSettings.watermark : undefined,
+        });
+        sendFileName = photo.fileName.replace(/\.[^.]+$/, "") + "_AMEZI.jpg";
+      } else {
+        // Non-Destructive: prefer original RAW file when available on device
+        blob = rawFilesMap.get(photoId) ?? null;
+        if (!blob && photo.rawFilePath && Capacitor.isNativePlatform()) {
+          const res = await fetch(Capacitor.convertFileSrc(photo.rawFilePath));
+          if (res.ok) blob = await res.blob();
+        }
+        if (!blob) {
+          const res = await fetch(photo.previewUrl);
+          if (res.ok) blob = await res.blob();
+        }
+      }
+
+      if (!blob) throw new Error("Unable to read photo bytes for PC transfer");
+
+      const res = await uploadPhotoToPc({
+        serverUrl: state.pcHybrid.serverUrl,
+        pin: state.pcHybrid.pin,
+        blob,
+        fileName: sendFileName,
+        recipeJson: sendBaked ? "" : JSON.stringify(photo.recipe),
+        pickFlag: photo.pickFlag,
+        rating: photo.rating,
+        deviceName: "AMEZI Mobile",
+        isBaked: sendBaked,
+      });
+
+      set((s) => ({
+        photos: s.photos.map((p) => {
+          if (p.id !== photoId) return p;
+          const updated: MobilePhoto = { ...p, pcSyncStatus: "synced" };
+          schedulePersistMeta(updated);
+          return updated;
+        }),
+      }));
+      get().showToast(
+        res.duplicate ? `Already on PC: ${sendFileName}` : `Sent to PC: ${sendFileName}`,
+        "success"
+      );
+      return true;
+    } catch (err) {
+      set((s) => ({
+        photos: s.photos.map((p) => (p.id === photoId ? { ...p, pcSyncStatus: "error" } : p)),
+      }));
+      get().showToast(err instanceof Error ? err.message : "Failed to send to PC", "error");
+      return false;
+    }
+  },
+
+  sendPickedToPc: async () => {
+    const picked = get().photos.filter((p) => p.pickFlag === "pick" && p.pcSyncStatus !== "synced");
+    if (picked.length === 0) {
+      get().showToast("No pending Picked photos to send to PC", "info");
+      return;
+    }
+    for (const p of picked) {
+      await get().sendPhotoToPc(p.id);
     }
   },
 

@@ -10,6 +10,8 @@ export const TetherPage: React.FC = () => {
     tether,
     updateTether,
     rawEngine,
+    pcHybrid,
+    updatePcHybrid,
     presets,
     immich,
     photos,
@@ -334,6 +336,14 @@ export const TetherPage: React.FC = () => {
               onChange={(e) => updateTether({ autoUploadImmich: e.target.checked })}
             />
             <span>Auto-Upload incoming shots to Immich Album</span>
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+            <input
+              type="checkbox"
+              checked={pcHybrid.autoSyncTetherToPc}
+              onChange={(e) => updatePcHybrid({ autoSyncTetherToPc: e.target.checked })}
+            />
+            <span>Auto-Send incoming tether shots to PC Studio</span>
           </label>
           <button className="btn" onClick={() => testInputRef.current?.click()}>
             <Upload size={14} /> Test Tether Drop (Simulate Camera Shot)

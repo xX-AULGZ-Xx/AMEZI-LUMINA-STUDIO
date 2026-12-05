@@ -1,7 +1,8 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Cpu, Database, Download, FolderPlus, HelpCircle, Pause, Play, Radio, Settings, X } from "lucide-react";
-import { studioApi, type UpdateCheckResult } from "./api/client";
+import { Cpu, Database, Download, FolderPlus, HelpCircle, Pause, Play, Radio, Settings, Smartphone, X } from "lucide-react";
+import { studioApi, type MobileSyncStatus, type UpdateCheckResult } from "./api/client";
 import { CopySettingsModal } from "./components/CopySettingsModal";
+import { MobileSyncModal } from "./components/MobileSyncModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { SyncSettingsModal } from "./components/SyncSettingsModal";
 import { TetherHudBar } from "./components/TetherHudBar";
@@ -78,6 +79,8 @@ export const App: React.FC = () => {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [tetherModalOpen, setTetherModalOpen] = useState(false);
+  const [mobileSyncOpen, setMobileSyncOpen] = useState(false);
+  const [mobileSyncStatus, setMobileSyncStatus] = useState<MobileSyncStatus | null>(null);
   const [tetherChime, setTetherChime] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("amezi.tether.chime") !== "0";
@@ -184,6 +187,32 @@ export const App: React.FC = () => {
     }, 3000);
     return () => window.clearTimeout(timer);
   }, [backendStatus, autoCheckUpdates]);
+
+  // Phase 81: Live Mobile-to-PC SSE listener (auto-refreshes Catalog & shows Toast when Mobile sends a photo)
+  useEffect(() => {
+    if (backendStatus !== "ready") return;
+    studioApi.getMobileSyncStatus().then(setMobileSyncStatus).catch(() => {});
+    const es = new EventSource(studioApi.mobileSyncEventsUrl());
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as { type?: string; upload?: { fileName?: string; deviceName?: string } };
+        if (msg.type === "mobile_photo_received") {
+          studioApi.getMobileSyncStatus().then(setMobileSyncStatus).catch(() => {});
+          void bootstrap();
+          useToastStore.getState().pushToast({
+            title: `Mobile Sync: ${msg.upload?.fileName ?? "photo"}`,
+            message: `Received from ${msg.upload?.deviceName ?? "Mobile App"}`,
+            kind: "success",
+          });
+        }
+      } catch {
+        // ignore keepalive
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, [backendStatus, bootstrap]);
 
   // Poll background 16-bit preview queue only while active/paused (zero idle overhead)
   useEffect(() => {
@@ -668,6 +697,16 @@ export const App: React.FC = () => {
             <Cpu size={12} style={{ marginLeft: 2 }} />
           </button>
           <button
+            className="btn"
+            onClick={() => setMobileSyncOpen(true)}
+            title="Receive Photos from AMEZI Lumina Mobile App (Wi-Fi LAN / Tailscale / USB)"
+          >
+            <Smartphone size={13} />
+            {mobileSyncStatus && mobileSyncStatus.receivedCount > 0
+              ? `Mobile (${mobileSyncStatus.receivedCount})`
+              : "Mobile Sync"}
+          </button>
+          <button
             className={`btn ${tetherStatus.active ? "btn-primary" : ""}`}
             onClick={() => setTetherModalOpen(true)}
             title="Pro Live Tethering — Direct USB Camera, digiCamControl Remote, or Watched Folder"
@@ -774,6 +813,16 @@ export const App: React.FC = () => {
         onClose={() => setUpdateModalOpen(false)}
       />
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <MobileSyncModal
+        open={mobileSyncOpen}
+        status={mobileSyncStatus}
+        onStatusChange={setMobileSyncStatus}
+        onOpenPhoto={(vcId) => {
+          setActiveId(vcId);
+          setMode("develop");
+        }}
+        onClose={() => setMobileSyncOpen(false)}
+      />
       <TetherModal
         open={tetherModalOpen}
         status={tetherStatus}

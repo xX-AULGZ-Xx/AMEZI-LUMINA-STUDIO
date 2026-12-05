@@ -103,6 +103,7 @@ from app.core.studio_settings import (
     merge_and_save_studio_settings,
     reset_studio_settings,
 )
+from app.core.mobile_sync import MobileSyncManager
 from app.core.tether import TetherManager
 from app.models.registry import ModelRegistry
 from app.pipeline.ai_denoise import AiDenoiseStage
@@ -392,6 +393,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     preview_queue = BackgroundPreviewQueue(catalog, export_active_fn=job_manager.has_active_jobs, max_edge=2048)
     import_manager = ImportJobManager(catalog, max_workers=6, preview_queue=preview_queue)
     tether_manager = TetherManager(catalog)
+    mobile_sync_manager = MobileSyncManager(catalog)
     backdrop_manager = BackdropStudioManager(root_dir, catalog, stage_registry)
     tether_manager.set_on_new_shot_hook(backdrop_manager.handle_tether_shot)
     managed_imports_dir = root_dir / "imports"
@@ -3226,6 +3228,98 @@ connect();
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    class MobileSyncConfigReq(BaseModel):
+        destFolder: str | None = None
+        organizeByDate: bool | None = None
+        autoCollection: bool | None = None
+        skipDuplicates: bool | None = None
+        sessionName: str | None = None
+
+    class MobileUsbPullReq(BaseModel):
+        deviceName: str
+        folderHint: str = "AMEZI_Lumina"
+        maxFiles: int = 80
+
+    @app.get("/api/mobile/sync/status")
+    def mobile_sync_status(request: Request) -> dict[str, Any]:
+        port = request.url.port or 8765
+        pin_enabled = bool(studio_settings.get("studioPin"))
+        return mobile_sync_manager.status(port=port, pin_enabled=pin_enabled)
+
+    @app.post("/api/mobile/sync/config")
+    def mobile_sync_update_config(body: MobileSyncConfigReq, request: Request) -> dict[str, Any]:
+        mobile_sync_manager.update_config(
+            dest_folder=body.destFolder,
+            organize_by_date=body.organizeByDate,
+            auto_collection=body.autoCollection,
+            skip_duplicates=body.skipDuplicates,
+            session_name=body.sessionName,
+        )
+        port = request.url.port or 8765
+        pin_enabled = bool(studio_settings.get("studioPin"))
+        return mobile_sync_manager.status(port=port, pin_enabled=pin_enabled)
+
+    @app.post("/api/mobile/upload-photo")
+    async def mobile_upload_photo(
+        file: UploadFile = File(...),
+        recipe_json: str = Form(""),
+        pick_flag: str = Form("none"),
+        rating: int = Form(0),
+        device_name: str = Form("AMEZI Mobile"),
+        is_baked: bool = Form(False),
+    ) -> dict[str, Any]:
+        """Phase 81 Mobile-to-PC Live Upload: receives RAW/JPEG + EditRecipe + Pick/Rating into PC Catalog."""
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty photo upload")
+        try:
+            return await mobile_sync_manager.receive_upload(
+                file_bytes=raw_bytes,
+                file_name=file.filename or "MobilePhoto.jpg",
+                recipe_json=recipe_json or None,
+                pick_flag=pick_flag,
+                rating=rating,
+                device_name=device_name,
+                is_baked=is_baked,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mobile/sync/events")
+    async def mobile_sync_events() -> StreamingResponse:
+        q = mobile_sync_manager.subscribe()
+
+        async def gen():
+            try:
+                yield f"data: {json.dumps({'type': 'connected'})}\n\n"
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=20.0)
+                        yield f"data: {json.dumps(ev)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                mobile_sync_manager.unsubscribe(q)
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    @app.get("/api/mobile/usb/devices")
+    def mobile_usb_devices() -> dict[str, Any]:
+        return {"devices": mobile_sync_manager.detect_usb_android_devices()}
+
+    @app.post("/api/mobile/usb/pull")
+    async def mobile_usb_pull(body: MobileUsbPullReq) -> dict[str, Any]:
+        if not body.deviceName.strip():
+            raise HTTPException(status_code=400, detail="deviceName is required")
+        try:
+            return await mobile_sync_manager.pull_from_usb_android(
+                device_name=body.deviceName.strip(),
+                folder_hint=body.folderHint,
+                max_files=body.maxFiles,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Single-Port Studio Server: serve built React SPA (supports PyInstaller frozen bundle & dev repo)
     repo_root = Path(__file__).resolve().parents[2]

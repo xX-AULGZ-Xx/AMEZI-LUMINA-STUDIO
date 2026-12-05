@@ -79,7 +79,7 @@ try {
     $apkSrc = Join-Path $androidDir "app\build\outputs\apk\release\app-release.apk"
     $outDir = Join-Path $mobileRoot "output"
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $apkDest = Join-Path $outDir "AMEZI_Lumina_Mobile_v1.3.0_arm64.apk"
+    $apkDest = Join-Path $outDir "AMEZI_Lumina_Mobile_v1.3.1_arm64.apk"
     Copy-Item -Force $apkSrc $apkDest
     $mb = [math]::Round((Get-Item $apkDest).Length / 1MB, 2)
     Write-Host "SUCCESS! Signed arm64 Release APK ready: $apkDest ($mb MB)" -ForegroundColor Green
