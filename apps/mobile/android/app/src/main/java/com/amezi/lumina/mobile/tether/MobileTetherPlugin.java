@@ -185,6 +185,14 @@ public class MobileTetherPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void triggerShutter(PluginCall call) {
+        boolean ok = usbManager != null && usbManager.triggerShutter();
+        JSObject ret = new JSObject();
+        ret.put("triggered", ok);
+        call.resolve(ret);
+    }
+
     private void stopInternal() {
         active = false;
         if (ftpServer != null) {

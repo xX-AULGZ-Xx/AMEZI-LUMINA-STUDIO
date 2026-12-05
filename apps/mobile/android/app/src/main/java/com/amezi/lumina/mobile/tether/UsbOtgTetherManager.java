@@ -38,6 +38,7 @@ public class UsbOtgTetherManager {
     private static final String ACTION_USB_PERMISSION = "com.amezi.lumina.mobile.USB_PERMISSION";
     public static final int CANON_USB_VENDOR_ID = 0x04A9;
     public static final int NIKON_USB_VENDOR_ID = 0x04B0;
+    public static final int SONY_USB_VENDOR_ID = 0x054C;
 
     private final Context context;
     private final File incomingDir;
@@ -51,6 +52,7 @@ public class UsbOtgTetherManager {
     private volatile CancellationSignal eventCancelSignal;
     private volatile MtpDevice activeMtp;
     private volatile NikonUsbPtpSession activeNikon;
+    private volatile SonyUsbPtpSession activeSony;
 
     public UsbOtgTetherManager(Context context, File incomingDir, TetherCallback callback) {
         this(context, incomingDir, callback, "all");
@@ -79,6 +81,15 @@ public class UsbOtgTetherManager {
         return mfg.contains("nikon") || prod.contains("nikon");
     }
 
+    public static boolean isSonyDevice(UsbDevice device) {
+        if (device == null) return false;
+        if (device.getVendorId() == SONY_USB_VENDOR_ID) return true;
+        String mfg = device.getManufacturerName() != null ? device.getManufacturerName().toLowerCase(Locale.US) : "";
+        String prod = device.getProductName() != null ? device.getProductName().toLowerCase(Locale.US) : "";
+        return mfg.contains("sony") || prod.contains("sony") || prod.contains("ilce")
+            || prod.contains("zv-") || prod.contains("fx3") || prod.contains("dsc-");
+    }
+
     public List<String> listConnectedCameras() {
         List<String> out = new ArrayList<>();
         UsbManager usbManager = (UsbManager) context.getSystemService(Context.USB_SERVICE);
@@ -91,6 +102,8 @@ public class UsbOtgTetherManager {
                 label = label.trim() + " [Anti-BUSY Event Mode]";
             } else if (isNikonDevice(d)) {
                 label = label.trim() + " [Nikon PTP Event Mode]";
+            } else if (isSonyDevice(d)) {
+                label = label.trim() + " [Sony PC Remote SDIO Mode]";
             }
             out.add(label.trim());
         }
@@ -149,6 +162,10 @@ public class UsbOtgTetherManager {
      * One-shot manual pull of any new photos not yet imported (safe for Canon when triggered between shots).
      */
     public int pullNewShotsOnce() {
+        SonyUsbPtpSession sony = activeSony;
+        if (sony != null) {
+            return sony.pullNewShotsOnce();
+        }
         NikonUsbPtpSession nikon = activeNikon;
         if (nikon != null) {
             return nikon.pullNewShotsOnce();
@@ -172,6 +189,14 @@ public class UsbOtgTetherManager {
             }
         }
         return pulled;
+    }
+
+    public boolean triggerShutter() {
+        SonyUsbPtpSession sony = activeSony;
+        if (sony != null) {
+            return sony.triggerShutter();
+        }
+        return false;
     }
 
     private UsbDevice pickFirstDevice(UsbManager usbManager) {
@@ -292,6 +317,33 @@ public class UsbOtgTetherManager {
                 return;
             }
             // Legacy Nikon without 0x90C7: fall through cleanly to standard MtpDevice below
+        }
+
+        // Sony Alpha / ZV / FX: run 3-phase SDIO PC Remote handshake (0x9201/0x9202/0x9209/0xFFFFC001)
+        if (isSonyDevice(device)) {
+            SonyUsbPtpSession sonySession = new SonyUsbPtpSession(
+                device,
+                conn,
+                incomingDir,
+                callback,
+                running,
+                fileFilter
+            );
+            activeSony = sonySession;
+            boolean handled = false;
+            try {
+                handled = sonySession.run();
+            } finally {
+                activeSony = null;
+            }
+            if (handled) {
+                try {
+                    conn.close();
+                } catch (Exception ignored) {
+                }
+                return;
+            }
+            // Camera is in MTP mode instead of PC Remote -> fall through cleanly to MtpDevice below
         }
 
         MtpDevice mtp = new MtpDevice(device);

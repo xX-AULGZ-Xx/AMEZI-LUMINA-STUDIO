@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
-import { FolderSearch, QrCode, Radio, RefreshCw, Usb, Wifi, Upload, type LucideIcon } from "lucide-react";
+import { Camera, FolderSearch, QrCode, Radio, RefreshCw, Usb, Wifi, Upload, type LucideIcon } from "lucide-react";
 import { MobileTether } from "../plugins/mobileTether";
 import { useMobileStore } from "../stores/mobileStore";
 import type { TetherChannel, TetherFileFilter } from "../types/mobile";
@@ -269,9 +269,10 @@ export const TetherPage: React.FC = () => {
               </button>
             </div>
             {usbCameras.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                Plug your camera via USB-C OTG cable, then tap Scan USB or Start Tether. Canon EOS (Zero-BUSY) &amp;
-                Nikon DSLR/Z-Series (PTP 0x90C7 Event Mode + SDRAM/Card streaming) run without locking the shutter.
+              <div style={{ fontSize: 12, color: "var(--text-2)", lineHeight: 1.45 }}>
+                Plug your camera via USB-C OTG cable, then tap Scan USB or Start Tether.
+                <br />• <b>Sony Alpha/ZV/FX:</b> ตั้ง <b>USB Connection Mode → PC Remote</b> (และ <b>Save Dest. → PC+Camera</b>) หน้าจอ <code>-PC-</code> จะเปลี่ยนเป็นสีขาวและดึงภาพสดอัตโนมัติ
+                <br />• <b>Canon EOS (Zero-BUSY) &amp; Nikon (PTP 0x90C7):</b> ทำงานอัตโนมัติโดยไม่ล็อกชัตเตอร์
               </div>
             ) : (
               usbCameras.map((cam, idx) => (
@@ -281,16 +282,31 @@ export const TetherPage: React.FC = () => {
               ))
             )}
             {tether.active && (
-              <button
-                className="btn"
-                style={{ fontSize: 12 }}
-                onClick={async () => {
-                  const n = await MobileTether.pullUsbNow();
-                  showToast(n > 0 ? `Pulled ${n} new shot${n > 1 ? "s" : ""}` : "No new shots found on card", "info");
-                }}
-              >
-                <RefreshCw size={13} /> Pull New Shots Now (Safe Manual Sync)
-              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  className="btn btn-primary"
+                  style={{ flex: 1, fontSize: 12 }}
+                  onClick={async () => {
+                    const ok = await MobileTether.triggerShutter();
+                    showToast(
+                      ok ? "Remote Shutter triggered!" : "Remote Shutter requires Sony PC Remote mode",
+                      ok ? "success" : "info"
+                    );
+                  }}
+                >
+                  <Camera size={13} /> Remote Shutter
+                </button>
+                <button
+                  className="btn"
+                  style={{ flex: 1, fontSize: 12 }}
+                  onClick={async () => {
+                    const n = await MobileTether.pullUsbNow();
+                    showToast(n > 0 ? `Pulled ${n} new shot${n > 1 ? "s" : ""}` : "No new shots found", "info");
+                  }}
+                >
+                  <RefreshCw size={13} /> Pull Now
+                </button>
+              </div>
             )}
           </div>
         )}
