@@ -55,7 +55,12 @@ from app.core.backdrop_studio import (
 from app.core.import_queue import BackgroundPreviewQueue, ImportJobManager, collect_supported_files
 from app.updater import check_for_updates, update_downloader
 from app.version import APP_VERSION
-from app.core.job_queue import BatchJobManager
+from app.core.job_queue import (
+    BatchJobManager,
+    export_single_item,
+    finalize_gpu_export_bytes,
+    prepare_gpu_export_payload,
+)
 from app.core.raw_loader import (
     clear_proxy_cache,
     ensure_proxy_and_thumbnail,
@@ -271,6 +276,14 @@ class BatchExportReq(BaseModel):
     itemIds: list[str]
     settings: ExportSettings
     recipes: list[ExportSettings] | None = None
+
+
+class GpuExportPrepareReq(BaseModel):
+    vcId: str
+    settings: ExportSettings
+    recipes: list[ExportSettings] | None = None
+    maxTextureSize: int = 8192
+    seq: int = 1
 
 
 class FsMkdirReq(BaseModel):
@@ -2073,6 +2086,96 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if not job_manager.cancel_job(job_id):
             raise HTTPException(status_code=404, detail="Job not found")
         return {"ok": True, "jobId": job_id}
+
+    @app.post("/api/export/gpu-prepare")
+    def gpu_export_prepare(body: GpuExportPrepareReq) -> Response:
+        """
+        Stage 1 of Hybrid GPU Export:
+        Returns binary `[4-byte LE meta_len][UTF-8 JSON meta][RGB16F float16 or DirectML PNG payload]`
+        so the Offscreen WebGL2 GPU runner can render Develop color/tone/HSL/LUT in ~25ms.
+        """
+        try:
+            item = catalog.get_virtual_copy(body.vcId)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        recipe = EditRecipe.model_validate(item["recipe"])
+        settings_list = body.recipes if (body.recipes and len(body.recipes) > 0) else [body.settings]
+        res = prepare_gpu_export_payload(
+            item=item,
+            recipe=recipe,
+            settings_list=settings_list,
+            registry=stage_registry,
+            cache_dir=catalog.cache_dir,
+            max_texture_size=body.maxTextureSize,
+        )
+        payload: bytes = res.pop("payload", b"")
+        res["fileName"] = item.get("fileName", body.vcId)
+        meta_bytes = json.dumps(res, separators=(",", ":")).encode("utf-8")
+        header = len(meta_bytes).to_bytes(4, byteorder="little", signed=False)
+        return Response(content=header + meta_bytes + payload, media_type="application/octet-stream")
+
+    @app.post("/api/export/gpu-finalize")
+    async def gpu_export_finalize(
+        vcId: str = Form(...),
+        seq: int = Form(1),
+        settingsJson: str = Form(...),
+        recipesJson: str = Form(""),
+        image: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        """
+        Stage 3 of Hybrid GPU Export:
+        Receives GPU-rendered lossless PNG bytes and executes Multi-Recipe Resize, Output Sharpening,
+        Color Space, Watermark, EXIF copy/strip, and JPEG/WebP/PNG/TIFF8 + KB-limit encoding.
+        """
+        try:
+            item = catalog.get_virtual_copy(vcId)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        base_settings = ExportSettings.model_validate_json(settingsJson)
+        if recipesJson.strip():
+            raw_list = json.loads(recipesJson)
+            settings_list = [ExportSettings.model_validate(r) for r in raw_list]
+        else:
+            settings_list = [base_settings]
+
+        img_bytes = await image.read()
+        result = await asyncio.to_thread(
+            finalize_gpu_export_bytes,
+            img_bytes,
+            item,
+            settings_list,
+            int(seq),
+            stage_registry,
+        )
+        return result
+
+    @app.post("/api/export/gpu-fallback")
+    async def gpu_export_fallback(body: GpuExportPrepareReq) -> dict[str, Any]:
+        """Automatic 16-bit CPU fallback for single items (e.g. TIFF16 or 2x AI Upscale)."""
+        try:
+            item = catalog.get_virtual_copy(body.vcId)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        settings_list = body.recipes if (body.recipes and len(body.recipes) > 0) else [body.settings]
+
+        def _run() -> list[str]:
+            outs: list[str] = []
+            for rec in settings_list:
+                saved = export_single_item(
+                    item,
+                    rec,
+                    stage_registry,
+                    seq=int(body.seq),
+                    cache_dir=catalog.cache_dir,
+                )
+                outs.append(str(saved))
+            return outs
+
+        outputs = await asyncio.to_thread(_run)
+        return {"outputs": outputs, "skipped": 0}
 
     @app.get("/api/export/preview/{vc_id}")
     def export_edited_preview(

@@ -17,6 +17,8 @@ import { useStudioStore } from "../stores/studioStore";
 import type { ExportSettings } from "../types/studio";
 import { FolderPickerModal } from "./FolderPickerModal";
 import { setTaskbarProgress } from "../utils/nativeBridge";
+import { isWebGL2ExportSupported, runGpuBatchExport } from "../engine/gpuExportRunner";
+import { useToastStore } from "../stores/toastStore";
 
 interface ExportPresetEntry {
   id: string;
@@ -655,31 +657,91 @@ export const BatchExportModal: React.FC = () => {
     setCheckedRecipeIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const gpuAbortRef = useRef<AbortController | null>(null);
+  const [gpuTelemetry, setGpuTelemetry] = useState<{ engineLabel: string; photosPerSec: number } | null>(null);
+
   const handleStartExport = async () => {
     if (targetIds.length === 0) return;
     autoOpenedJobRef.current = null;
-    if (isMultiRecipe) {
-      const recipesPayload: ExportSettings[] = checkedRecipes.map((p) => ({
-        ...settings,
-        ...p.patch,
-        outputDir: settings.outputDir,
-        sameFolderAsOriginal: settings.sameFolderAsOriginal,
-        subfolder: settings.subfolder,
-        concurrency: settings.concurrency,
-        creator: settings.creator,
-        copyright: settings.copyright,
-        recipeLabel: p.name,
-        watermark: { ...settings.watermark, ...(p.patch.watermark ?? {}) },
-      }));
-      const job = await studioApi.startBatchExport(targetIds, settings, recipesPayload);
-      setActiveJob(job);
-      return;
+    const recipesPayload: ExportSettings[] | undefined = isMultiRecipe
+      ? checkedRecipes.map((p) => ({
+          ...settings,
+          ...p.patch,
+          outputDir: settings.outputDir,
+          sameFolderAsOriginal: settings.sameFolderAsOriginal,
+          subfolder: settings.subfolder,
+          concurrency: settings.concurrency,
+          creator: settings.creator,
+          copyright: settings.copyright,
+          recipeLabel: p.name,
+          watermark: { ...settings.watermark, ...(p.patch.watermark ?? {}) },
+        }))
+      : undefined;
+
+    const useGpu = settings.gpuAccelerate !== false && isWebGL2ExportSupported();
+    if (useGpu) {
+      const byId = new Map(items.map((it) => [it.id, it]));
+      const targetItems = targetIds
+        .map((id) => byId.get(id))
+        .filter((it): it is NonNullable<typeof it> => Boolean(it));
+      if (targetItems.length > 0) {
+        const ac = new AbortController();
+        gpuAbortRef.current = ac;
+        setGpuTelemetry({ engineLabel: "GPU WebGL2", photosPerSec: 0 });
+        try {
+          const finalSnap = await runGpuBatchExport({
+            items: targetItems,
+            settings,
+            recipes: recipesPayload,
+            signal: ac.signal,
+            onProgress: (p) => {
+              setGpuTelemetry({ engineLabel: p.engineLabel, photosPerSec: p.photosPerSec });
+              setActiveJob({
+                jobId: p.jobId,
+                status: p.status,
+                current: p.current,
+                total: p.total,
+                filename: p.filename,
+                etaMs: p.etaMs,
+                outputs: p.outputs,
+                errors: p.errors,
+              });
+            },
+          });
+          if (finalSnap.status === "completed" || finalSnap.status === "completed_with_errors") {
+            const firstOut = finalSnap.outputs[0] ?? "";
+            const outDir = firstOut ? firstOut.replace(/[\\/][^\\/]+$/, "") : "";
+            useToastStore.getState().pushToast({
+              kind: finalSnap.errors.length > 0 ? "warning" : "success",
+              title: finalSnap.errors.length > 0 ? "GPU Export Completed with Warnings" : "GPU Export Complete",
+              message: `${finalSnap.outputs.length} file(s) · ${finalSnap.engineLabel}${finalSnap.photosPerSec > 0 ? ` (${finalSnap.photosPerSec} img/s)` : ""}`,
+              actionLabel: outDir ? "Open Folder" : undefined,
+              onAction: outDir ? () => void studioApi.openExportFolder(outDir) : undefined,
+              sound: true,
+              osNotify: true,
+            });
+          }
+          return;
+        } catch {
+          // Seamless fallback to backend CPU queue if WebGL2 context fails
+        } finally {
+          gpuAbortRef.current = null;
+        }
+      }
     }
-    const job = await studioApi.startBatchExport(targetIds, settings);
+
+    setGpuTelemetry(null);
+    const job = recipesPayload
+      ? await studioApi.startBatchExport(targetIds, settings, recipesPayload)
+      : await studioApi.startBatchExport(targetIds, settings);
     setActiveJob(job);
   };
 
   const handleCancelExport = async () => {
+    if (gpuAbortRef.current) {
+      gpuAbortRef.current.abort();
+      return;
+    }
     if (!activeJob) return;
     try {
       await studioApi.cancelExportJob(activeJob.jobId);
@@ -1358,6 +1420,19 @@ export const BatchExportModal: React.FC = () => {
                   />
                   <span>Open output folder automatically when export finishes</span>
                 </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-1)", cursor: "pointer", marginTop: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={settings.gpuAccelerate !== false}
+                    onChange={(e) => setSettings({ ...settings, gpuAccelerate: e.target.checked })}
+                  />
+                  <span>
+                    GPU Accelerated Export (WebGL2 16-bit + DirectML)
+                    {settings.format === "tiff16" && (
+                      <span style={{ color: "var(--text-2)", marginLeft: 5 }}>(TIFF 16-bit uses CPU automatically)</span>
+                    )}
+                  </span>
+                </label>
               </div>
             </ExportSection>
 
@@ -2003,6 +2078,22 @@ export const BatchExportModal: React.FC = () => {
               <span>
                 {activeJob.status.toUpperCase()} — {activeJob.current}/{activeJob.total}{" "}
                 {activeJob.filename}
+                {gpuTelemetry && (
+                  <span
+                    style={{
+                      marginLeft: 6,
+                      padding: "1px 6px",
+                      borderRadius: 4,
+                      fontSize: 10,
+                      fontWeight: 600,
+                      background: "rgba(56,189,248,0.18)",
+                      color: "#38bdf8",
+                    }}
+                  >
+                    {gpuTelemetry.engineLabel}
+                    {gpuTelemetry.photosPerSec > 0 ? ` · ${gpuTelemetry.photosPerSec} img/s` : ""}
+                  </span>
+                )}
                 {activeJob.etaMs > 0 ? ` · ETA ${Math.ceil(activeJob.etaMs / 1000)}s` : ""}
               </span>
               <span>{pct}%</span>

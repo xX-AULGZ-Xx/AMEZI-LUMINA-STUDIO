@@ -77,17 +77,22 @@ export async function getNativeDesktopInfo(): Promise<NativeDesktopInfo | null> 
   }
 }
 
+let nativeDialogInFlight = false;
+
 export async function pickNativeFolder(
   initialPath?: string,
   title = "Select Folder",
 ): Promise<string | null> {
   const api = getApi();
-  if (!api?.pick_folder) return null;
+  if (!api?.pick_folder || nativeDialogInFlight) return null;
+  nativeDialogInFlight = true;
   try {
     const res = await api.pick_folder(initialPath || "", title);
     return typeof res === "string" && res.trim() ? res.trim() : null;
   } catch {
     return null;
+  } finally {
+    nativeDialogInFlight = false;
   }
 }
 
@@ -98,12 +103,15 @@ export async function pickNativeFiles(
   initialDir = "",
 ): Promise<string[]> {
   const api = getApi();
-  if (!api?.pick_files) return [];
+  if (!api?.pick_files || nativeDialogInFlight) return [];
+  nativeDialogInFlight = true;
   try {
     const res = await api.pick_files(title, fileTypes, allowMultiple, initialDir);
     return Array.isArray(res) ? res.filter((p): p is string => typeof p === "string" && p.length > 0) : [];
   } catch {
     return [];
+  } finally {
+    nativeDialogInFlight = false;
   }
 }
 

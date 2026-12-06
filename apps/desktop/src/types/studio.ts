@@ -740,6 +740,7 @@ export interface ExportSettings {
   outputDir: string;
   sameFolderAsOriginal?: boolean;
   openFolderWhenDone?: boolean;
+  gpuAccelerate?: boolean;
   recipeLabel?: string | null;
   subfolder?: string | null;
   conflictMode?: "unique" | "overwrite" | "skip";

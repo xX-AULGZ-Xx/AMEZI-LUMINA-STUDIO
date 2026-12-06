@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, Folder, FolderPlus, HardDrive, X } from "lucide-react";
 import { studioApi } from "../api/client";
 import { isNativeDesktop, pickNativeFolder } from "../utils/nativeBridge";
@@ -38,6 +38,14 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   const [newFolderName, setNewFolderName] = useState("");
   const [err, setErr] = useState<string | null>(null);
 
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const initialPathRef = useRef(initialPath);
+  initialPathRef.current = initialPath;
+  const nativeDialogActiveRef = useRef(false);
+
   const loadFolder = useCallback(async (targetPath: string) => {
     setLoading(true);
     setErr(null);
@@ -53,20 +61,24 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    if (isNativeDesktop()) {
-      void pickNativeFolder(initialPath, "Select Folder").then((picked) => {
-        if (cancelled) return;
-        if (picked) {
-          onSelect(picked);
-        }
-        onClose();
-      });
-      return () => {
-        cancelled = true;
-      };
+    if (!open) {
+      nativeDialogActiveRef.current = false;
+      return;
     }
+    if (isNativeDesktop()) {
+      // Strictly edge-triggered on open=true: ignore parent re-renders while Windows Explorer dialog is open
+      if (nativeDialogActiveRef.current) return;
+      nativeDialogActiveRef.current = true;
+      void pickNativeFolder(initialPathRef.current, "Select Folder").then((picked) => {
+        nativeDialogActiveRef.current = false;
+        if (picked) {
+          onSelectRef.current(picked);
+        }
+        onCloseRef.current();
+      });
+      return;
+    }
+    let cancelled = false;
     void studioApi
       .getFsRoots()
       .then((res) => {
@@ -74,7 +86,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
         setQuickAccess(res.quickAccess);
         setDrives(res.drives);
         const start =
-          initialPath?.trim() ||
+          initialPathRef.current?.trim() ||
           res.quickAccess.find((q) => q.name === "Pictures")?.path ||
           res.quickAccess[0]?.path ||
           res.drives[0]?.path ||
@@ -85,7 +97,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, initialPath, loadFolder, onSelect, onClose]);
+  }, [open, loadFolder]);
 
   if (!open || isNativeDesktop()) return null;
 

@@ -139,6 +139,7 @@ class NativeDesktopBridge:
         self._secondary: dict[str, Any] = {}
         self._pending_paths: list[str] = list(initial_paths or [])
         self._lock = threading.Lock()
+        self._dialog_lock = threading.Lock()
         self._state = load_window_state()
         self._close_to_tray = bool(self._state.get("closeToTray", False))
         self._force_exit = False
@@ -216,6 +217,8 @@ class NativeDesktopBridge:
     def pick_folder(self, initial_dir: str = "", title: str = "Select Folder") -> str | None:
         if self._window is None:
             return None
+        if not self._dialog_lock.acquire(blocking=False):
+            return None
         try:
             import webview
 
@@ -229,6 +232,8 @@ class NativeDesktopBridge:
                 return res
         except Exception:
             pass
+        finally:
+            self._dialog_lock.release()
         return None
 
     def pick_files(
@@ -239,6 +244,8 @@ class NativeDesktopBridge:
         initial_dir: str = "",
     ) -> list[str]:
         if self._window is None:
+            return []
+        if not self._dialog_lock.acquire(blocking=False):
             return []
         try:
             import webview
@@ -259,6 +266,8 @@ class NativeDesktopBridge:
                 return [res]
         except Exception:
             pass
+        finally:
+            self._dialog_lock.release()
         return []
 
     def reveal_in_explorer(self, path: str) -> bool:

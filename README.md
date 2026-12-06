@@ -1,10 +1,10 @@
-# AMEZI Lumina Studio (`v2.6.1`) & Mobile (`v1.4.2`)
+# AMEZI Lumina Studio (`v2.6.2`) & Mobile (`v1.4.2`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.6.1` · Mobile `v1.4.2`)
+## Key Highlights (Desktop `v2.6.2` · Mobile `v1.4.2`)
 
 ### Windows Native Desktop App & Pro Responsive Workspace (`v2.6.1`)
 - **Pure-`ctypes` Win32 Native Shell + Edge WebView2:** Windows 11/10 **DWM Dark Title Bar (`#111318`)**, AppUserModelID taskbar grouping, persistent window geometry, **Instant Win32 Splash Screen (`< 50 ms`)**, persistent WebView2 profile (`~/.amezi_lumina/webview2`), and production browser context-menu lock.
@@ -61,7 +61,7 @@
 - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB (64-bit EDSDK + STA Message Pump + WPD Guard)**, **Direct USB WPD/MTP Pull (Sony / Nikon / Fuji)**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
 - Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
 
-### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.6.1` + `mobile-v1.4.2`)
+### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.6.2` + `mobile-v1.4.2`)
 - **Wi-Fi LAN / Tailscale Live Receiver (`Mobile Sync` Modal):** Displays a scannable **Pairing QR Code** (real LAN / Tailscale IP + Port + PIN status), **`Select Folder...`** destination picker (`Pictures/AMEZI_Mobile_Inbox/YYYY-MM-DD`), automatic Collection creation (`Mobile Sync · ...`), duplicate skip, and a **Live Incoming Feed with Thumbnails** featuring automatic Catalog & image auto-reload (SSE + 3s fallback poll), auto-select, chime, and clickable `Develop` Toast notifications.
 - **Non-Destructive Studio Handoff:** Receives original **RAW / JPEG + `EditRecipe` + Pick/Reject Flag + Star Rating** from AMEZI Lumina Mobile so you can seamlessly continue grading on Desktop GPU (or receive Baked Edited JPEGs with watermark/resize).
 - **USB Android Phone Pull:** Detects USB-connected Android phones (Windows WPD/MTP) and pulls photos from `AMEZI_Lumina` / `Pictures` / `DCIM` straight into the PC Catalog.
@@ -73,7 +73,7 @@
   - **Safe Verified Move:** Cross-drive moves write to `.amezi_tmp` → verify exact byte size → atomic replace → unlink source (prevents data loss on SD card/drive disconnect).
   - **Auto `.xmp` Sidecar & Second Copy Backup:** Automatically copies/moves matching `.xmp` sidecars (renamed alongside custom-renamed photos) and supports **Make a Second Copy To...** (`BackupRoot/Imported_YYYY-MM-DD/<original>`) before Move deletes originals.
   - **Preserve Source Folder**, **EXIF Capture Date Organization (`YYYY/YYYY-MM-DD`, `YYYY-MM-DD`)**, **Conflict Handling** (`Auto-Rename _1`, `Skip`, `Overwrite`), and **Live Destination Path + Total Size (MB/GB) Preview**.
-- **Pro Batch Export Studio v2 (Auto-Saved Settings):** Automatically remembers your last-used export settings (folder, format, quality, resize, rename template, watermark, metadata, multi-recipes) across restarts with 1-click **Reset Defaults**, Smart Auto-RAM concurrency, single-pass multi-recipe export, KB file-size limiter, and **Windows Thai/Unicode RAW + Camera JPEG export reliability**.
+- **Pro Batch Export Studio v2 — Hybrid GPU-Accelerated Export (`v2.6.2`):** 3-stage pipelined **WebGL2 16-bit Offscreen GPU Renderer + DirectML AI + Early Resize** accelerates batch exports 4–8× across NVIDIA/AMD/Intel GPUs with live `GPU WebGL2 · X.X img/s` telemetry and automatic 16-bit CPU fallback for `TIFF 16-bit` & `2× AI Upscale`. Also remembers last-used export settings across restarts with 1-click **Reset Defaults**, single-pass multi-recipe export, KB file-size limiter, and **Windows Thai/Unicode RAW + Camera JPEG export reliability**.
 - **Built-in Auto-Update Checker & 1-Click Installer:** Offline-safe silent startup check via GitHub Releases (+ Tags fallback), Top Bar update pill, Release Notes modal, live `.exe` download progress bar, and Settings → About update controls.
 
 ### Local GPU AI Studio & Balanced GPU VRAM Engine (DirectML / CUDA / CPU)
@@ -153,7 +153,7 @@ npm run dev
 
 ### 3. Tests & Verification
 ```powershell
-# Backend test suite (92 unit & integration tests)
+# Backend test suite (94 unit & integration tests)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 

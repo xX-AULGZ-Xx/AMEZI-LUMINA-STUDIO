@@ -380,6 +380,24 @@ export const ImportModal: React.FC = () => {
     [scannedFiles]
   );
 
+  useEffect(() => {
+    if (!importJob) {
+      setTaskbarProgress("none", 0, 100);
+      return;
+    }
+    if (importJob.status === "queued") {
+      setTaskbarProgress("indeterminate", 0, 100);
+    } else if (importJob.status === "running") {
+      setTaskbarProgress("normal", importJob.current, Math.max(1, importJob.total));
+    } else if (importJob.status === "completed_with_errors") {
+      setTaskbarProgress("error", importJob.current, Math.max(1, importJob.total));
+      const t = window.setTimeout(() => setTaskbarProgress("none", 0, 100), 3000);
+      return () => window.clearTimeout(t);
+    } else {
+      setTaskbarProgress("none", 0, 100);
+    }
+  }, [importJob]);
+
   if (!importModalOpen) return null;
 
   const selectFolder = (path: string, e?: React.MouseEvent) => {
@@ -555,24 +573,6 @@ export const ImportModal: React.FC = () => {
 
   const pct =
     importJob && importJob.total > 0 ? Math.round((importJob.current / importJob.total) * 100) : 0;
-
-  useEffect(() => {
-    if (!importJob) {
-      setTaskbarProgress("none", 0, 100);
-      return;
-    }
-    if (importJob.status === "queued") {
-      setTaskbarProgress("indeterminate", 0, 100);
-    } else if (importJob.status === "running") {
-      setTaskbarProgress("normal", importJob.current, Math.max(1, importJob.total));
-    } else if (importJob.status === "completed_with_errors") {
-      setTaskbarProgress("error", importJob.current, Math.max(1, importJob.total));
-      const t = window.setTimeout(() => setTaskbarProgress("none", 0, 100), 3000);
-      return () => window.clearTimeout(t);
-    } else {
-      setTaskbarProgress("none", 0, 100);
-    }
-  }, [importJob]);
 
   return (
     <>

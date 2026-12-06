@@ -18,7 +18,7 @@ const IS_NATIVE_SHELL =
   typeof window !== "undefined" &&
   (window.location.protocol === "tauri:" || window.location.protocol === "file:");
 
-const API_BASE = IS_NATIVE_SHELL ? "http://127.0.0.1:8765" : "";
+export const API_BASE = IS_NATIVE_SHELL ? "http://127.0.0.1:8765" : "";
 
 function wsUrl(path: string): string {
   if (IS_NATIVE_SHELL || typeof window === "undefined") {

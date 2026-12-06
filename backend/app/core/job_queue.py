@@ -796,3 +796,190 @@ class BatchJobManager:
             state["status"] = "completed_with_errors" if state["errors"] else "completed"
         state["etaMs"] = 0
         await self._broadcast(dict(state))
+
+
+# ---------------------------------------------------------------------------
+# Phase 90: Hybrid GPU-Accelerated Export Helpers (WebGL2 16-bit + DirectML)
+# ---------------------------------------------------------------------------
+
+def recipe_needs_backend_ai(recipe: EditRecipe) -> bool:
+    """Return True if the recipe enables any backend-only AI/heal/LUT stage not executed in WebGL2 alone."""
+    if recipe.retouch.enabled:
+        return True
+    if recipe.faceReshape.enabled:
+        return True
+    if getattr(recipe, "bodyReshape", None) is not None and recipe.bodyReshape.enabled:
+        return True
+    if getattr(recipe, "backdropReplace", None) is not None and recipe.backdropReplace.enabled:
+        return True
+    if getattr(recipe, "skyReplace", None) is not None and recipe.skyReplace.enabled:
+        return True
+    if getattr(recipe, "lensBlur", None) is not None and recipe.lensBlur.enabled:
+        return True
+    if getattr(recipe, "relighting", None) is not None and recipe.relighting.enabled:
+        return True
+    if getattr(recipe, "makeup", None) is not None and recipe.makeup.enabled:
+        return True
+    if getattr(recipe, "aiDenoise", None) is not None and recipe.aiDenoise.enabled and recipe.aiDenoise.amount > 1e-4:
+        return True
+    if recipe.colorTransfer.enabled:
+        return True
+    heal_spots = getattr(recipe, "healSpots", None)
+    if heal_spots and len(heal_spots) > 0:
+        return True
+    if getattr(recipe, "lut3d", None) is not None and recipe.lut3d.enabled and recipe.lut3d.path:
+        return True
+    if recipe.masks and any(m.enabled for m in recipe.masks):
+        return True
+    return False
+
+
+def prepare_gpu_export_payload(
+    item: dict[str, Any],
+    recipe: EditRecipe,
+    settings_list: list[ExportSettings],
+    registry: StageRegistry,
+    cache_dir: Path | None = None,
+    max_texture_size: int = 8192,
+) -> dict[str, Any]:
+    """
+    Stage 1 of Hybrid GPU Export:
+    - Automatically routes TIFF16 or 2x AI Upscale to CPU 16-bit fallback.
+    - Applies Crop-Aware Early Resize capped to GPU `max_texture_size`.
+    - For standard Develop recipes (WB, 4-Zone HDR, HSL, Tone Curve, Color Grading, Point Color,
+      Calibration, Sharpen/Clarity/Texture, Vignette, Film Grain, Optical FX, Camera Match):
+      returns packed float16 (`RGB16F`) binary for ~25ms WebGL2 GPU rendering.
+    - For recipes with Backend AI stages (Retouch/Sky/Reshape/Masks/3D LUT):
+      runs DirectML GPU AI + Develop at the early-resized target edge and returns ready lossless PNG.
+    """
+    for s in settings_list:
+        if s.format == "tiff16" or getattr(s, "aiUpscale", "none") == "2x":
+            return {"fallback": True, "reason": "tiff16_or_upscale"}
+
+    src_path = Path(item["filePath"])
+    if not src_path.exists():
+        raise FileNotFoundError(f"Source file not found: {src_path}")
+
+    decode_max_edge = _compute_decode_max_edge(recipe, settings_list)
+    gpu_cap = max(2048, min(16384, int(max_texture_size or 8192)))
+    target_edge = min(decode_max_edge, gpu_cap) if decode_max_edge is not None else gpu_cap
+
+    if recipe_needs_backend_ai(recipe):
+        developed = _render_developed_image(
+            item,
+            recipe,
+            registry,
+            cache_dir=cache_dir,
+            decode_max_edge=target_edge,
+        )
+        try:
+            h, w = developed.shape[:2]
+            u8_bgr = cv2.cvtColor(np.clip(developed * 255.0, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            ok, buf = cv2.imencode(".png", u8_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if not ok:
+                raise RuntimeError("Failed to encode DirectML stage PNG")
+            return {
+                "fallback": False,
+                "mode": "directml_ready",
+                "width": int(w),
+                "height": int(h),
+                "isLinear": False,
+                "cropApplied": True,
+                "profileParams": None,
+                "payload": buf.tobytes(),
+            }
+        finally:
+            del developed
+
+    # Fast 100% WebGL2 GPU path: decode RAW linear / sRGB + geometry crop/rotate only
+    is_raw = is_raw_file(src_path)
+    if is_raw:
+        img = load_raw_linear_scene(src_path, max_edge=target_edge, raw_settings=recipe.raw)
+    else:
+        img = load_image_float32(src_path, max_edge=target_edge, raw_settings=recipe.raw)
+
+    ctx = PipelineContext(
+        image_hash=item["fileHash"],
+        metadata={
+            "src_path": str(src_path),
+            "cache_dir": str(cache_dir) if cache_dir else "",
+            "is_linear_raw": is_raw,
+            "lens_model": item.get("lensModel"),
+            "camera_model": item.get("cameraModel"),
+            "focal_length": item.get("focalLength"),
+            "aperture": item.get("aperture"),
+        },
+    )
+    out = registry._stages["geometry"].run(img, recipe, ctx)
+    del img
+
+    profile_params = None
+    if is_raw:
+        try:
+            from app.core.camera_profiles import get_camera_profile_params
+
+            profile_params = get_camera_profile_params(
+                recipe.raw.profile,
+                src_path=src_path,
+                cache_dir=cache_dir,
+                file_hash=item["fileHash"],
+            )
+        except Exception:
+            profile_params = None
+
+    h, w = out.shape[:2]
+    f16_bytes = np.ascontiguousarray(out, dtype=np.float16).tobytes()
+    del out
+    return {
+        "fallback": False,
+        "mode": "webgl2_16bit",
+        "width": int(w),
+        "height": int(h),
+        "isLinear": is_raw,
+        "cropApplied": True,
+        "profileParams": profile_params,
+        "payload": f16_bytes,
+    }
+
+
+def finalize_gpu_export_bytes(
+    image_bytes: bytes,
+    item: dict[str, Any],
+    settings_list: list[ExportSettings],
+    seq: int,
+    registry: StageRegistry,
+) -> dict[str, Any]:
+    """
+    Stage 3 of Hybrid GPU Export:
+    Receives GPU-rendered lossless PNG bytes and applies Multi-Recipe Resize, Output Sharpening,
+    Color Space (AdobeRGB / DisplayP3), Watermark, EXIF Copy/Strip, and JPEG/WebP/PNG/TIFF8 encoding.
+    """
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None or bgr.size == 0:
+        raise ValueError("Invalid GPU export image bytes")
+    developed = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+    del bgr
+
+    src_path = Path(item["filePath"])
+    outputs: list[str] = []
+    skipped = 0
+    multi = len(settings_list) > 1
+    try:
+        for rec in settings_list:
+            out_p, should_skip = _resolve_output_path(item, rec, seq)
+            if should_skip:
+                skipped += 1
+                continue
+            saved = _finalize_and_save_recipe(
+                developed,
+                src_path,
+                out_p,
+                rec,
+                registry,
+                copy_input=multi,
+            )
+            outputs.append(str(saved))
+    finally:
+        del developed
+    return {"outputs": outputs, "skipped": skipped}
