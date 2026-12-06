@@ -1367,7 +1367,12 @@ export class WebGLDevelopEngine {
   private origIsLinear = false;
 
   constructor(canvas: HTMLCanvasElement) {
-    const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true });
+    const gl = canvas.getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      preserveDrawingBuffer: true,
+      powerPreference: "high-performance",
+    });
     if (!gl) throw new Error("WebGL2 not supported");
     this.gl = gl;
 

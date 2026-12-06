@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld("ameziDesktop", {
     ipcRenderer.invoke("native:close-secondary-window", kind),
   setCloseToTray: (enabled) => ipcRenderer.invoke("native:set-close-to-tray", Boolean(enabled)),
   minimizeToTray: () => ipcRenderer.invoke("native:minimize-to-tray"),
+  setGpuMode: (mode) => ipcRenderer.invoke("native:set-gpu-mode", mode),
+  relaunchApp: () => ipcRenderer.invoke("native:relaunch-app"),
   getPathForFile: (file) => {
     try {
       return webUtils && typeof webUtils.getPathForFile === "function"

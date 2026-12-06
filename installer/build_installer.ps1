@@ -51,7 +51,7 @@ Write-Host "Using Electron runtime v$ElectronVersion" -ForegroundColor DarkGray
 
 $StagePkg = @{
     name = "amezi-lumina-studio"
-    version = "2.7.0"
+    version = "2.7.2"
     description = "AMEZI Lumina Studio - Pro RAW Photo Management & 16-bit WebGL2 Develop"
     author = "AMEZI Studio"
     main = "electron/main.cjs"
@@ -71,7 +71,7 @@ if (-not (Test-Path $PackagerBin)) {
     --out=$ElectronOut `
     --overwrite `
     --asar `
-    --app-version="2.7.0" `
+    --app-version="2.7.2" `
     --extra-resource=$IconPath
 if ($LASTEXITCODE -ne 0) { throw "electron-packager failed" }
 

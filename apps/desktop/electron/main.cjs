@@ -23,15 +23,46 @@ const APP_TITLE = "AMEZI Lumina Studio";
 const APP_USER_MODEL_ID = "AMEZI.LuminaStudio.Desktop";
 const STATE_DIR = path.join(os.homedir(), ".amezi_lumina");
 const WINDOW_STATE_PATH = path.join(STATE_DIR, "window_state.json");
-const APP_VERSION = "2.7.0";
+const APP_VERSION = "2.7.2";
+const VALID_GPU_MODES = new Set(["opengl", "safe_d3d11", "compat"]);
 
 const isSmokeTest = process.argv.includes("--smoke-test");
+
+function readSavedGpuMode() {
+  try {
+    if (fs.existsSync(WINDOW_STATE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(WINDOW_STATE_PATH, "utf-8"));
+      if (parsed && VALID_GPU_MODES.has(parsed.gpuMode)) {
+        return parsed.gpuMode;
+      }
+    }
+  } catch {
+    // ignore corrupt state
+  }
+  return "opengl";
+}
+
+const activeGpuMode = readSavedGpuMode();
 
 app.setAppUserModelId(APP_USER_MODEL_ID);
 nativeTheme.themeSource = "dark";
 
-// Keep GPU WebGL2 & background Mobile Sync / Tether running smoothly
-app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+// Phase 95: Prevent Chromium Skia Graphite / OOP-R GPU tile eviction on scrollable UI panels
+// when running alongside a 16-bit WebGL2 RGBA16F canvas on Windows.
+if (activeGpuMode === "compat") {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch("disable-features", "SkiaGraphite,CalculateNativeWinOcclusion");
+} else {
+  // Keep WebGL2 16-bit photo rendering 100% Hardware GPU-accelerated while rasterizing
+  // DOM/CSS scrollable panels via rock-solid CPU Skia (immune to D3D11 tile corruption).
+  app.commandLine.appendSwitch("disable-gpu-rasterization");
+  app.commandLine.appendSwitch("disable-zero-copy");
+  app.commandLine.appendSwitch("disable-direct-composition-video-overlays");
+  app.commandLine.appendSwitch("disable-features", "SkiaGraphite,CalculateNativeWinOcclusion");
+  if (activeGpuMode === "opengl") {
+    app.commandLine.appendSwitch("use-angle", "gl");
+  }
+}
 
 let mainWin = null;
 let splashWin = null;
@@ -354,6 +385,7 @@ function registerIpcHandlers() {
     platform: process.platform,
     version: APP_VERSION,
     closeToTray,
+    gpuMode: activeGpuMode,
     monitors: screen.getAllDisplays().map((d, idx) => ({
       index: idx,
       width: d.bounds.width,
@@ -472,6 +504,20 @@ function registerIpcHandlers() {
   ipcMain.handle("native:minimize-to-tray", () => {
     if (!mainWin || mainWin.isDestroyed()) return false;
     mainWin.hide();
+    return true;
+  });
+
+  ipcMain.handle("native:set-gpu-mode", (_ev, mode) => {
+    const next = VALID_GPU_MODES.has(mode) ? mode : "opengl";
+    saveWindowState({ gpuMode: next });
+    return next;
+  });
+
+  ipcMain.handle("native:relaunch-app", () => {
+    forceExit = true;
+    stopBackendWorker();
+    app.relaunch();
+    app.exit(0);
     return true;
   });
 }

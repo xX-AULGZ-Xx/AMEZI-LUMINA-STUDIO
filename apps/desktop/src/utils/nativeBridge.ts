@@ -13,11 +13,14 @@ export interface NativeMonitorInfo {
   isPrimary: boolean;
 }
 
+export type NativeGpuMode = "opengl" | "safe_d3d11" | "compat";
+
 export interface NativeDesktopInfo {
   isNative: boolean;
   platform: string;
   version: string;
   closeToTray: boolean;
+  gpuMode?: NativeGpuMode;
   monitors: NativeMonitorInfo[];
   profilePath: string;
 }
@@ -50,6 +53,8 @@ interface ElectronDesktopApi {
   closeSecondaryWindow: (kind: "backdrop" | "tether") => Promise<boolean>;
   setCloseToTray: (enabled: boolean) => Promise<boolean>;
   minimizeToTray: () => Promise<boolean>;
+  setGpuMode?: (mode: NativeGpuMode) => Promise<NativeGpuMode>;
+  relaunchApp?: () => Promise<boolean>;
   getPathForFile?: (file: File) => string;
   onOpenPaths?: (cb: (paths: string[]) => void) => () => void;
 }
@@ -359,4 +364,28 @@ export function subscribeNativeOpenPaths(handler: (paths: string[]) => void): ()
   return () => {
     for (const u of unsubs) u();
   };
+}
+
+export async function setNativeGpuMode(mode: NativeGpuMode): Promise<NativeGpuMode> {
+  const el = getElectron();
+  if (el?.setGpuMode) {
+    try {
+      return await el.setGpuMode(mode);
+    } catch {
+      return mode;
+    }
+  }
+  return mode;
+}
+
+export async function relaunchNativeApp(): Promise<boolean> {
+  const el = getElectron();
+  if (el?.relaunchApp) {
+    try {
+      return await el.relaunchApp();
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }

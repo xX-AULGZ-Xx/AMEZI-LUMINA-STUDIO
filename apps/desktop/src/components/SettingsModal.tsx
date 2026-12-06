@@ -22,8 +22,11 @@ import {
   getNativeDesktopInfo,
   isNativeDesktop,
   minimizeToTray,
+  relaunchNativeApp,
   setCloseToTray,
+  setNativeGpuMode,
   type NativeDesktopInfo,
+  type NativeGpuMode,
 } from "../utils/nativeBridge";
 
 interface SettingsModalProps {
@@ -73,6 +76,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [nativeInfo, setNativeInfo] = useState<NativeDesktopInfo | null>(null);
+  const [selectedGpuMode, setSelectedGpuMode] = useState<NativeGpuMode>("opengl");
   const { uiScale, setUiScale, resetLayout } = useLayoutStore();
 
   const loadAll = async () => {
@@ -90,7 +94,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (gpuRes) setGpuStatus(gpuRes);
     if (cacheRes) setCacheStats(cacheRes);
     if (diagRes) setDiag(diagRes);
-    if (natRes) setNativeInfo(natRes);
+    if (natRes) {
+      setNativeInfo(natRes);
+      if (natRes.gpuMode) setSelectedGpuMode(natRes.gpuMode);
+    }
   };
 
   useEffect(() => {
@@ -430,6 +437,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <div style={{ fontSize: 11, color: "var(--muted)" }}>
                           Electron Native Chromium Engine · {nativeInfo.monitors.length || 1} display(s) detected · Dark Title Bar
+                        </div>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "end" }}>
+                          <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                            Display &amp; GPU Renderer Mode (fixes blank scroll panels on Windows GPUs)
+                            <select
+                              className="select"
+                              value={selectedGpuMode}
+                              onChange={async (e) => {
+                                const next = e.target.value as NativeGpuMode;
+                                setSelectedGpuMode(next);
+                                await setNativeGpuMode(next);
+                                setSavedNotice("Display Mode Saved — Restart to Apply ✓");
+                                window.setTimeout(() => setSavedNotice(null), 2600);
+                              }}
+                            >
+                              <option value="opengl">ANGLE OpenGL + Safe Studio UI (Default — Recommended)</option>
+                              <option value="safe_d3d11">ANGLE D3D11 + Safe Studio UI</option>
+                              <option value="compat">Software Compatibility Mode (No GPU Compositing)</option>
+                            </select>
+                          </label>
+                          {nativeInfo.gpuMode && selectedGpuMode !== nativeInfo.gpuMode && (
+                            <button
+                              className="btn btn-primary"
+                              style={{ fontSize: 11.5, padding: "5px 10px", whiteSpace: "nowrap" }}
+                              onClick={() => void relaunchNativeApp()}
+                            >
+                              Restart to Apply
+                            </button>
+                          )}
                         </div>
                         <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
                           <input

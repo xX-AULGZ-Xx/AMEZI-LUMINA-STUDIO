@@ -212,14 +212,16 @@ const ExportStagePreview: React.FC<{
   fallbackUrl?: string | null;
   watermark: ExportSettings["watermark"];
 }> = ({ photoUrl, fallbackUrl, watermark }) => {
-  const frameRef = useRef<HTMLDivElement | null>(null);
-  const [box, setBox] = useState({ w: 600, h: 400 });
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageBox, setStageBox] = useState({ w: 640, h: 440 });
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
-  const [loadingEdited, setLoadingEdited] = useState(false);
+  const [, setLoadingEdited] = useState(false);
 
   useEffect(() => {
     if (!photoUrl) {
       setLoadedUrl(null);
+      setNaturalSize(null);
       setLoadingEdited(false);
       return;
     }
@@ -228,6 +230,9 @@ const ExportStagePreview: React.FC<{
     const img = new Image();
     img.onload = () => {
       if (!cancelled) {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+        }
         setLoadedUrl(photoUrl);
         setLoadingEdited(false);
       }
@@ -247,24 +252,35 @@ const ExportStagePreview: React.FC<{
   const displayUrl = loadedUrl === photoUrl ? photoUrl : (fallbackUrl ?? photoUrl);
 
   useEffect(() => {
-    const el = frameRef.current;
+    const el = stageRef.current;
     if (!el) return;
     const update = () => {
       const r = el.getBoundingClientRect();
-      if (r.width > 10 && r.height > 10) {
-        setBox({ w: r.width, h: r.height });
+      if (r.width > 20 && r.height > 20) {
+        setStageBox({ w: r.width, h: r.height });
       }
     };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [photoUrl]);
+  }, []);
 
-  const minSide = Math.min(box.w, box.h);
+  // Compute exact aspect-preserving fitted rectangle inside the stage (padding 16px on each side)
+  const availW = Math.max(40, stageBox.w - 32);
+  const availH = Math.max(40, stageBox.h - 32);
+  const imgRatio =
+    naturalSize && naturalSize.w > 0 && naturalSize.h > 0
+      ? naturalSize.w / naturalSize.h
+      : 3 / 2;
+  const stageRatio = availW / availH;
+  const fitW = Math.max(1, Math.round(stageRatio > imgRatio ? availH * imgRatio : availW));
+  const fitH = Math.max(1, Math.round(stageRatio > imgRatio ? availH : availW / imgRatio));
+
+  const minSide = Math.min(fitW, fitH);
   const marginPx = Math.max(0, minSide * ((watermark.marginPct ?? 3) / 100));
   const fontSizePx = Math.max(3, minSide * watermark.scale * 0.35);
-  const logoWidthPx = Math.max(4, box.w * watermark.scale);
+  const logoWidthPx = Math.max(4, fitW * watermark.scale);
 
   const pos = watermark.position;
   const justifyContent = pos.endsWith("-left")
@@ -280,6 +296,7 @@ const ExportStagePreview: React.FC<{
 
   return (
     <div
+      ref={stageRef}
       style={{
         flex: 1,
         minHeight: 0,
@@ -294,16 +311,17 @@ const ExportStagePreview: React.FC<{
       }}
     >
       <div
-        ref={frameRef}
         style={{
           position: "relative",
-          display: "inline-flex",
+          width: displayUrl ? fitW : 480,
+          height: displayUrl ? fitH : 320,
           maxWidth: "100%",
           maxHeight: "100%",
+          flexShrink: 0,
           overflow: "hidden",
           borderRadius: 4,
           boxShadow: "0 10px 36px rgba(0,0,0,0.65)",
-          background: "linear-gradient(135deg, #1f2937 0%, #0f172a 100%)",
+          background: displayUrl ? "transparent" : "linear-gradient(135deg, #1f2937 0%, #0f172a 100%)",
         }}
       >
         {displayUrl ? (
@@ -312,26 +330,28 @@ const ExportStagePreview: React.FC<{
             alt="Export preview"
             style={{
               display: "block",
-              maxWidth: "100%",
-              maxHeight: "calc(94vh - 210px)",
-              width: "auto",
-              height: "auto",
-              objectFit: "contain",
+              width: "100%",
+              height: "100%",
+              objectFit: "fill",
               userSelect: "none",
               pointerEvents: "none",
             }}
-            onLoad={() => {
-              const r = frameRef.current?.getBoundingClientRect();
-              if (r && r.width > 10 && r.height > 10) {
-                setBox({ w: r.width, h: r.height });
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setNaturalSize((prev) =>
+                  prev && prev.w === img.naturalWidth && prev.h === img.naturalHeight
+                    ? prev
+                    : { w: img.naturalWidth, h: img.naturalHeight }
+                );
               }
             }}
           />
         ) : (
           <div
             style={{
-              width: 480,
-              height: 320,
+              width: "100%",
+              height: "100%",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",

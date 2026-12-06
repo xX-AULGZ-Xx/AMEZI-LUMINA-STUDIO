@@ -1146,7 +1146,6 @@ body.is-resizing-panel iframe {
 .sidebar-right,
 .filmstrip,
 .photo-grid-scroll {
-  isolation: isolate;
   overflow-anchor: none;
 }
 
