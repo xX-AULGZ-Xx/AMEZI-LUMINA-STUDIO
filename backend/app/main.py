@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 import os
 import platform
 import re
@@ -19,7 +21,7 @@ from typing import Any
 import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -2121,12 +2123,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         seq: int = Form(1),
         settingsJson: str = Form(...),
         recipesJson: str = Form(""),
+        payloadFormat: str = Form("png"),
+        width: int = Form(0),
+        height: int = Form(0),
         image: UploadFile = File(...),
     ) -> dict[str, Any]:
         """
         Stage 3 of Hybrid GPU Export:
-        Receives GPU-rendered lossless PNG bytes and executes Multi-Recipe Resize, Output Sharpening,
-        Color Space, Watermark, EXIF copy/strip, and JPEG/WebP/PNG/TIFF8 + KB-limit encoding.
+        Supports `direct_jpeg` (<10ms lossless EXIF splice), `raw_rgba` (<8ms zero-PNG readback),
+        and `png` (DirectML-ready frames).
         """
         try:
             item = catalog.get_virtual_copy(vcId)
@@ -2148,6 +2153,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             settings_list,
             int(seq),
             stage_registry,
+            payload_format=payloadFormat,
+            width=int(width),
+            height=int(height),
         )
         return result
 

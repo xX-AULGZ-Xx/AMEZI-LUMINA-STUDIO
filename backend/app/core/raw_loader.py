@@ -378,9 +378,17 @@ def load_raw_linear_scene(
                     embedded = arr_t[..., :3].astype(np.float32) * (1.0 / 255.0)
         except Exception:
             embedded = None
+        use_half = False
+        if max_edge is not None and max_edge <= 3000:
+            try:
+                raw_long = max(int(raw.sizes.width), int(raw.sizes.height))
+                if raw_long >= max_edge * 2:
+                    use_half = True
+            except Exception:
+                use_half = False
         rgb16 = raw.postprocess(
             demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
-            half_size=False,
+            half_size=use_half,
             output_bps=16,
             use_camera_wb=True,
             no_auto_bright=True,

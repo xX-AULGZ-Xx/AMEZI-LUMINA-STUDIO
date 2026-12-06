@@ -419,6 +419,8 @@ class NativeSplashScreen:
     def _run(self) -> None:
         try:
             user32 = ctypes.windll.user32
+            user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_longlong
             gdi32 = ctypes.windll.gdi32
             kernel32 = ctypes.windll.kernel32
 
@@ -587,6 +589,8 @@ class Win32SystemTray:
     def _run(self) -> None:
         try:
             user32 = ctypes.windll.user32
+            user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_longlong
             shell32 = ctypes.windll.shell32
             kernel32 = ctypes.windll.kernel32
 

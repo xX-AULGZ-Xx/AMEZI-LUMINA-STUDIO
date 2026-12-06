@@ -91,3 +91,102 @@ def test_finalize_gpu_export_bytes_writes_jpeg(tmp_path: Path) -> None:
     assert out_file.exists()
     with Image.open(out_file) as im:
         assert max(im.size) == 256
+
+
+def test_gpu_export_http_endpoints_end_to_end(tmp_path: Path) -> None:
+    import json
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    img_p = tmp_path / "e2e.jpg"
+    _make_sample_jpg(img_p, 160, 120)
+    app = create_app(data_dir=tmp_path / "data")
+    client = TestClient(app)
+
+    imp = client.post("/api/catalog/import", json={"paths": [str(img_p)]})
+    assert imp.status_code == 200
+    vc_id = imp.json()["items"][0]["id"]
+    out_dir = tmp_path / "out_e2e"
+    settings_dict = {"outputDir": str(out_dir), "format": "jpeg", "quality": 90}
+
+    # Stage 1: /api/export/gpu-prepare
+    prep = client.post(
+        "/api/export/gpu-prepare",
+        json={"vcId": vc_id, "settings": settings_dict, "maxTextureSize": 8192, "seq": 1},
+    )
+    assert prep.status_code == 200
+    raw = prep.content
+    meta_len = int.from_bytes(raw[:4], byteorder="little", signed=False)
+    meta = json.loads(raw[4 : 4 + meta_len].decode("utf-8"))
+    payload = raw[4 + meta_len :]
+    assert meta["fallback"] is False
+    assert meta["mode"] == "webgl2_16bit"
+    assert len(payload) == 160 * 120 * 3 * 2
+
+    # Stage 3: /api/export/gpu-finalize
+    bgr = np.full((120, 160, 3), 160, dtype=np.uint8)
+    ok, png_buf = cv2.imencode(".png", bgr)
+    assert ok
+    fin = client.post(
+        "/api/export/gpu-finalize",
+        data={"vcId": vc_id, "seq": "1", "settingsJson": json.dumps(settings_dict)},
+        files={"image": ("gpu_frame.png", png_buf.tobytes(), "image/png")},
+    )
+    assert fin.status_code == 200
+    outs = fin.json()["outputs"]
+    assert len(outs) == 1 and Path(outs[0]).exists()
+
+
+def test_turbo_direct_jpeg_and_raw_rgba_and_gpu_masks_lut(tmp_path: Path) -> None:
+    from app.core.recipe import LocalMaskLayer
+
+    # 3D LUT and Local Masks must stay on the 100% WebGL2 GPU fast path
+    rec_gpu = EditRecipe()
+    rec_gpu.lut.path = "film.cube"
+    rec_gpu.lut.intensity = 1.0
+    rec_gpu.masks = [LocalMaskLayer(id="m1", type="ai_skin", enabled=True)]
+    assert recipe_needs_backend_ai(rec_gpu) is False
+
+    src_path = tmp_path / "src_turbo.jpg"
+    _make_sample_jpg(src_path, 128, 96)
+    item = {
+        "id": "vc3",
+        "filePath": str(src_path),
+        "fileHash": "ghi789",
+        "fileName": "src_turbo.jpg",
+    }
+    registry = StageRegistry()
+
+    # 1. Direct GPU JPEG Fast-Path (lossless EXIF splice)
+    out_dir_1 = tmp_path / "out_direct"
+    s1 = ExportSettings(outputDir=str(out_dir_1), format="jpeg", quality=92)
+    res1 = finalize_gpu_export_bytes(
+        src_path.read_bytes(),
+        item,
+        [s1],
+        seq=1,
+        registry=registry,
+        payload_format="direct_jpeg",
+        width=128,
+        height=96,
+    )
+    assert len(res1["outputs"]) == 1
+    p1 = Path(res1["outputs"][0])
+    assert p1.exists() and p1.read_bytes()[:2] == b"\xff\xd8"
+
+    # 2. Zero-PNG Raw RGBA Readback
+    out_dir_2 = tmp_path / "out_rgba"
+    s2 = ExportSettings(outputDir=str(out_dir_2), format="webp", quality=90)
+    rgba = np.full((96, 128, 4), 200, dtype=np.uint8)
+    res2 = finalize_gpu_export_bytes(
+        rgba.tobytes(),
+        item,
+        [s2],
+        seq=2,
+        registry=registry,
+        payload_format="raw_rgba",
+        width=128,
+        height=96,
+    )
+    assert len(res2["outputs"]) == 1
+    assert Path(res2["outputs"][0]).exists()

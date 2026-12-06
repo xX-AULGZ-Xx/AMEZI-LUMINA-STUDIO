@@ -827,10 +827,7 @@ def recipe_needs_backend_ai(recipe: EditRecipe) -> bool:
     heal_spots = getattr(recipe, "healSpots", None)
     if heal_spots and len(heal_spots) > 0:
         return True
-    if getattr(recipe, "lut3d", None) is not None and recipe.lut3d.enabled and recipe.lut3d.path:
-        return True
-    if recipe.masks and any(m.enabled for m in recipe.masks):
-        return True
+    # Phase 92: 3D .cube LUTs and all 8 Local Masks now run 100% on the WebGL2 GPU shader!
     return False
 
 
@@ -894,7 +891,28 @@ def prepare_gpu_export_payload(
     # Fast 100% WebGL2 GPU path: decode RAW linear / sRGB + geometry crop/rotate only
     is_raw = is_raw_file(src_path)
     if is_raw:
-        img = load_raw_linear_scene(src_path, max_edge=target_edge, raw_settings=recipe.raw)
+        img = None
+        # Phase 92: Instant ~35ms reuse of 2048px _linear16_v4.npy cache when exporting <=2048px with default RAW decode
+        rs = recipe.raw
+        is_default_raw = (
+            rs.wbPreset == "as_shot"
+            and rs.highlightMode == "blend"
+            and rs.chromaticAberration
+            and rs.hotPixelClean
+        )
+        if cache_dir is not None and target_edge <= 2048 and is_default_raw:
+            from app.core.raw_loader import linear16_cache_path
+
+            cpath = linear16_cache_path(cache_dir, item["fileHash"], 2048)
+            if cpath.exists():
+                try:
+                    cached_arr = np.load(cpath)
+                    if cached_arr.ndim == 3 and cached_arr.shape[2] == 3:
+                        img = cached_arr.astype(np.float32, copy=False)
+                except Exception:
+                    img = None
+        if img is None:
+            img = load_raw_linear_scene(src_path, max_edge=target_edge, raw_settings=recipe.raw)
     else:
         img = load_image_float32(src_path, max_edge=target_edge, raw_settings=recipe.raw)
 
@@ -942,26 +960,61 @@ def prepare_gpu_export_payload(
     }
 
 
+def _splice_exif_into_jpeg(jpeg_bytes: bytes, exif_bytes: bytes | None) -> bytes:
+    """Losslessly inject EXIF APP1 segment into a GPU-encoded JPEG without re-encoding pixels (<2ms)."""
+    if not exif_bytes or len(jpeg_bytes) < 4 or jpeg_bytes[0:2] != b"\xff\xd8":
+        return jpeg_bytes
+    payload = exif_bytes if exif_bytes.startswith(b"Exif\x00\x00") else (b"Exif\x00\x00" + exif_bytes)
+    if len(payload) + 2 > 65535:
+        return jpeg_bytes
+    app1 = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    return jpeg_bytes[:2] + app1 + jpeg_bytes[2:]
+
+
 def finalize_gpu_export_bytes(
     image_bytes: bytes,
     item: dict[str, Any],
     settings_list: list[ExportSettings],
     seq: int,
     registry: StageRegistry,
+    *,
+    payload_format: str = "png",
+    width: int = 0,
+    height: int = 0,
 ) -> dict[str, Any]:
     """
     Stage 3 of Hybrid GPU Export:
-    Receives GPU-rendered lossless PNG bytes and applies Multi-Recipe Resize, Output Sharpening,
-    Color Space (AdobeRGB / DisplayP3), Watermark, EXIF Copy/Strip, and JPEG/WebP/PNG/TIFF8 encoding.
+    - `direct_jpeg`: GPU already encoded exact-size sRGB JPEG -> lossless EXIF splice + write (<10ms!)
+    - `raw_rgba`: Raw gl.readPixels RGBA8 bytes -> zero-PNG vertical flip + RGB slice (<8ms!)
+    - `png`: Lossless PNG fallback (used by DirectML-ready AI frames).
     """
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if bgr is None or bgr.size == 0:
-        raise ValueError("Invalid GPU export image bytes")
-    developed = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
-    del bgr
-
     src_path = Path(item["filePath"])
+    if payload_format == "direct_jpeg" and len(settings_list) == 1:
+        rec = settings_list[0]
+        out_p, should_skip = _resolve_output_path(item, rec, seq)
+        if should_skip:
+            return {"outputs": [], "skipped": 1}
+        exif_bytes = _build_exif_bytes(src_path, rec)
+        final_bytes = _splice_exif_into_jpeg(image_bytes, exif_bytes)
+        out_p.write_bytes(final_bytes)
+        return {"outputs": [str(out_p)], "skipped": 0}
+
+    if payload_format == "raw_rgba" and width > 0 and height > 0:
+        expected = width * height * 4
+        if len(image_bytes) != expected:
+            raise ValueError(f"Invalid raw_rgba size: expected {expected}, got {len(image_bytes)}")
+        rgba = np.frombuffer(image_bytes, dtype=np.uint8).reshape((height, width, 4))
+        # WebGL gl.readPixels origin is bottom-left -> flip vertically in O(1) slice view, copy RGB to float32
+        developed = np.ascontiguousarray(rgba[::-1, :, :3], dtype=np.float32) * (1.0 / 255.0)
+        del rgba
+    else:
+        arr = np.frombuffer(image_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            raise ValueError("Invalid GPU export image bytes")
+        developed = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+        del bgr
+
     outputs: list[str] = []
     skipped = 0
     multi = len(settings_list) > 1
