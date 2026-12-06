@@ -77,17 +77,22 @@ function maskTypeToAiKind(type: LocalMaskLayer["type"]): AiMaskKind | null {
   }
 }
 
+let cachedWebGL2Support: boolean | null = null;
+
 export function isWebGL2ExportSupported(): boolean {
+  if (cachedWebGL2Support !== null) return cachedWebGL2Support;
   if (typeof document === "undefined") return false;
   try {
     const c = document.createElement("canvas");
     c.width = 4;
     c.height = 4;
     const gl = c.getContext("webgl2");
-    if (!gl) return false;
-    gl.getExtension("WEBGL_lose_context")?.loseContext();
-    return true;
+    cachedWebGL2Support = Boolean(gl);
+    c.width = 1;
+    c.height = 1;
+    return cachedWebGL2Support;
   } catch {
+    cachedWebGL2Support = false;
     return false;
   }
 }

@@ -429,7 +429,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           Windows Native Desktop Integration
                         </div>
                         <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                          WebView2 Persistent Profile · {nativeInfo.monitors.length || 1} display(s) detected · DWM Dark Title Bar
+                          Electron Native Chromium Engine · {nativeInfo.monitors.length || 1} display(s) detected · Dark Title Bar
                         </div>
                         <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
                           <input

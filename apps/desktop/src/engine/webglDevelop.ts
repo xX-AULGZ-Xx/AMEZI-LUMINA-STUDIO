@@ -2422,8 +2422,9 @@ export class WebGLDevelopEngine {
       for (const prog of [this.program, this.extractProg, this.blurProg, this.opticalProg]) {
         if (prog) gl.deleteProgram(prog);
       }
-      const loseExt = gl.getExtension("WEBGL_lose_context");
-      loseExt?.loseContext();
+      // Phase 94: Flush GPU deletions cleanly WITHOUT calling WEBGL_lose_context.loseContext()
+      // (which can force Chromium D3D11 Skia tile eviction on sibling panels).
+      gl.flush();
     } catch {
       // ignore cleanup errors if context is already lost
     }

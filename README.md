@@ -1,15 +1,15 @@
-# AMEZI Lumina Studio (`v2.6.3`) & Mobile (`v1.4.2`)
+# AMEZI Lumina Studio (`v2.7.0`) & Mobile (`v1.4.2`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.6.3` · Mobile `v1.4.2`)
+## Key Highlights (Desktop `v2.7.0` · Mobile `v1.4.2`)
 
-### Windows Native Desktop App & Pro Responsive Workspace (`v2.6.1`)
-- **Pure-`ctypes` Win32 Native Shell + Edge WebView2:** Windows 11/10 **DWM Dark Title Bar (`#111318`)**, AppUserModelID taskbar grouping, persistent window geometry, **Instant Win32 Splash Screen (`< 50 ms`)**, persistent WebView2 profile (`~/.amezi_lumina/webview2`), and production browser context-menu lock.
-- **Native Windows OS Integration:** Real **Windows Explorer Folder/File Dialogs** & Reveal in Explorer via `window.pywebview.api`, **Single-Instance Guard + "Open With AMEZI Lumina Studio" + Windows Explorer Drag & Drop**, **Windows Taskbar Progress Bar (`ITaskbarList3`)** during Batch Export & Import, **Native Multi-Monitor Secondary Windows** for `/backdrop-display` & `/tether-monitor` (auto-fullscreen on Monitor 2), and **Windows System Tray** with optional Minimize-to-Tray on Close.
-- **Pro Responsive UI Resize & Adaptive Layout:** Supports **Windows 11 Half-Screen Snap (`860×600` min size)**, viewport-aware sidebar clamping (`>= 420px` center canvas), automatic Left Panel collapse below `1060px` (auto-restores when widened), **60fps Pointer-Capture Splitters**, **Focus Mode (`Shift+Tab`)**, **UI Scale (`90% / 100% / 110%`)**, and **Reset Layout** in Settings → General.
+### Electron Native Chromium Shell, Pro Studio Dark UI & Adaptive Workspace (`v2.7.0`)
+- **Electron Native Chromium Shell + Headless Python Sidecar (`amezi_worker.exe`):** Dedicated Electron desktop runtime (`apps/desktop/electron/main.cjs` + `preload.cjs`) paired with a lean headless FastAPI worker (zero WinForms/WebView2 overhead, Win32 parent-PID orphan watchdog, and safe WebGL2 context lifecycle) — eliminates sidebar/filmstrip D3D11 tile-eviction glitches and delivers rock-solid 60fps rendering.
+- **Native Windows 11 OS Integration:** Native **Windows 11 Dark Title Bar** (`nativeTheme.themeSource = "dark"`) with Snap Layouts, instant Dark Splash window, persistent window geometry (`~/.amezi_lumina/window_state.json`), **Native Windows Explorer Folder/File Dialogs** (with single-flight re-entrancy guard) & Reveal in Explorer via `window.ameziDesktop`, **Single-Instance Guard + "Open With AMEZI Lumina Studio" + Windows Explorer Drag & Drop**, **Windows Taskbar Progress Bar (`setProgressBar`)** during Batch Export & Import, **Native Multi-Monitor Secondary Windows** for `/backdrop-display` & `/tether-monitor` (auto-fullscreen on Monitor 2), and **Windows System Tray** with optional Minimize-to-Tray on Close.
+- **Pro Studio Dark UI Polish & Responsive Layout:** Neutral charcoal color-grading palette (`#16171a` / `#1e2024`), crisp solid studio surfaces (no expensive `backdrop-filter: blur`), sleek 6px dark scrollbars, `tabular-nums` numeric readouts, **Windows 11 Half-Screen Snap (`860×600` min size)**, viewport-aware sidebar clamping (`>= 420px` center canvas), automatic Left Panel collapse below `1060px` (auto-restores when widened), **60fps Pointer-Capture Splitters**, **Focus Mode (`Shift+Tab`)**, **UI Scale (`90% / 100% / 110%`)**, and **Reset Layout** in Settings → General.
 
 ### 16-bit RAW Develop, Pro Bradford WB & Capture One Pro 4-Zone HDR
 - **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGB16F / RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
@@ -125,10 +125,10 @@
 
 ## Architecture
 
-- **`apps/desktop/`** — React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
+- **`apps/desktop/`** — Electron Native Shell (`electron/main.cjs`, `preload.cjs`), React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
 - **`apps/mobile/`** — Capacitor 6 Android APK (`v1.4.2`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
-- **`backend/`** — Python 3.12 FastAPI local worker, SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
-- **`installer/`** — PyInstaller standalone packager (`amezi_lumina.spec`) and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
+- **`backend/`** — Python 3.12 FastAPI local worker (`worker_entrypoint.py`), SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
+- **`installer/`** — Headless PyInstaller worker (`amezi_worker.spec`), `@electron/packager` Chromium packager, and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
 
 ---
@@ -144,11 +144,13 @@ uv pip install -e ".[dev]"
 uvicorn app.main:app --host 127.0.0.1 --port 8765 --reload
 ```
 
-### 2. Frontend Studio UI
+### 2. Frontend Studio UI (Browser or Electron Dev)
 ```powershell
 cd apps/desktop
 npm install
-npm run dev
+npm run dev           # Vite dev server (http://localhost:1420)
+# or launch inside Electron native window:
+npm run electron:dev
 ```
 
 ### 3. Tests & Verification

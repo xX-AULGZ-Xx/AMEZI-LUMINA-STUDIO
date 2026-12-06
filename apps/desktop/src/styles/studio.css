@@ -1,13 +1,13 @@
 :root {
-  /* Lightroom Classic Color-Accurate Neutral Dark Grey (zero blue cast for accurate skin judging) */
-  --bg-0: #1a1a1a;
-  --bg-1: #232323;
-  --bg-2: #2c2c2c;
-  --bg-3: #383838;
-  --border: #3a3a3a;
-  --text-0: #ececec;
-  --text-1: #b8b8b8;
-  --text-2: #828282;
+  /* Phase 94 Pro Studio Dark Palette (Capture One / Lightroom Classic Neutral Charcoal — zero color cast) */
+  --bg-0: #16171a;
+  --bg-1: #1e2024;
+  --bg-2: #272a30;
+  --bg-3: #333740;
+  --border: #31353f;
+  --text-0: #f0f2f5;
+  --text-1: #b8bec9;
+  --text-2: #7e8696;
   --accent: #38bdf8;
   --accent-warm: #f59e0b;
   --pick: #22c55e;
@@ -403,7 +403,7 @@ html, body, #root {
   gap: 14px;
   font-size: 11px;
   color: var(--text-1);
-  backdrop-filter: blur(8px);
+  background: rgba(20, 22, 26, 0.94);
 }
 
 .flag-badge {
@@ -907,7 +907,7 @@ html, body, #root {
 }
 
 .modal-card {
-  backdrop-filter: blur(12px);
+  background: rgba(20, 22, 26, 0.95);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
@@ -957,7 +957,7 @@ html, body, #root {
   border-radius: 6px;
   background: rgba(16, 16, 18, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(8px);
+  background: rgba(20, 22, 26, 0.94);
   color: #e5e7eb;
   font-size: 11px;
   line-height: 1.45;
@@ -981,7 +981,7 @@ html, body, #root {
   border-radius: 5px;
   background: rgba(16, 16, 18, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(6px);
+  background: rgba(18, 20, 24, 0.94);
   opacity: 0;
   transform: translateY(4px);
   transition: opacity 0.14s ease, transform 0.14s ease;
@@ -1136,4 +1136,53 @@ body.is-resizing-panel iframe {
     padding: 4px 8px;
     font-size: 11px;
   }
+}
+
+/* ============================================================================
+   Phase 94: Pro Studio Dark Polish — Crisp Scrollbars, Tabular Nums & Isolation
+   ============================================================================ */
+
+.sidebar-left,
+.sidebar-right,
+.filmstrip,
+.photo-grid-scroll {
+  isolation: isolate;
+  overflow-anchor: none;
+}
+
+.slider-header,
+.slider-val,
+.status-pill,
+.brand-badge {
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-left::-webkit-scrollbar,
+.sidebar-right::-webkit-scrollbar,
+.photo-grid-scroll::-webkit-scrollbar,
+.filmstrip::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.sidebar-left::-webkit-scrollbar-track,
+.sidebar-right::-webkit-scrollbar-track,
+.photo-grid-scroll::-webkit-scrollbar-track,
+.filmstrip::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar-left::-webkit-scrollbar-thumb,
+.sidebar-right::-webkit-scrollbar-thumb,
+.photo-grid-scroll::-webkit-scrollbar-thumb,
+.filmstrip::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+
+.sidebar-left::-webkit-scrollbar-thumb:hover,
+.sidebar-right::-webkit-scrollbar-thumb:hover,
+.photo-grid-scroll::-webkit-scrollbar-thumb:hover,
+.filmstrip::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.44);
 }

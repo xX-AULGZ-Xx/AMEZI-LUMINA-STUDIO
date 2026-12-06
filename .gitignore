@@ -19,6 +19,9 @@ apps/desktop/src-tauri/target/
 
 # Installer & PyInstaller outputs (upload Setup.exe via GitHub Releases)
 installer/build/
+installer/build_worker/
+installer/build_electron_src/
+installer/build_electron_out/
 installer/dist/
 installer/output/
 *.spec.bak
