@@ -320,6 +320,7 @@ public class UsbOtgTetherManager {
         }
 
         // Sony Alpha / ZV / FX: run 3-phase SDIO PC Remote handshake (0x9201/0x9202/0x9209/0xFFFFC001)
+        String sonyFallbackDiag = "";
         if (isSonyDevice(device)) {
             SonyUsbPtpSession sonySession = new SonyUsbPtpSession(
                 device,
@@ -345,6 +346,7 @@ public class UsbOtgTetherManager {
             }
             String diag = sonySession.getLastDiagnostic();
             if (diag != null && !diag.isEmpty()) {
+                sonyFallbackDiag = diag;
                 callback.onStatusChanged("waiting", "Sony SDIO fallback (" + diag + ") -> MTP...");
             }
             // Camera is in MTP mode instead of PC Remote -> fall through cleanly to MtpDevice below
@@ -372,10 +374,11 @@ public class UsbOtgTetherManager {
                     }
                 }
             }
-            callback.onStatusChanged(
-                "listening",
-                "USB-C OTG connected: " + camName + " (" + knownHandles.size() + " existing)"
-            );
+            String statusMsg = "USB-C OTG connected: " + camName + " (" + knownHandles.size() + " existing)";
+            if (!sonyFallbackDiag.isEmpty()) {
+                statusMsg += " [SDIO: " + sonyFallbackDiag + "]";
+            }
+            callback.onStatusChanged("listening", statusMsg);
             boolean eventOk = runEventDrivenLoop(mtp, false);
             if (!eventOk && running.get()) {
                 runGentleFallbackPollLoop(mtp);

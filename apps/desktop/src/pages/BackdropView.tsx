@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
+import { openNativeSecondaryWindow } from "../utils/nativeBridge";
 import {
   Calendar,
   Check,
@@ -845,7 +846,7 @@ export const BackdropView: React.FC = () => {
             <button
               className="btn btn-primary"
               style={{ padding: "5px 11px", fontSize: 11, background: "#0284c7", borderColor: "transparent" }}
-              onClick={() => window.open("/backdrop-display", "_blank")}
+              onClick={() => void openNativeSecondaryWindow("backdrop")}
               title="Open Fullscreen Live Slideshow + Floating QR for TV / Projector"
             >
               <MonitorPlay size={13} /> Open Live Display (TV)

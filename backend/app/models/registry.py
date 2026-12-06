@@ -66,6 +66,14 @@ DEFAULT_MODELS: dict[str, ModelSpec] = {
         size_mb=25.0,
         description="Hair-preserving subject/backdrop alpha matting for Studio Backdrop Cleaner",
     ),
+    "rmbg_14_fp16": ModelSpec(
+        id="rmbg_14_fp16",
+        name="BRIA RMBG-1.4 High-Res Matting (1024px)",
+        filename="rmbg_14_fp16.onnx",
+        url="https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_fp16.onnx",
+        size_mb=44.2,
+        description="Optional 1024px high-precision Subject/Background/Hair matting (auto-replaces MODNet when installed)",
+    ),
     "mediapipe_face_mesh": ModelSpec(
         id="mediapipe_face_mesh",
         name="MediaPipe 468-Point 3D Face Mesh",

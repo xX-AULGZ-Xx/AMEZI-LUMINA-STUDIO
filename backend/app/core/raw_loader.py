@@ -234,9 +234,10 @@ def extract_exif(path: Path) -> dict[str, Any]:
 
 def _compute_lowlight_safe_exposure_gain(small_img: np.ndarray, ref_lin: np.ndarray) -> float:
     """
-    Phase 54: Low-light safe baseline exposure gain matching RAW linear scene to camera LCD JPEG.
-    Computes median per-pixel ratio exclusively over illuminated subject pixels (ignoring pitch-black
-    night backgrounds that previously pulled np.median() into the sensor noise floor!).
+    Phase 89 Highlight-Protected Baseline Exposure Gain:
+    Matches RAW linear midtones to the camera LCD JPEG without ever blowing out highlights
+    on high-contrast backlit scenes (e.g. dark doorway framing a sunlit subject) where Canon/Sony
+    Auto Lighting Optimizer lifts dark shadows in the embedded JPEG.
     """
     sh, sw = small_img.shape[:2]
     if ref_lin.shape[:2] != (sh, sw):
@@ -245,7 +246,11 @@ def _compute_lowlight_safe_exposure_gain(small_img: np.ndarray, ref_lin: np.ndar
     src_y = 0.2126 * small_img[..., 0] + 0.7152 * small_img[..., 1] + 0.0722 * small_img[..., 2]
     ref_y = 0.2126 * ref_lin[..., 0] + 0.7152 * ref_lin[..., 1] + 0.0722 * ref_lin[..., 2]
 
-    valid = (src_y > 0.012) & (src_y < 0.85) & (ref_y > 0.012) & (ref_y < 0.85)
+    # Prefer true midtones (0.06..0.72) so lifted shadows in backlit scenes never skew the gain upward
+    mid = (src_y > 0.06) & (src_y < 0.72) & (ref_y > 0.06) & (ref_y < 0.72)
+    valid = mid if int(mid.sum()) >= 64 else (
+        (src_y > 0.015) & (src_y < 0.80) & (ref_y > 0.015) & (ref_y < 0.80)
+    )
     if int(valid.sum()) >= 64:
         ratios = ref_y[valid] / np.maximum(src_y[valid], 1e-4)
         gain = float(np.median(ratios))
@@ -256,7 +261,15 @@ def _compute_lowlight_safe_exposure_gain(small_img: np.ndarray, ref_lin: np.ndar
             gain = q_ref / q_src
         else:
             return 1.0
-    return float(np.clip(gain, 0.55, 3.8))
+
+    # Highlight Ceiling Guard: never let baseline gain clip bright sunlit highlights past what the camera JPEG had
+    q98_src = float(np.quantile(src_y, 0.98))
+    q98_ref = float(np.quantile(ref_y, 0.98))
+    if q98_src > 0.25:
+        hl_ceiling = max(0.85, max(q98_ref * 1.10, 0.92) / q98_src)
+        gain = min(gain, hl_ceiling)
+
+    return float(np.clip(gain, 0.55, 2.2))
 
 
 def _apply_iso_chroma_nr(img_lin: np.ndarray, iso: int | None) -> np.ndarray:
@@ -787,8 +800,8 @@ def trim_proxy_ram_cache(keep_items: int = 2) -> int:
     return evicted
 
 
-# Phase 65: Versioned linear16 disk cache tag — automatically invalidates legacy pre-Phase-54 / half_size caches
-LINEAR16_CACHE_VER = "v3"
+# Phase 89: Versioned linear16 disk cache tag — automatically refreshes pre-highlight-guard caches
+LINEAR16_CACHE_VER = "v4"
 
 
 def linear16_cache_path(cache_dir: Path, file_hash: str, max_edge: int = 2048) -> Path:

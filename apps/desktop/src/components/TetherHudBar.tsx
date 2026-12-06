@@ -11,6 +11,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { studioApi } from "../api/client";
+import { openNativeSecondaryWindow } from "../utils/nativeBridge";
 import type { TetherCopyMode, TetherStatus } from "../types/studio";
 
 interface TetherHudBarProps {
@@ -279,16 +280,14 @@ export const TetherHudBar: React.FC<TetherHudBarProps> = ({
           {chimeEnabled ? <Volume2 size={12} color="#34d399" /> : <VolumeX size={12} />}
         </button>
 
-        <a
+        <button
           className="btn"
-          style={{ padding: "3px 7px", fontSize: 11, textDecoration: "none" }}
-          href={studioApi.tetherMonitorUrl()}
-          target="_blank"
-          rel="noreferrer"
+          style={{ padding: "3px 7px", fontSize: 11 }}
+          onClick={() => void openNativeSecondaryWindow("tether")}
           title="Open Fullscreen Client Live Monitor (/tether-monitor)"
         >
           <ExternalLink size={11} /> Monitor
-        </a>
+        </button>
 
         <button
           className="btn"

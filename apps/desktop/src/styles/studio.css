@@ -1029,3 +1029,111 @@ html[data-density="compact"] .topbar {
 .ctx-menu-item:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.1) !important;
 }
+
+/* ============================================================================
+   Phase 88: Pro Responsive UI Resizing, 60fps Splitters & Adaptive Breakpoints
+   ============================================================================ */
+
+body.is-resizing-panel {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.is-resizing-panel canvas,
+body.is-resizing-panel iframe {
+  pointer-events: none !important;
+}
+
+.resize-handle-v,
+.resize-handle-h {
+  touch-action: none;
+  transition: background-color 0.12s ease;
+}
+
+.resize-handle-v:hover,
+.resize-handle-v.dragging,
+.resize-handle-h:hover,
+.resize-handle-h.dragging {
+  background: rgba(56, 189, 248, 0.35) !important;
+}
+
+.topbar {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.brand,
+.topbar-actions,
+.mode-tabs {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.brand > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar-actions > .btn,
+.topbar-actions > .status-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Prevent horizontal overflow on Develop toolbar & Filmstrip filter bar when snapped half-screen */
+.develop-toolbar,
+.filmstrip-filter-bar {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.develop-toolbar::-webkit-scrollbar,
+.filmstrip-filter-bar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Keep all modals safely inside short laptops (1366x768) & 125-150% DPI scaling */
+.modal-card {
+  max-height: calc(100vh - 24px);
+  max-width: calc(100vw - 24px);
+}
+
+@media (max-width: 1280px) {
+  .topbar {
+    padding: 0 10px;
+    gap: 8px;
+  }
+  .mode-tab {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+  .topbar-actions {
+    gap: 5px;
+  }
+  .topbar-actions .btn {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  .brand > span {
+    max-width: 140px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .topbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .brand > span {
+    display: none;
+  }
+  .topbar-actions .status-pill {
+    padding: 3px 7px;
+    font-size: 10.5px;
+  }
+  .mode-tab {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+}

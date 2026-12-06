@@ -15,6 +15,25 @@ from app.core.recipe import LocalMaskLayer, MaskRangeSettings
 from app.pipeline.white_balance import apply_bradford_wb
 
 
+def apply_edge_shift(mask: np.ndarray, edge_shift: float) -> np.ndarray:
+    """Smoothly contract (< 0) or expand (> 0) an AI matte while preserving [0..1] boundaries.
+    Matches the frontend WebGL2 mask packer bit-for-bit.
+    """
+    s = float(np.clip(edge_shift, -1.0, 1.0))
+    if abs(s) < 1e-4:
+        return mask
+    # Morphological contract/expand on the soft matte + monotonic power curve for sub-pixel shift
+    m = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    h, w = m.shape[:2]
+    px = max(1, int(round(abs(s) * min(h, w) * 0.008)))
+    if px >= 2:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (px * 2 + 1, px * 2 + 1))
+        m_morph = cv2.dilate(m, k) if s > 0 else cv2.erode(m, k)
+        m = m * (1.0 - abs(s) * 0.65) + m_morph * (abs(s) * 0.65)
+    gamma = float(np.exp(-s * 1.45))
+    return np.clip(np.power(np.clip(m, 0.0, 1.0), gamma), 0.0, 1.0).astype(np.float32)
+
+
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     t = np.clip((x - edge0) / max(1e-6, edge1 - edge0), 0.0, 1.0)
     return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
@@ -262,6 +281,9 @@ def rasterize_mask_layer(
             mask = np.clip(resized, 0.0, 1.0)
             if mtype == "ai_background":
                 mask = 1.0 - mask
+            edge_shift = float(getattr(layer, "edgeShift", 0.0) or 0.0)
+            if abs(edge_shift) > 1e-4:
+                mask = apply_edge_shift(mask, edge_shift)
             if layer.feather > 0.05:
                 sigma = max(0.5, float(layer.feather) * max(w, h) * 0.005)
                 mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=sigma)

@@ -13,6 +13,8 @@ ICON_PATH = SPEC_DIR / "amezi_lumina.ico"
 datas = [
     (str(FRONTEND_DIST), "frontend_dist"),
 ]
+if ICON_PATH.exists():
+    datas.append((str(ICON_PATH), "."))
 binaries = []
 hiddenimports = [
     "uvicorn.logging",
@@ -30,6 +32,7 @@ hiddenimports = [
     "multipart",
     "python_multipart",
     "PIL._tkinter_finder",
+    "native_win32",
 ]
 
 for pkg in ("onnxruntime", "rawpy", "webview", "clr_loader", "pythonnet"):

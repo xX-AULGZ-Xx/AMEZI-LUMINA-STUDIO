@@ -112,7 +112,12 @@ from app.pipeline.base import PipelineContext, StageRegistry
 from app.pipeline.body_reshape import BodyReshapeStage
 from app.pipeline.color_tone import ColorToneStage
 from app.pipeline.color_transfer import ColorTransferStage
-from app.pipeline.face_parse import FaceParseStage
+from app.pipeline.face_parse import (
+    FaceParseStage,
+    _detect_faces_yunet,
+    build_person_spatial_mask,
+    detect_people_info,
+)
 from app.pipeline.face_reshape import FaceReshapeStage
 from app.pipeline.geometry import GeometryStage
 from app.pipeline.lens_blur import LensBlurStage
@@ -1328,6 +1333,17 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             updated += 1
         return {"updated": updated}
 
+    @app.get("/api/develop/{vc_id}/people")
+    def get_detected_people(vc_id: str) -> dict[str, Any]:
+        """Detect people (YuNet face boxes sorted left-to-right) for Auto Multi-Person Mask Picker."""
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        img = load_image_float32(Path(item["proxyPath"]), max_edge=1024)
+        people = detect_people_info(model_registry, img)
+        return {"people": people, "count": len(people)}
+
     @app.get("/api/develop/{vc_id}/ai-mask")
     def get_ai_mask(
         vc_id: str,
@@ -1335,18 +1351,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             default="subject",
             pattern="^(subject|background|sky|skin|face_skin|eyes|eyebrows|lips|teeth|hair|clothing|depth)$",
         ),
+        person: int = Query(default=-1, ge=-1, le=15),
     ) -> Response:
         """
-        Generate & cache a crisp 1024px grayscale AI matte (MODNet Subject/Background,
-        BiSeNet Skin/Face/Eyes/Eyebrows/Lips/Teeth/Hair, Derived Clothing, U-2-Net Sky,
-        or Depth Anything V2 Depth) for 1-Click Local Masking in WebGL2.
+        Phase 87 Single-Pass AI Mask Engine:
+        Generates & caches crisp 1024px Guided-Filter AI mattes (`_aimask_v3_`).
+        Computing any portrait mask populates all 10 sibling portrait mattes in ONE pass (<15ms for 2nd/3rd masks).
         """
         try:
             item = catalog.get_virtual_copy(vc_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        cache_path = catalog.cache_dir / f"{item['fileHash']}_aimask_v2_{kind}.png"
+        person_tag = f"p{person}" if person >= 0 else "all"
+        cache_path = catalog.cache_dir / f"{item['fileHash']}_aimask_v3_{kind}_{person_tag}.png"
         if cache_path.exists():
             return FileResponse(str(cache_path), media_type="image/png")
 
@@ -1376,43 +1394,65 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             else:
                 matte = ctx.masks.get("depth")
         else:
+            # Single-pass full portrait bundle: compute face + subject + clothing once and cache all siblings!
             dummy_recipe.retouch.enabled = True
-            if kind in ("subject", "background", "clothing"):
-                dummy_recipe.retouch.backdropClean = 0.5
-            if kind == "clothing":
-                dummy_recipe.retouch.clothingDeWrinkle = 0.5
+            dummy_recipe.retouch.backdropClean = 0.5
+            dummy_recipe.retouch.clothingDeWrinkle = 0.5
             stage_registry._stages["face_parse"].run(img, dummy_recipe, ctx)
-            if kind == "skin":
-                matte = ctx.masks.get("skin")
-            elif kind == "face_skin":
-                matte = ctx.masks.get("face_skin")
-                if matte is None:
-                    matte = ctx.masks.get("skin")
-            elif kind == "eyes":
-                matte = ctx.masks.get("eyes")
-            elif kind == "eyebrows":
-                matte = ctx.masks.get("brows")
-            elif kind == "lips":
-                matte = ctx.masks.get("lips")
-            elif kind == "teeth":
-                matte = ctx.masks.get("teeth")
-            elif kind == "hair":
-                matte = ctx.masks.get("hair")
-            elif kind == "clothing":
-                matte = ctx.masks.get("clothing")
-            else:
-                matte = ctx.masks.get("subject")
-                if matte is None and "backdrop" in ctx.masks:
-                    matte = np.clip(1.0 - ctx.masks["backdrop"], 0.0, 1.0)
-                if matte is not None and kind == "background":
-                    matte = 1.0 - matte
+
+            person_gate: np.ndarray | None = None
+            if person >= 0:
+                boxes = _detect_faces_yunet(model_registry, img, ctx=ctx)
+                if len(boxes) > 1 and person < len(boxes):
+                    person_gate = build_person_spatial_mask(h, w, boxes, person)
+
+            subj = ctx.masks.get("subject")
+            if subj is None and "backdrop" in ctx.masks:
+                subj = np.clip(1.0 - ctx.masks["backdrop"], 0.0, 1.0)
+            if subj is None:
+                subj = np.zeros((h, w), dtype=np.float32)
+
+            bundle: dict[str, np.ndarray | None] = {
+                "subject": subj,
+                "background": np.clip(1.0 - subj, 0.0, 1.0),
+                "skin": ctx.masks.get("skin"),
+                "face_skin": ctx.masks.get("face_skin") if ctx.masks.get("face_skin") is not None else ctx.masks.get("skin"),
+                "eyes": ctx.masks.get("eyes"),
+                "eyebrows": ctx.masks.get("brows"),
+                "lips": ctx.masks.get("lips"),
+                "teeth": ctx.masks.get("teeth"),
+                "hair": ctx.masks.get("hair"),
+                "clothing": ctx.masks.get("clothing"),
+            }
+
+            # Save all sibling portrait mattes to disk cache in one shot so 2nd/3rd masks load in <15ms
+            for b_kind, b_matte in bundle.items():
+                if b_matte is None:
+                    continue
+                m_out = b_matte
+                if person_gate is not None and b_kind != "background":
+                    m_out = np.clip(b_matte * person_gate, 0.0, 1.0)
+                elif person_gate is not None and b_kind == "background":
+                    m_out = np.clip(1.0 - subj * person_gate, 0.0, 1.0)
+                b_path = catalog.cache_dir / f"{item['fileHash']}_aimask_v3_{b_kind}_{person_tag}.png"
+                if not b_path.exists():
+                    Image.fromarray(np.clip(m_out * 255.0, 0, 255).astype(np.uint8), mode="L").save(
+                        b_path, format="PNG"
+                    )
+
+            matte = bundle.get(kind)
+            if matte is not None and person_gate is not None:
+                if kind == "background":
+                    matte = np.clip(1.0 - subj * person_gate, 0.0, 1.0)
+                else:
+                    matte = np.clip(matte * person_gate, 0.0, 1.0)
 
         if matte is None:
             matte = np.zeros((h, w), dtype=np.float32)
 
-        u8 = np.clip(matte * 255.0, 0, 255).astype(np.uint8)
-        pil_m = Image.fromarray(u8, mode="L")
-        pil_m.save(cache_path, format="PNG")
+        if not cache_path.exists():
+            u8 = np.clip(matte * 255.0, 0, 255).astype(np.uint8)
+            Image.fromarray(u8, mode="L").save(cache_path, format="PNG")
         return FileResponse(str(cache_path), media_type="image/png")
 
     @app.post("/api/develop/{vc_id}/object-mask")

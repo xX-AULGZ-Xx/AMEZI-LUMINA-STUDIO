@@ -16,6 +16,7 @@ import { studioApi } from "../api/client";
 import { useStudioStore } from "../stores/studioStore";
 import type { ImportOptions } from "../types/studio";
 import { FolderPickerModal } from "./FolderPickerModal";
+import { setTaskbarProgress } from "../utils/nativeBridge";
 
 const ACCEPT_ATTR = "image/*,.cr2,.cr3,.nef,.arw,.dng,.raf,.orf,.rw2,.pef";
 const LAST_IMPORT_STORAGE_KEY = "amezi_last_import_settings_v1";
@@ -554,6 +555,24 @@ export const ImportModal: React.FC = () => {
 
   const pct =
     importJob && importJob.total > 0 ? Math.round((importJob.current / importJob.total) * 100) : 0;
+
+  useEffect(() => {
+    if (!importJob) {
+      setTaskbarProgress("none", 0, 100);
+      return;
+    }
+    if (importJob.status === "queued") {
+      setTaskbarProgress("indeterminate", 0, 100);
+    } else if (importJob.status === "running") {
+      setTaskbarProgress("normal", importJob.current, Math.max(1, importJob.total));
+    } else if (importJob.status === "completed_with_errors") {
+      setTaskbarProgress("error", importJob.current, Math.max(1, importJob.total));
+      const t = window.setTimeout(() => setTaskbarProgress("none", 0, 100), 3000);
+      return () => window.clearTimeout(t);
+    } else {
+      setTaskbarProgress("none", 0, 100);
+    }
+  }, [importJob]);
 
   return (
     <>

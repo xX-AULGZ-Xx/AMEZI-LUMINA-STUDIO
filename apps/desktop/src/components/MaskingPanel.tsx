@@ -36,6 +36,9 @@ interface MaskingPanelProps {
   brushAutoMask?: boolean;
   colorPicking?: boolean;
   aiMaskLoading: string | null;
+  detectedPeopleCount?: number;
+  selectedPersonIndex?: number;
+  onSelectPersonIndex?: (idx: number) => void;
   onSelectMask: (id: string | null) => void;
   onAddMask: (type: LocalMaskLayer["type"]) => void;
   onUpdateMask: (next: LocalMaskLayer, commit: boolean) => void;
@@ -101,6 +104,9 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
   brushAutoMask = false,
   colorPicking = false,
   aiMaskLoading,
+  detectedPeopleCount = 0,
+  selectedPersonIndex = -1,
+  onSelectPersonIndex,
   onSelectMask,
   onAddMask,
   onUpdateMask,
@@ -262,8 +268,45 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
 
             {/* Portrait People (AI) */}
             <div>
-              <div style={{ fontSize: 9.5, fontWeight: 700, color: "#f472b6", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
-                Portrait People (AI)
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+                <div style={{ fontSize: 9.5, fontWeight: 700, color: "#f472b6", textTransform: "uppercase", letterSpacing: 0.5 }}>
+                  Portrait People (AI)
+                </div>
+                {detectedPeopleCount > 1 && onSelectPersonIndex && (
+                  <div style={{ display: "inline-flex", gap: 2, alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{
+                        padding: "1px 5px",
+                        fontSize: 9,
+                        background: selectedPersonIndex === -1 ? "rgba(244,114,182,0.28)" : "transparent",
+                        borderColor: selectedPersonIndex === -1 ? "#f472b6" : "var(--border)",
+                      }}
+                      onClick={() => onSelectPersonIndex(-1)}
+                      title="Mask all detected people"
+                    >
+                      All
+                    </button>
+                    {Array.from({ length: Math.min(detectedPeopleCount, 6) }).map((_, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className="btn"
+                        style={{
+                          padding: "1px 5px",
+                          fontSize: 9,
+                          background: selectedPersonIndex === idx ? "rgba(244,114,182,0.28)" : "transparent",
+                          borderColor: selectedPersonIndex === idx ? "#f472b6" : "var(--border)",
+                        }}
+                        onClick={() => onSelectPersonIndex(idx)}
+                        title={`Mask Person ${idx + 1} (left-to-right)`}
+                      >
+                        P{idx + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 3 }}>
                 <button className="btn" style={{ padding: "4px 3px", fontSize: 9.5, justifyContent: "center" }} disabled={aiMaskLoading !== null} onClick={() => pickMaskType("ai_face_skin")} title="Facial Skin Only">
@@ -619,6 +662,35 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
               style={{ width: "100%", accentColor: "var(--accent)" }}
             />
           </div>
+
+          {activeMask.type.startsWith("ai_") && activeMask.type !== "ai_depth" && (
+            <div className="slider-row" style={{ marginBottom: 8 }}>
+              <div className="slider-header" style={{ fontSize: 11 }}>
+                <span
+                  style={{ cursor: "pointer" }}
+                  title="Double-click to reset Shift Edge (contract < 0, expand > 0)"
+                  onDoubleClick={() => onUpdateMask({ ...activeMask, edgeShift: 0 }, true)}
+                >
+                  Refine Edge
+                </span>
+                <span className="slider-val">
+                  {(activeMask.edgeShift ?? 0) > 0 ? "+" : ""}
+                  {Math.round((activeMask.edgeShift ?? 0) * 50)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-1}
+                max={1}
+                step={0.02}
+                value={activeMask.edgeShift ?? 0}
+                onChange={(e) => onUpdateMask({ ...activeMask, edgeShift: Number(e.target.value) }, false)}
+                onPointerUp={() => onUpdateMask(activeMask, true)}
+                onDoubleClick={() => onUpdateMask({ ...activeMask, edgeShift: 0 }, true)}
+                style={{ width: "100%", accentColor: "var(--accent)" }}
+              />
+            </div>
+          )}
 
           {/* Phase 71: Object Select Box Hint */}
           {activeMask.type === "ai_object" && (

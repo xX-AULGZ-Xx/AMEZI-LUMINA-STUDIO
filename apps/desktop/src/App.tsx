@@ -15,6 +15,7 @@ import { useStudioStore } from "./stores/studioStore";
 import { requestOsNotificationPermission, useToastStore } from "./stores/toastStore";
 import type { TetherStatus } from "./types/studio";
 import { getPhysicalKey, isEditableTarget } from "./utils/shortcuts";
+import { subscribeNativeOpenPaths } from "./utils/nativeBridge";
 
 function playTetherChime(): void {
   try {
@@ -135,7 +136,7 @@ export const App: React.FC = () => {
   const updateCheckedStartupRef = useRef(false);
   const notifiedImportJobRef = useRef<string | null>(null);
   const notifiedExportJobRef = useRef<string | null>(null);
-  const { toggleSidePanels, toggleFilmstrip } = useLayoutStore();
+  const { toggleSidePanels, toggleFilmstrip, toggleFocusMode, syncViewportWidth, uiScale } = useLayoutStore();
   const {
     mode,
     setMode,
@@ -162,6 +163,31 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
+  // Phase 88: Sync live viewport width (rAF-throttled) for responsive sidebar clamping & auto-collapse <1060px
+  useEffect(() => {
+    let rafId: number | null = null;
+    const handleResize = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncViewportWidth(window.innerWidth);
+      });
+    };
+    syncViewportWidth(window.innerWidth);
+    window.addEventListener("resize", handleResize);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", handleResize);
+    };
+  }, [syncViewportWidth]);
+
+  // Phase 88: Apply persisted UI Scale (90% / 100% / 110%) cleanly across Windows DPI & displays
+  useEffect(() => {
+    const root = document.documentElement;
+    (root.style as unknown as { zoom: string }).zoom = uiScale === 1 ? "" : String(uiScale);
+    window.dispatchEvent(new Event("resize"));
+  }, [uiScale]);
+
   const handleCheckForUpdates = async () => {
     if (updateChecking) return;
     setUpdateChecking(true);
@@ -187,6 +213,50 @@ export const App: React.FC = () => {
     }, 3000);
     return () => window.clearTimeout(timer);
   }, [backendStatus, autoCheckUpdates]);
+
+  // Phase 86: Windows Native "Open With" CLI & Explorer Drag-and-Drop path receiver
+  useEffect(() => {
+    if (backendStatus !== "ready") return;
+    return subscribeNativeOpenPaths((paths) => {
+      void (async () => {
+        try {
+          const res = await studioApi.importPaths(paths);
+          await bootstrap();
+          const firstItem = res.items?.[0];
+          if (firstItem?.id) {
+            const st = useStudioStore.getState();
+            const visible = st.items.some((it) => it.id === firstItem.id);
+            if (!visible && (st.activeFolder || st.activeCollectionId)) {
+              useStudioStore.setState({ activeFolder: null, activeCollectionId: null });
+              await refreshCatalog();
+            }
+            setActiveId(firstItem.id);
+            if (paths.length === 1 && res.items.length === 1) {
+              setMode("develop");
+            }
+          }
+          useToastStore.getState().pushToast({
+            title: res.imported > 0 ? `Opened ${res.imported} photo(s)` : "Files already in Catalog",
+            message: firstItem?.fileName ?? paths[0],
+            kind: "success",
+            actionLabel: firstItem?.id ? "Develop" : undefined,
+            onAction: firstItem?.id
+              ? () => {
+                  setActiveId(firstItem.id);
+                  setMode("develop");
+                }
+              : undefined,
+          });
+        } catch (err) {
+          useToastStore.getState().pushToast({
+            title: "Open / Drop Import Failed",
+            message: err instanceof Error ? err.message : String(err),
+            kind: "error",
+          });
+        }
+      })();
+    });
+  }, [backendStatus, bootstrap, refreshCatalog, setActiveId, setMode]);
 
   // Phase 81: Live Mobile-to-PC SSE listener (auto-reloads Catalog, selects new image & shows Toast)
   useEffect(() => {
@@ -358,7 +428,18 @@ export const App: React.FC = () => {
 
       if (k === "tab" && !ctrl && !e.altKey) {
         e.preventDefault();
-        toggleSidePanels();
+        if (e.shiftKey) {
+          const entered = toggleFocusMode();
+          if (entered) {
+            useToastStore.getState().pushToast({
+              title: "Focus Mode ON",
+              message: "Press Shift+Tab to restore panels & filmstrip",
+              kind: "info",
+            });
+          }
+        } else {
+          toggleSidePanels();
+        }
       } else if (k === "f6") {
         e.preventDefault();
         toggleFilmstrip();

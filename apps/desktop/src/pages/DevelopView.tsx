@@ -65,7 +65,7 @@ import {
 } from "../engine/whiteBalance";
 import { useZoomPan } from "../hooks/useZoomPan";
 import { useHistoryStore } from "../stores/historyStore";
-import { useLayoutStore } from "../stores/layoutStore";
+import { computeEffectiveWidths, useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore } from "../stores/studioStore";
 import {
   defaultAiDenoise,
@@ -257,6 +257,7 @@ export const DevelopView: React.FC = () => {
     leftOpen,
     rightOpen,
     filmstripOpen,
+    viewportWidth,
     setLeftWidth,
     setRightWidth,
     setFilmstripHeight,
@@ -264,6 +265,13 @@ export const DevelopView: React.FC = () => {
     toggleRight,
     toggleFilmstrip,
   } = useLayoutStore();
+  const { effectiveLeft, effectiveRight } = computeEffectiveWidths(
+    viewportWidth,
+    leftWidth,
+    rightWidth,
+    leftOpen,
+    rightOpen
+  );
 
   const {
     items,
@@ -457,13 +465,14 @@ export const DevelopView: React.FC = () => {
     }
   };
 
-  const loadAiMaskKind = (photoId: string, kind: AiMaskKind) => {
-    const cacheKey = `${photoId}:${kind}`;
+  const loadAiMaskKind = (photoId: string, kind: AiMaskKind, personIndex = -1) => {
+    const pIdx = personIndex >= 0 ? personIndex : -1;
+    const cacheKey = pIdx >= 0 ? `${photoId}:${kind}:p${pIdx}` : `${photoId}:${kind}`;
     if (aiMaskImagesRef.current[cacheKey]?.complete) return;
     setAiMaskLoading(kind);
     const img = new Image();
     img.crossOrigin = "anonymous";
-    img.src = studioApi.aiMaskUrl(photoId, kind);
+    img.src = studioApi.aiMaskUrl(photoId, kind, pIdx);
     img.onload = () => {
       aiMaskImagesRef.current[cacheKey] = img;
       setAiMaskLoading((cur) => (cur === kind ? null : cur));
@@ -556,14 +565,29 @@ export const DevelopView: React.FC = () => {
               }
             : undefined;
 
+    const isPersonMask =
+      type === "ai_skin" ||
+      type === "ai_face_skin" ||
+      type === "ai_eyes" ||
+      type === "ai_eyebrows" ||
+      type === "ai_lips" ||
+      type === "ai_teeth" ||
+      type === "ai_hair" ||
+      type === "ai_clothing" ||
+      type === "ai_subject";
+    const pIdx = isPersonMask && detectedPeopleCount > 1 ? selectedPersonIndex : -1;
+    const pSuffix = pIdx >= 0 ? ` (P${pIdx + 1})` : "";
+
     const newMask: LocalMaskLayer = {
       id: `mask_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: `${labelMap[type]} ${curMasks.length + 1}`,
+      name: `${labelMap[type]}${pSuffix} ${curMasks.length + 1}`,
       type,
       enabled: true,
       invert: false,
       opacity: 1.0,
-      feather: type === "radial" ? 0.55 : type === "brush" ? 0.45 : 0.12,
+      feather: type === "radial" ? 0.55 : type === "brush" ? 0.45 : 0.08,
+      edgeShift: 0,
+      personIndex: pIdx,
       radial: { cx: 0.5, cy: 0.45, rx: 0.25, ry: 0.3, angleDeg: 0 },
       linear: { x0: 0.5, y0: 0.12, x1: 0.5, y1: 0.68 },
       objectBox: { x: 0, y: 0, w: 0, h: 0 },
@@ -573,7 +597,7 @@ export const DevelopView: React.FC = () => {
     };
 
     const aiKind = maskTypeToAiKind(type);
-    if (aiKind) loadAiMaskKind(activeItem.id, aiKind);
+    if (aiKind) loadAiMaskKind(activeItem.id, aiKind, pIdx);
 
     setMaskMode(true);
     setCropMode(false);
@@ -621,6 +645,8 @@ export const DevelopView: React.FC = () => {
   const [showHealPins, setShowHealPins] = useState(true);
   const [healToolMode, setHealToolMode] = useState<"heal" | "clone" | "erase">("heal");
   const [healRadius, setHealRadius] = useState(0.018);
+  const [detectedPeopleCount, setDetectedPeopleCount] = useState(0);
+  const [selectedPersonIndex, setSelectedPersonIndex] = useState(-1);
   const [healFeather, setHealFeather] = useState(0.45);
   const [healOpacity, setHealOpacity] = useState(1.0);
   const [showFlarePin, setShowFlarePin] = useState(true);
@@ -1771,6 +1797,27 @@ export const DevelopView: React.FC = () => {
     };
   }, [activeItem?.id, rawSettings.profile, rawDecodeRev]);
 
+  // Phase 87: Auto-detect multiple people when Masking panel opens on a photo
+  useEffect(() => {
+    setSelectedPersonIndex(-1);
+    if (!activeItem?.id || !maskMode) {
+      setDetectedPeopleCount(0);
+      return;
+    }
+    let cancelled = false;
+    void studioApi
+      .getDetectedPeople(activeItem.id)
+      .then((res) => {
+        if (!cancelled) setDetectedPeopleCount(res.count ?? 0);
+      })
+      .catch(() => {
+        if (!cancelled) setDetectedPeopleCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeItem?.id, maskMode]);
+
   // Re-rasterize & pack up to 8 Local Masks into WebGL2 TEXTURE5 + TEXTURE6 ONLY when mask geometry/strokes/AI mattes change
   const maskGeoSignature = JSON.stringify(
     recipeMasks.slice(0, 8).map((m) => ({
@@ -1780,6 +1827,8 @@ export const DevelopView: React.FC = () => {
       invert: m.invert,
       opacity: m.opacity,
       feather: m.feather,
+      edgeShift: m.edgeShift ?? 0,
+      personIndex: m.personIndex ?? -1,
       radial: m.radial,
       linear: m.linear,
       objectBox: m.objectBox,
@@ -1801,7 +1850,7 @@ export const DevelopView: React.FC = () => {
     // Ensure any AI / Object mask layers on this photo have their cached grayscale matte loaded
     for (const m of recipeMasks.slice(0, 8)) {
       const k = maskTypeToAiKind(m.type);
-      if (k) loadAiMaskKind(activeItem.id, k);
+      if (k) loadAiMaskKind(activeItem.id, k, m.personIndex ?? -1);
       else if (
         m.type === "ai_object" &&
         m.objectBox &&
@@ -1818,6 +1867,12 @@ export const DevelopView: React.FC = () => {
       if (img) aiMap[kind] = img;
     }
     for (const m of recipeMasks.slice(0, 8)) {
+      const k = maskTypeToAiKind(m.type);
+      const pIdx = typeof m.personIndex === "number" && m.personIndex >= 0 ? m.personIndex : -1;
+      if (k && pIdx >= 0) {
+        const pImg = aiMaskImagesRef.current[`${activeItem.id}:${k}:p${pIdx}`];
+        if (pImg) aiMap[`${k}:p${pIdx}`] = pImg;
+      }
       if (m.type === "ai_object") {
         const img = aiMaskImagesRef.current[`${activeItem.id}:object:${m.id}`];
         if (img) aiMap[`object:${m.id}`] = img;
@@ -2577,7 +2632,7 @@ export const DevelopView: React.FC = () => {
       <div className="workspace-body">
         {/* Left Sidebar: Presets & .xmp / .cube Import */}
         {leftOpen && (
-          <aside className="sidebar-left" style={{ width: leftWidth }}>
+          <aside className="sidebar-left" style={{ width: effectiveLeft }}>
           <div className="panel-section">
             <div
               className="panel-title"
@@ -4377,7 +4432,7 @@ export const DevelopView: React.FC = () => {
 
         {/* Right Sidebar: Live Histogram + Pro RAW + Basic + Tone Curve + HSL + Color Grading + AI Retouch */}
         {rightOpen && (
-          <aside className="sidebar-right" style={{ width: rightWidth }}>
+          <aside className="sidebar-right" style={{ width: effectiveRight }}>
           <div className="panel-section">
             <div className="panel-title">Histogram</div>
             <Histogram
@@ -4554,6 +4609,9 @@ export const DevelopView: React.FC = () => {
               brushAutoMask={brushAutoMask}
               colorPicking={maskColorPicking}
               aiMaskLoading={aiMaskLoading}
+              detectedPeopleCount={detectedPeopleCount}
+              selectedPersonIndex={selectedPersonIndex}
+              onSelectPersonIndex={setSelectedPersonIndex}
               onSelectMask={(id) => {
                 setActiveMaskId(id);
                 setMaskColorPicking(false);

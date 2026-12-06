@@ -532,6 +532,8 @@ export interface LocalMaskLayer {
   invert: boolean;
   opacity: number;
   feather: number;
+  edgeShift?: number;
+  personIndex?: number;
   radial: { cx: number; cy: number; rx: number; ry: number; angleDeg: number };
   linear: { x0: number; y0: number; x1: number; y1: number };
   objectBox?: { x: number; y: number; w: number; h: number };

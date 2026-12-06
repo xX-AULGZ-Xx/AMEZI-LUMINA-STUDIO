@@ -529,12 +529,11 @@ def fit_camera_match_curve256(
     kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
     lut256 = np.zeros((256, 3), dtype=np.float32)
 
-    # Phase 54 Low-Light Guard: when >50% of the frame is dark (night portraits/events),
-    # augment global quantiles with illuminated-subject quantiles so midtones & skin tones
-    # are never starved by pitch-black background pixels!
+    # True low-light night scene requires BOTH dark median (<0.14) AND no bright daylight highlights (q95 < 0.45).
+    # Backlit doorway/window portraits have dark surroundings but bright sunlit subjects — keep global highlight rolloff!
     src_y = 0.2126 * src_s[..., 0] + 0.7152 * src_s[..., 1] + 0.0722 * src_s[..., 2]
     ref_y = 0.2126 * ref_s[..., 0] + 0.7152 * ref_s[..., 1] + 0.0722 * ref_s[..., 2]
-    is_lowlight = float(np.median(src_y)) < 0.14
+    is_lowlight = float(np.median(src_y)) < 0.14 and float(np.quantile(src_y, 0.95)) < 0.45
     lit_mask = (src_y > 0.025) & (ref_y > 0.025)
     use_lit = is_lowlight and int(lit_mask.sum()) >= 256
 
@@ -617,7 +616,7 @@ def get_camera_profile_params(
 
     # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW -> camera JPEG
     if profile_id == "camera_match":
-        cache_path = (cache_dir / f"{file_hash}_cam_curve256.npy") if (cache_dir and file_hash) else None
+        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v2.npy") if (cache_dir and file_hash) else None
         if cache_path is not None and cache_path.exists():
             try:
                 cached = np.load(cache_path).astype(np.float32)
@@ -631,7 +630,9 @@ def get_camera_profile_params(
             if embedded is not None:
                 ref_neutral = neutral_srgb
                 if ref_neutral is None and cache_dir and file_hash:
-                    lin_cache = cache_dir / f"{file_hash}_linear16.npy"
+                    from app.core.raw_loader import linear16_cache_path
+
+                    lin_cache = linear16_cache_path(cache_dir, file_hash, 2048)
                     if lin_cache.exists():
                         ref_neutral = _filmic_to_srgb_np(np.load(lin_cache))
                 if ref_neutral is None:

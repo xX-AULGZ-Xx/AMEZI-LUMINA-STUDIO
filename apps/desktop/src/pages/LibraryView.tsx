@@ -31,7 +31,7 @@ import { LoupeInfoOverlay } from "../components/LoupeInfoOverlay";
 import { PhotoContextMenu, type PhotoContextMenuState } from "../components/PhotoContextMenu";
 import { ResizeHandle } from "../components/ResizeHandle";
 import { useZoomPan } from "../hooks/useZoomPan";
-import { useLayoutStore } from "../stores/layoutStore";
+import { computeEffectiveWidths, useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore, type CatalogSortBy } from "../stores/studioStore";
 import { useToastStore } from "../stores/toastStore";
 import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
@@ -52,11 +52,19 @@ export const LibraryView: React.FC = () => {
     rightWidth,
     leftOpen,
     rightOpen,
+    viewportWidth,
     setLeftWidth,
     setRightWidth,
     toggleLeft,
     toggleRight,
   } = useLayoutStore();
+  const { effectiveLeft, effectiveRight } = computeEffectiveWidths(
+    viewportWidth,
+    leftWidth,
+    rightWidth,
+    leftOpen,
+    rightOpen
+  );
   const {
     items,
     folders,
@@ -500,7 +508,7 @@ export const LibraryView: React.FC = () => {
 
       {/* Left Sidebar: Catalog & Collections */}
       {leftOpen && (
-        <aside className="sidebar-left" style={{ width: leftWidth }}>
+        <aside className="sidebar-left" style={{ width: effectiveLeft }}>
         <div className="panel-section">
           <div className="panel-title">Catalog</div>
           <div
@@ -1728,7 +1736,7 @@ export const LibraryView: React.FC = () => {
 
       {/* Right Sidebar: EXIF Metadata & Keyword Tagger */}
       {rightOpen && (
-        <aside className="sidebar-right" style={{ width: rightWidth }}>
+        <aside className="sidebar-right" style={{ width: effectiveRight }}>
         <div className="panel-section">
           <div className="panel-title">Metadata &amp; EXIF</div>
           {activeItem ? (

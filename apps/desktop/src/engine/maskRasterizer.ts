@@ -328,14 +328,17 @@ function buildLayerCacheKey(
                             : layer.type === "ai_subject"
                               ? "subject"
                               : "";
-  const aiImg = aiKind ? aiImages[aiKind] : undefined;
+  const pIdx = typeof layer.personIndex === "number" && layer.personIndex >= 0 ? layer.personIndex : -1;
+  const aiLookupKey = aiKind && pIdx >= 0 && !aiKind.startsWith("object:") ? `${aiKind}:p${pIdx}` : aiKind;
+  const aiImg = aiLookupKey ? aiImages[aiLookupKey] ?? aiImages[aiKind] : undefined;
   const aiReadyKey = aiImg && aiImg.complete && aiImg.naturalWidth > 0 ? aiImg.src : "";
   const hasAutoMask = (layer.strokes ?? []).some((s) => s.autoMask);
   const depthKey =
     layer.type === "ai_depth"
       ? `|d:${layer.rangeMask?.lumaMin ?? 0.5}:${layer.rangeMask?.lumaMax ?? 1}:${layer.rangeMask?.lumaSmooth ?? 0.15}`
       : "";
-  const cacheKey = `${w}x${h}|${aiReadyKey}|${hasAutoMask && guideSource ? "g1" : "g0"}${depthKey}`;
+  const edgeShiftKey = `|es:${layer.edgeShift ?? 0}|p:${pIdx}`;
+  const cacheKey = `${w}x${h}|${aiReadyKey}|${hasAutoMask && guideSource ? "g1" : "g0"}${depthKey}${edgeShiftKey}`;
   return { cacheKey, aiKind, aiImg, hasAutoMask };
 }
 
@@ -430,8 +433,17 @@ function rasterizeSingleMaskEntry(
         base[i] = Math.max(0, Math.min(1, loW * hiW));
       }
     } else {
-      for (let i = 0; i < totalPx; i++) {
-        base[i] = imgData[i * 4] / 255;
+      const edgeShift = Math.max(-1, Math.min(1, layer.edgeShift ?? 0));
+      if (Math.abs(edgeShift) > 1e-4) {
+        const gamma = Math.exp(-edgeShift * 1.45);
+        for (let i = 0; i < totalPx; i++) {
+          const v = imgData[i * 4] / 255;
+          base[i] = v <= 0 ? 0 : v >= 1 ? 1 : Math.pow(v, gamma);
+        }
+      } else {
+        for (let i = 0; i < totalPx; i++) {
+          base[i] = imgData[i * 4] / 255;
+        }
       }
     }
   }

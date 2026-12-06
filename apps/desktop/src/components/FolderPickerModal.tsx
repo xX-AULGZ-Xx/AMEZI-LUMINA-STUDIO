@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ArrowUp, Folder, FolderPlus, HardDrive, X } from "lucide-react";
 import { studioApi } from "../api/client";
+import { isNativeDesktop, pickNativeFolder } from "../utils/nativeBridge";
 
 interface RootEntry {
   name: string;
@@ -54,6 +55,18 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    if (isNativeDesktop()) {
+      void pickNativeFolder(initialPath, "Select Folder").then((picked) => {
+        if (cancelled) return;
+        if (picked) {
+          onSelect(picked);
+        }
+        onClose();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
     void studioApi
       .getFsRoots()
       .then((res) => {
@@ -72,9 +85,9 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, initialPath, loadFolder]);
+  }, [open, initialPath, loadFolder, onSelect, onClose]);
 
-  if (!open) return null;
+  if (!open || isNativeDesktop()) return null;
 
   const goParent = () => {
     const clean = currentPath.replace(/[\\/]+$/, "");

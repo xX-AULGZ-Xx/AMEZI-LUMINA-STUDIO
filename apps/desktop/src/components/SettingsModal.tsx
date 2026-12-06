@@ -16,7 +16,15 @@ import {
   Zap,
 } from "lucide-react";
 import { studioApi, type UpdateCheckResult } from "../api/client";
+import { useLayoutStore, type UiScale } from "../stores/layoutStore";
 import { useStudioStore } from "../stores/studioStore";
+import {
+  getNativeDesktopInfo,
+  isNativeDesktop,
+  minimizeToTray,
+  setCloseToTray,
+  type NativeDesktopInfo,
+} from "../utils/nativeBridge";
 
 interface SettingsModalProps {
   open: boolean;
@@ -64,13 +72,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [nativeInfo, setNativeInfo] = useState<NativeDesktopInfo | null>(null);
+  const { uiScale, setUiScale, resetLayout } = useLayoutStore();
 
   const loadAll = async () => {
-    const [stRes, gpuRes, cacheRes, diagRes] = await Promise.all([
+    const [stRes, gpuRes, cacheRes, diagRes, natRes] = await Promise.all([
       studioApi.getSystemSettings().catch(() => null),
       studioApi.getGpuStatus().catch(() => null),
       studioApi.getCacheStats().catch(() => null),
       studioApi.getDiagnostics().catch(() => null),
+      isNativeDesktop() ? getNativeDesktopInfo() : Promise.resolve(null),
     ]);
     if (stRes) {
       setSettings(stRes.settings);
@@ -79,6 +90,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (gpuRes) setGpuStatus(gpuRes);
     if (cacheRes) setCacheStats(cacheRes);
     if (diagRes) setDiag(diagRes);
+    if (natRes) setNativeInfo(natRes);
   };
 
   useEffect(() => {
@@ -292,6 +304,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </label>
                     </div>
 
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 10, alignItems: "end" }}>
+                      <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                        UI Scale (High-DPI / Laptop Scaling)
+                        <select
+                          className="input"
+                          value={String(uiScale)}
+                          onChange={(e) => {
+                            const v = Number(e.target.value) as UiScale;
+                            setUiScale(v);
+                            setSavedNotice(`UI Scale ${Math.round(v * 100)}% ✓`);
+                            window.setTimeout(() => setSavedNotice(null), 1600);
+                          }}
+                        >
+                          <option value="0.9">90% — Compact (1366×768 / 125–150% DPI)</option>
+                          <option value="1">100% — Normal (Recommended)</option>
+                          <option value="1.1">110% — Large (4K / High-Res Monitor)</option>
+                        </select>
+                      </label>
+                      <button
+                        className="btn"
+                        style={{ height: 32, fontSize: 11.5, padding: "0 10px" }}
+                        onClick={() => {
+                          resetLayout();
+                          setSavedNotice("Panel Layout Reset ✓");
+                          window.setTimeout(() => setSavedNotice(null), 1600);
+                        }}
+                        title="Reset Left/Right sidebar widths, Filmstrip height & UI Scale to defaults"
+                      >
+                        <RotateCcw size={12} /> Reset Layout
+                      </button>
+                    </div>
+
                     <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
                       Studio Brand Name
                       <input
@@ -367,6 +411,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                       <span>Always confirm before removing or deleting photos from disk</span>
                     </label>
+
+                    {nativeInfo?.isNative && (
+                      <div
+                        style={{
+                          marginTop: 6,
+                          padding: 12,
+                          borderRadius: 8,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text)" }}>
+                          Windows Native Desktop Integration
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                          WebView2 Persistent Profile · {nativeInfo.monitors.length || 1} display(s) detected · DWM Dark Title Bar
+                        </div>
+                        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={nativeInfo.closeToTray}
+                            onChange={async (e) => {
+                              const next = e.target.checked;
+                              const applied = await setCloseToTray(next);
+                              setNativeInfo({ ...nativeInfo, closeToTray: applied });
+                              setSavedNotice("Tray Setting Saved ✓");
+                              window.setTimeout(() => setSavedNotice(null), 1800);
+                            }}
+                          />
+                          <span>Minimize to Windows System Tray when clicking Close (×) — keeps Mobile Sync &amp; Tether running</span>
+                        </label>
+                        <div>
+                          <button
+                            className="btn"
+                            style={{ fontSize: 11.5, padding: "4px 10px" }}
+                            onClick={() => void minimizeToTray()}
+                          >
+                            Minimize to System Tray Now
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

@@ -53,13 +53,24 @@ export function useZoomPan({
           : prev
       );
     };
+    let rafId: number | null = null;
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
     measure();
-    const raf = window.requestAnimationFrame(measure);
-    const ro = new ResizeObserver(measure);
+    const initRaf = window.requestAnimationFrame(measure);
+    const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(el);
+    window.addEventListener("resize", scheduleMeasure);
     return () => {
-      window.cancelAnimationFrame(raf);
+      window.cancelAnimationFrame(initRaf);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro.disconnect();
+      window.removeEventListener("resize", scheduleMeasure);
     };
   }, [disabled, contentWidth, contentHeight]);
 

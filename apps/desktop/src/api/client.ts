@@ -270,6 +270,12 @@ export const studioApi = {
     return params;
   },
 
+  getDetectedPeople: (vcId: string) =>
+    req<{
+      people: Array<{ index: number; x: number; y: number; w: number; h: number; cx: number; cy: number }>;
+      count: number;
+    }>(`/api/develop/${vcId}/people`),
+
   aiMaskUrl: (
     vcId: string,
     kind:
@@ -284,8 +290,10 @@ export const studioApi = {
       | "teeth"
       | "hair"
       | "clothing"
-      | "depth"
-  ) => `${API_BASE}/api/develop/${vcId}/ai-mask?kind=${kind}&v=2`,
+      | "depth",
+    personIndex = -1
+  ) =>
+    `${API_BASE}/api/develop/${vcId}/ai-mask?kind=${kind}&person=${personIndex}&v=3`,
 
   fetchObjectMask: async (
     vcId: string,

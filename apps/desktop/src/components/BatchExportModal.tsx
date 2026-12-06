@@ -16,6 +16,7 @@ import { studioApi } from "../api/client";
 import { useStudioStore } from "../stores/studioStore";
 import type { ExportSettings } from "../types/studio";
 import { FolderPickerModal } from "./FolderPickerModal";
+import { setTaskbarProgress } from "../utils/nativeBridge";
 
 interface ExportPresetEntry {
   id: string;
@@ -740,6 +741,24 @@ export const BatchExportModal: React.FC = () => {
     activeJob && activeJob.total > 0 ? Math.round((activeJob.current / activeJob.total) * 100) : 0;
   const isRunning = Boolean(activeJob && (activeJob.status === "running" || activeJob.status === "queued"));
   const isCompleted = Boolean(activeJob && activeJob.status.startsWith("completed"));
+
+  useEffect(() => {
+    if (!activeJob) {
+      setTaskbarProgress("none", 0, 100);
+      return;
+    }
+    if (activeJob.status === "queued") {
+      setTaskbarProgress("indeterminate", 0, 100);
+    } else if (activeJob.status === "running") {
+      setTaskbarProgress("normal", activeJob.current, Math.max(1, activeJob.total));
+    } else if (activeJob.status === "failed" || activeJob.status === "error") {
+      setTaskbarProgress("error", activeJob.current, Math.max(1, activeJob.total));
+      const t = window.setTimeout(() => setTaskbarProgress("none", 0, 100), 3000);
+      return () => window.clearTimeout(t);
+    } else {
+      setTaskbarProgress("none", 0, 100);
+    }
+  }, [activeJob]);
 
   useEffect(() => {
     if (

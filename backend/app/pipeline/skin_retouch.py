@@ -14,6 +14,7 @@ import numpy as np
 
 from app.core.recipe import EditRecipe
 from app.pipeline.base import PipelineContext, PipelineStage
+from app.pipeline.face_parse import guided_filter_rgb
 
 
 def render_mask_overlay(img_rgb: np.ndarray, masks: dict[str, np.ndarray]) -> np.ndarray:
@@ -73,24 +74,34 @@ class SkinRetouchStage(PipelineStage):
                 spot_mask = np.clip((diff - 0.025) * 14.0, 0.0, 1.0) * mask_3 * rt.blemishRemoval
                 out = out * (1.0 - spot_mask) + med * spot_mask
 
-            # 2. Frequency Separation (Low-Freq color/tone smooth + High-Freq pore preservation)
+            # 2. Phase 87 Float32 Edge-Preserving Guided-Filter Frequency Separation + Lab Even Skin Tone
             if rt.skinSmooth > 1e-4 or rt.evenSkinTone > 1e-4:
-                sigma_low = max(2.0, min(h, w) * 0.006 * (0.5 + rt.skinSmooth))
-                low_freq = cv2.GaussianBlur(out, (0, 0), sigmaX=sigma_low)
+                rad = max(3, int(round(min(h, w) * 0.008 * (0.6 + rt.skinSmooth * 0.8))))
+                rad = min(rad, 24)
+                # Edge-preserving low-frequency base in pure Float32 (zero 8-bit banding, zero hair/jawline halo)
+                eps_base = 0.0018 + 0.014 * max(rt.skinSmooth, rt.evenSkinTone * 0.8)
+                low_freq = guided_filter_rgb(out, radius=rad, eps=eps_base)
                 high_freq = out - low_freq
 
-                u8_low = np.clip(low_freq * 255.0, 0, 255).astype(np.uint8)
-                smooth_low = (
-                    cv2.bilateralFilter(
-                        u8_low,
-                        d=9,
-                        sigmaColor=25 + 65 * max(rt.skinSmooth, rt.evenSkinTone),
-                        sigmaSpace=10 + 18 * rt.skinSmooth,
-                    ).astype(np.float32)
-                    / 255.0
+                # Second wider edge-preserving pass smooths low-frequency blotchiness while respecting contours
+                smooth_low = guided_filter_rgb(
+                    low_freq,
+                    radius=max(4, int(round(rad * 1.35))),
+                    eps=eps_base * 1.6,
                 )
 
-                tex_keep = 0.25 + 0.75 * rt.texturePreserve
+                # Even Skin Tone: smooth chromatic blotchiness/redness in CIE Lab a/b channels only
+                if rt.evenSkinTone > 1e-4:
+                    lab_cur = cv2.cvtColor(np.clip(smooth_low, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2LAB)
+                    chroma_sigma = max(4.0, min(h, w) * 0.015)
+                    a_even = cv2.GaussianBlur(lab_cur[..., 1], (0, 0), sigmaX=chroma_sigma)
+                    b_even = cv2.GaussianBlur(lab_cur[..., 2], (0, 0), sigmaX=chroma_sigma)
+                    ev = float(np.clip(rt.evenSkinTone * 0.65, 0.0, 0.65))
+                    lab_cur[..., 1] = lab_cur[..., 1] * (1.0 - ev) + a_even * ev
+                    lab_cur[..., 2] = lab_cur[..., 2] * (1.0 - ev) + b_even * ev
+                    smooth_low = np.clip(cv2.cvtColor(lab_cur, cv2.COLOR_LAB2RGB), 0.0, 1.0).astype(np.float32)
+
+                tex_keep = 0.30 + 0.70 * rt.texturePreserve
                 recombined = np.clip(smooth_low + high_freq * tex_keep, 0.0, 1.0)
                 blend = mask_3 * max(rt.skinSmooth, rt.evenSkinTone * 0.85)
                 out = out * (1.0 - blend) + recombined * blend

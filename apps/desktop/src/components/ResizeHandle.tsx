@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "lucide-react";
 
 interface ResizeHandleProps {
@@ -19,32 +19,78 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
   onResetSize,
 }) => {
   const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    lastPos: number;
+    pendingDelta: number;
+    rafId: number | null;
+  }>({ active: false, pointerId: -1, lastPos: 0, pendingDelta: 0, rafId: null });
 
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (!isOpen) return;
+  const flushDelta = () => {
+    const d = dragRef.current;
+    d.rafId = null;
+    if (d.pendingDelta !== 0) {
+      const delta = d.pendingDelta;
+      d.pendingDelta = 0;
+      onResize(delta);
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isOpen || e.button !== 0) return;
     e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pos = direction === "vertical" ? e.clientX : e.clientY;
+    dragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      lastPos: pos,
+      pendingDelta: 0,
+      rafId: null,
+    };
     setDragging(true);
-    let lastPos = direction === "vertical" ? e.clientX : e.clientY;
-
-    const onMove = (ev: MouseEvent) => {
-      const curPos = direction === "vertical" ? ev.clientX : ev.clientY;
-      const delta = curPos - lastPos;
-      if (delta !== 0) {
-        lastPos = curPos;
-        onResize(delta);
-      }
-    };
-
-    const onUp = () => {
-      setDragging(false);
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      document.body.style.cursor = "";
-    };
-
+    document.body.classList.add("is-resizing-panel");
     document.body.style.cursor = direction === "vertical" ? "col-resize" : "row-resize";
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d.active || e.pointerId !== d.pointerId) return;
+    const curPos = direction === "vertical" ? e.clientX : e.clientY;
+    const delta = curPos - d.lastPos;
+    if (delta !== 0) {
+      d.lastPos = curPos;
+      d.pendingDelta += delta;
+      if (d.rafId === null) {
+        d.rafId = window.requestAnimationFrame(flushDelta);
+      }
+    }
+  };
+
+  const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d.active) return;
+    d.active = false;
+    if (d.rafId !== null) {
+      window.cancelAnimationFrame(d.rafId);
+      d.rafId = null;
+    }
+    if (d.pendingDelta !== 0) {
+      const delta = d.pendingDelta;
+      d.pendingDelta = 0;
+      onResize(delta);
+    }
+    try {
+      if (e.currentTarget.hasPointerCapture(d.pointerId)) {
+        e.currentTarget.releasePointerCapture(d.pointerId);
+      }
+    } catch {
+      // ignore if already released
+    }
+    setDragging(false);
+    document.body.classList.remove("is-resizing-panel");
+    document.body.style.cursor = "";
   };
 
   const renderIcon = () => {
@@ -58,7 +104,10 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
       className={`${direction === "vertical" ? "resize-handle-v" : "resize-handle-h"} ${
         dragging ? "dragging" : ""
       }`}
-      onMouseDown={handleMouseDown}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
       onDoubleClick={() => {
         if (onResetSize) onResetSize();
       }}
@@ -70,7 +119,7 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
     >
       <button
         className="resize-collapse-btn"
-        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
           onToggleOpen();

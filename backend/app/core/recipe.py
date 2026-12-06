@@ -242,6 +242,8 @@ class LocalMaskLayer(BaseModel):
     invert: bool = False
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     feather: float = Field(default=0.5, ge=0.0, le=1.0)
+    edgeShift: float = Field(default=0.0, ge=-1.0, le=1.0)
+    personIndex: int = Field(default=-1, ge=-1, le=15)
     radial: MaskRadialGeometry = Field(default_factory=MaskRadialGeometry)
     linear: MaskLinearGeometry = Field(default_factory=MaskLinearGeometry)
     objectBox: MaskObjectBox = Field(default_factory=MaskObjectBox)

@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.5.11`) & Mobile (`v1.4.1`)
+# AMEZI Lumina Studio (`v2.6.1`) & Mobile (`v1.4.2`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.5.11` · Mobile `v1.4.1`)
+## Key Highlights (Desktop `v2.6.1` · Mobile `v1.4.2`)
+
+### Windows Native Desktop App & Pro Responsive Workspace (`v2.6.1`)
+- **Pure-`ctypes` Win32 Native Shell + Edge WebView2:** Windows 11/10 **DWM Dark Title Bar (`#111318`)**, AppUserModelID taskbar grouping, persistent window geometry, **Instant Win32 Splash Screen (`< 50 ms`)**, persistent WebView2 profile (`~/.amezi_lumina/webview2`), and production browser context-menu lock.
+- **Native Windows OS Integration:** Real **Windows Explorer Folder/File Dialogs** & Reveal in Explorer via `window.pywebview.api`, **Single-Instance Guard + "Open With AMEZI Lumina Studio" + Windows Explorer Drag & Drop**, **Windows Taskbar Progress Bar (`ITaskbarList3`)** during Batch Export & Import, **Native Multi-Monitor Secondary Windows** for `/backdrop-display` & `/tether-monitor` (auto-fullscreen on Monitor 2), and **Windows System Tray** with optional Minimize-to-Tray on Close.
+- **Pro Responsive UI Resize & Adaptive Layout:** Supports **Windows 11 Half-Screen Snap (`860×600` min size)**, viewport-aware sidebar clamping (`>= 420px` center canvas), automatic Left Panel collapse below `1060px` (auto-restores when widened), **60fps Pointer-Capture Splitters**, **Focus Mode (`Shift+Tab`)**, **UI Scale (`90% / 100% / 110%`)**, and **Reset Layout** in Settings → General.
 
 ### 16-bit RAW Develop, Pro Bradford WB & Capture One Pro 4-Zone HDR
 - **True 16-bit Scene-Referred Linear Pipeline (`WebGL2 RGB16F / RGBA16F` + Python Float32 Export):** Full AHD LibRaw demosaicing with +2 EV unclipped highlight headroom, Camera Match (As Shot) profiles, `.dcp` / `.lcp` support, `.cube` 3D LUTs, `.xmp` / `.lrtemplate` preset import/export, and **100% Fit (2048px) vs. 1:1 HD (6144px) vs. Batch Export WYSIWYG color parity**.
@@ -16,7 +21,7 @@
   - Halo-free **Edge-Aware Base Illumination** preserves crisp local micro-contrast and cloud/dress texture when recovering Highlights (`-100`) or lifting Shadows (`+100`).
   - **Peak Specular Guard** & clean **Whites** separation (zero bleed onto portrait skin midtones).
   - **Filmic Black-Toe Anchor** & **True Linear Black-Point Pivot** for punchy blacks or filmic matte lift.
-- **Low-Light RAW Processing:** Subject-targeted low-light exposure lift, neutral-toe Camera Match curve, and Lightroom-style natural **Auto ISO Chroma Noise Reduction** (`ISO >= 800`).
+- **Low-Light & Highlight-Protected Backlit RAW Processing:** Highlight Ceiling Guard & Midtone Exposure Anchor prevent backlit/high-contrast RAW photos (dark surroundings + sunlit subject) from clipping highlights at `Exposure 0.00`, paired with neutral-toe Camera Match curve and Lightroom-style natural **Auto ISO Chroma Noise Reduction** (`ISO >= 800`).
 - **Precision Tone Curve Editor:** Pixel-exact `getScreenCTM()` cursor mapping, Pointer Capture (drag smoothly to `0` or `255` without dropping), neighbor clamping, free endpoint fade/clipping, live `In / Out (0–255)` HUD, and Right-click / Double-click point removal.
 - **16-bit ICC Color Management:** Analytical 16-bit conversion for **ProPhoto RGB / ROMM RGB**, **Adobe RGB (1998)**, and **Display P3** into sRGB (with LittleCMS fallback for custom ICC profiles).
 - **Capture One-Style Detail & Film Lab:** Halo-suppressed Sharpening, Structure, Clarity, Texture, 6 Film Grain styles (including Color Negative dye-cloud grain), Filmic 3-Way Color Grading, Point Color, Camera Calibration, and Optical Glow / Halation / Lens Flare.
@@ -27,7 +32,9 @@
 
 ### 60–120fps Incremental Brush & 18-Type Lightroom Masking Suite
 - **Zero-Lag 60–120fps Incremental Brush Engine:** Pure-math analytical soft-capsule stamping, dirty-rect `gl.texSubImage2D` GPU updates, DOM-ref Dual-Ring Cursor (`[ / ]` size, `Shift + [ / ]` feather, `Shift + Click` straight lines), `requestAnimationFrame` coalescing, **Flow**, **Density**, and **Edge-Aware Auto-Mask**.
-- **Complete 18-Type Categorized Mask Picker (100% Offline, WebGL2 + 16-bit Export WYSIWYG):**
+- **Complete 18-Type Categorized Mask Picker + Pro AI Precision (`v2.6.1`, 100% Offline, WebGL2 + 16-bit Export WYSIWYG):**
+  - **Edge-Aware AI Engine:** O(N) **Fast Guided Filter**, Softmax BiSeNet probabilities with post-feather **Anti-Bleed Exclusion** (`hair`/`eyes`/`brows`/`lips`/`teeth` subtracted cleanly from `skin`), **Anti-Prop-Bleed Seeded Body Skin** (MAD Lab + ±22° Hue Gate + Connected-Component Seeding stops warm props/foliage from bleeding into `AI Skin`), optional **`1024px` BRIA RMBG-1.4 FP16 (~44 MB)** in Models Manager, and **Single-Pass `v3` AI Mask Cache (`< 15 ms` for 2nd/3rd masks)**.
+  - **Refine Edge (`-50..+50`) & Auto Multi-Person Picker (`All / P1 / P2...`):** Real-time 60fps edge contract/expand on AI masks + automatic person selector pills whenever `>= 2` people are detected.
   - **Quick AI:** `Subject`, `Sky`, `Background`, `Object Select (Box → GrabCut)`
   - **Portrait People (AI):** `Face Skin`, `Skin`, `Eyes`, `Eyebrows`, `Lips`, `Teeth`, `Hair`, `Clothing`
   - **Manual:** `Brush`, `Linear Gradient`, `Radial Gradient`
@@ -54,7 +61,7 @@
 - **WiFi Camera Auto-Discovery (`Scan WiFi Cameras`)**, **Built-in Studio FTP Server (`:2121`)**, **Sony SDIO Persistent PTP-IP (`TCP 15740`)**, **Canon CCAPI Direct WiFi**, **Canon EOS Zero-BUSY USB (64-bit EDSDK + STA Message Pump + WPD Guard)**, **Direct USB WPD/MTP Pull (Sony / Nikon / Fuji)**, **digiCamControl Remote Shutter (`F12`)**, and **Watched Folder Pro**.
 - Floating Tether HUD Bar (live EXIF, Pause/Resume, shutter chime, Next Capture Adjustments), **Client Live Monitor (`/tether-monitor`)**, and **WiFi Mobile Uploader (`/tether-upload`)**.
 
-### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.5.11` + `mobile-v1.4.1`)
+### Mobile-to-PC Live Sync & USB Android Phone Pull (`v2.6.1` + `mobile-v1.4.2`)
 - **Wi-Fi LAN / Tailscale Live Receiver (`Mobile Sync` Modal):** Displays a scannable **Pairing QR Code** (real LAN / Tailscale IP + Port + PIN status), **`Select Folder...`** destination picker (`Pictures/AMEZI_Mobile_Inbox/YYYY-MM-DD`), automatic Collection creation (`Mobile Sync · ...`), duplicate skip, and a **Live Incoming Feed with Thumbnails** featuring automatic Catalog & image auto-reload (SSE + 3s fallback poll), auto-select, chime, and clickable `Develop` Toast notifications.
 - **Non-Destructive Studio Handoff:** Receives original **RAW / JPEG + `EditRecipe` + Pick/Reject Flag + Star Rating** from AMEZI Lumina Mobile so you can seamlessly continue grading on Desktop GPU (or receive Baked Edited JPEGs with watermark/resize).
 - **USB Android Phone Pull:** Detects USB-connected Android phones (Windows WPD/MTP) and pulls photos from `AMEZI_Lumina` / `Pictures` / `DCIM` straight into the PC Catalog.
@@ -71,18 +78,18 @@
 
 ### Local GPU AI Studio & Balanced GPU VRAM Engine (DirectML / CUDA / CPU)
 - **Balanced GPU VRAM Optimization:** Max-2 ONNX LRU session cache, 60-second idle auto-unload, automatic VRAM release after Batch Export, CUDA `kSameAsRequested` + `HEURISTIC` arena tuning, and full WebGL2 texture/FBO/context cleanup on view unmount.
-- Face Parsing + Full-Body Skin Extension + Frequency Separation Skin/Blemish Retouching.
+- **Float32 Guided-Filter Frequency Separation Skin Retouching (`v2.6.1`):** Pure Float32 edge-preserving Frequency Separation + CIE Lab `a/b` Even Skin Tone (zero 8-bit banding, zero hair/jawline halo, crisp pore texture) + Blemish Removal.
 - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
 - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
 
-### AMEZI Lumina Mobile (Android APK `v1.4.1` — `apps/mobile/`)
+### AMEZI Lumina Mobile (Android APK `v1.4.2` — `apps/mobile/`)
 - **Hybrid Standalone + 1-Tap QR PC Pairing (`Scan QR`):** Scan the PC `Mobile Sync` QR code with the rear camera (`BarcodeDetector` + offline `jsQR` fallback + `Scan from Image`) to pair over LAN/Tailscale and auto-test connection — send single, Picked, multi-selected, or auto-tethered photos (`RAW + EditRecipe` or `Baked JPEG`) straight to PC Studio.
 - **Pro Mobile RAW Engine & Portrait EXIF Support:**
   - Zero-RAM `RandomAccessFile` structured parser (TIFF IFD0/SubIFD `II`/`MM`, Nikon MakerNote `PreviewIFD`, Canon `.CR3` ISOBMFF `PRVW`, Fujifilm `.RAF` offset) with automatic **Android `ImageDecoder` (API 28+)** real RAW fallback when embedded previews are missing or `< 1200px`, plus **16-bit PC RAW Demosaic**.
   - End-to-end **Portrait EXIF Orientation (`0x0112`)** upright rotation for `.NEF`/`.CR2`/`.ARW`/`.JPG`, dynamic `w ↔ h` canvas & export aspect swap on `90°/270°` rotation, vertical crop ratios (`4:5`, `2:3`, `9:16`), and Library `Fit / Fill` toggle.
 - **3-Channel Native Android Tethering + Native File Filter (`All` / `JPEG Only` / `RAW Only`):**
-  - **High-Speed Burst Tether & Zero-Lag Performance (`v1.4.1`):** Non-blocking 2-thread Async Preview Executor, Android kernel-safe `64 KB` USB Bulk-IN buffers, lightweight `320px` Grid Thumbnails (50× less WebView RAM), Serial FIFO Background Upload Queue (`Queue: N`), and **Fast Tether Mode (`1600px Burst Preview`)**.
-  - **Sony Alpha / ZV / FX USB-C OTG (`SonyUsbPtpSession`):** Native 3-phase SDIO PC Remote handshake (`0x9201`/`0x9202`/`0x9209`, 30s LCD Pairing confirmation wait, automatic `0x201E` session reset on reconnect), zero-OOM `0xFFFFC001` RAM streaming (`.ARW`/`.JPG`), **Remote Shutter (`0x9207`)**, and automatic MTP fallback.
+  - **High-Speed Burst Tether & Zero-Lag Performance (`v1.4.2`):** Non-blocking 2-thread Async Preview Executor, Android kernel-safe `64 KB` USB Bulk-IN buffers, lightweight `320px` Grid Thumbnails (50× less WebView RAM), Serial FIFO Background Upload Queue (`Queue: N`), and **Fast Tether Mode (`1600px Burst Preview`)**.
+  - **Sony Alpha / ZV / FX USB-C OTG (`SonyUsbPtpSession`):** Native 3-phase SDIO PC Remote handshake (`0x9201`/`0x9202`/`0x9209`, 30s LCD Pairing confirmation wait, direct `0x201E` pre-opened session acceptance, persistent `[SDIO: ...]` fallback diagnostics), zero-OOM `0xFFFFC001` RAM streaming (`.ARW`/`.JPG`), **Remote Shutter (`0x9207`)**, and automatic MTP fallback.
   - **Canon EOS Zero-BUSY USB-C OTG (`CanonEosUsbPtpSession`):** Raw USB Bulk PTP (`0x9114`/`0x9115`/`0xD11C`/`0x9116`/`0x9117`) unlocks the physical shutter with zero BUSY blink.
   - **Nikon DSLR & Z-Series USB-C OTG (`NikonUsbPtpSession`):** Non-blocking Nikon vendor `GetEvent (0x90C7)` + `0xC101` SDRAM & streaming `GetObject` for 50MB+ `.NEF` files without locking the shutter.
   - Embedded WiFi FTP Server (`:2121`) + Canon CCAPI, generic MTP fallback, and Scoped-Storage `MediaStore` Watched Folder with Background Foreground Service.
@@ -99,6 +106,7 @@
 
 | Shortcut | Action |
 | :--- | :--- |
+| `Tab` · `Shift + Tab` · `F6` | Toggle Side Panels · **Focus Mode (Hide All)** · Toggle Filmstrip |
 | `Alt + 1 / 2 / 3 / 4` | Switch Mode: Library / Develop / Print & Social / Backdrop |
 | `G` / `E` / `D` | Library Grid / Loupe / Develop |
 | `I` | Cycle 3-State Info Overlay (`Off → Info 1 → Info 2`) |
@@ -118,7 +126,7 @@
 ## Architecture
 
 - **`apps/desktop/`** — React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
-- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.4.1`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
+- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.4.2`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
 - **`backend/`** — Python 3.12 FastAPI local worker, SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
 - **`installer/`** — PyInstaller standalone packager (`amezi_lumina.spec`) and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
@@ -145,7 +153,7 @@ npm run dev
 
 ### 3. Tests & Verification
 ```powershell
-# Backend test suite (77 unit & integration tests)
+# Backend test suite (92 unit & integration tests)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 
@@ -171,4 +179,4 @@ Requires JDK 21 & Android SDK (`android-35`):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\apps\mobile\scripts\build_release_apk.ps1
 ```
-Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.4.1_arm64.apk`
+Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.4.2_arm64.apk`

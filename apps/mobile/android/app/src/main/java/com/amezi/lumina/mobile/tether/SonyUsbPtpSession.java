@@ -120,18 +120,12 @@ public class SonyUsbPtpSession {
                 }
             }
 
-            // 2. OpenSession (txId = 1, sessionId = 1) — if SessionAlreadyOpen (0x201E), reset cleanly first!
+            // 2. OpenSession (txId = 1, sessionId = 1)
+            // Note: Accept 0x201E (SessionAlreadyOpen) directly — Android's USB/MTP stack often pre-opens
+            // session 1, and calling CloseSession here can break Sony SDIO handshake on reconnect.
             PtpResult openRes;
             synchronized (ioLock) {
                 openRes = sendPtpWithRetry(PTP_OC_OPEN_SESSION, new int[]{1}, 4000, 3);
-                if (openRes.rc == PTP_RC_SESSION_ALREADY_OPEN) {
-                    try {
-                        sendPtpCommand(PTP_OC_CLOSE_SESSION, nextTx(), new int[0], 2000);
-                        Thread.sleep(150);
-                        openRes = sendPtpWithRetry(PTP_OC_OPEN_SESSION, new int[]{1}, 4000, 3);
-                    } catch (Exception ignored) {
-                    }
-                }
             }
             if (openRes.rc != PTP_RC_OK && openRes.rc != PTP_RC_SESSION_ALREADY_OPEN) {
                 lastDiagnostic = "OpenSession rc=0x" + Integer.toHexString(openRes.rc);
@@ -153,7 +147,7 @@ public class SonyUsbPtpSession {
                     downloadRamShot();
                     continue;
                 }
-                Thread.sleep(180);
+                Thread.sleep(200);
             }
             return true;
         } catch (InterruptedException ignored) {
