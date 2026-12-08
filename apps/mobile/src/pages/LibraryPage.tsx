@@ -49,6 +49,12 @@ const LibraryTile = React.memo<{
         alt={photo.fileName}
         loading="lazy"
         decoding="async"
+        onError={(e) => {
+          const img = e.currentTarget;
+          if (photo.previewUrl && img.src !== photo.previewUrl) {
+            img.src = photo.previewUrl;
+          }
+        }}
         style={{
           objectFit: libraryFit,
           background: libraryFit === "contain" ? "#121316" : undefined,

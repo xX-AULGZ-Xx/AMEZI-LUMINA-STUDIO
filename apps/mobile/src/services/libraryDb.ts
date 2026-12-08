@@ -40,7 +40,11 @@ function openDb(): Promise<IDBDatabase | null> {
 export async function savePersistedPhoto(photo: MobilePhoto, blob?: Blob): Promise<void> {
   const db = await openDb();
   if (!db) return;
-  const { previewUrl: _omit, ...meta } = photo;
+  const { previewUrl: _omit, thumbUrl, ...rest } = photo;
+  const meta: Omit<MobilePhoto, "previewUrl"> = {
+    ...rest,
+    thumbUrl: thumbUrl && !thumbUrl.startsWith("blob:") ? thumbUrl : undefined,
+  };
   const record: StoredPhotoRecord = {
     id: photo.id,
     meta,
@@ -62,7 +66,11 @@ export async function savePersistedPhoto(photo: MobilePhoto, blob?: Blob): Promi
 export async function updatePersistedPhotoMeta(photo: MobilePhoto): Promise<void> {
   const db = await openDb();
   if (!db) return;
-  const { previewUrl: _omit, ...meta } = photo;
+  const { previewUrl: _omit, thumbUrl, ...rest } = photo;
+  const meta: Omit<MobilePhoto, "previewUrl"> = {
+    ...rest,
+    thumbUrl: thumbUrl && !thumbUrl.startsWith("blob:") ? thumbUrl : undefined,
+  };
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_PHOTOS, "readwrite");
@@ -126,9 +134,14 @@ export async function loadAllPersistedPhotos(): Promise<MobilePhoto[]> {
         : r.meta.nativeUri;
     }
     if (!previewUrl) continue;
+    const safeThumbUrl =
+      r.meta.thumbUrl && !r.meta.thumbUrl.startsWith("blob:")
+        ? r.meta.thumbUrl
+        : undefined;
     out.push({
       ...r.meta,
       previewUrl,
+      thumbUrl: safeThumbUrl,
       immichStatus: r.meta.immichStatus === "uploading" ? "idle" : r.meta.immichStatus,
     });
   }

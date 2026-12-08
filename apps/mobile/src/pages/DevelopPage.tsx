@@ -738,6 +738,12 @@ export const DevelopPage: React.FC = () => {
                       alt={p.fileName}
                       loading="lazy"
                       decoding="async"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (p.previewUrl && img.src !== p.previewUrl) {
+                          img.src = p.previewUrl;
+                        }
+                      }}
                     />
                     {p.pickFlag === "pick" && (
                       <span
