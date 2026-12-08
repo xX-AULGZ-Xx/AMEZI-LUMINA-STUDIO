@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -8,17 +8,84 @@ import {
   Download,
   ImagePlus,
   Loader2,
+  Search,
   Server,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { ExportModal } from "../components/ExportModal";
 import { useMobileStore } from "../stores/mobileStore";
+import type { MobilePhoto } from "../types/mobile";
 
 type LibFilter = "all" | "picked" | "pending_immich";
+type FormatFilter = "all" | "raw" | "jpg";
+type SortMode = "newest" | "oldest" | "name";
+
+const GRID_GAP = 6;
+const OVERSCAN_ROWS = 3;
+
+const LibraryTile = React.memo<{
+  photo: MobilePhoto;
+  isSelected: boolean;
+  libraryFit: "contain" | "cover";
+  showRawSourceBadge: boolean;
+  onTap: (id: string) => void;
+}>(({ photo, isSelected, libraryFit, showRawSourceBadge, onTap }) => {
+  const rawBadgeLabel =
+    photo.rawSource === "pc_demosaic"
+      ? "RAW·PC"
+      : photo.rawSource === "image_decoder"
+      ? "RAW·DEC"
+      : "RAW";
+  return (
+    <div
+      className={`photo-tile ${isSelected ? "selected" : ""}`}
+      style={{ opacity: photo.pickFlag === "reject" ? 0.45 : 1 }}
+      onClick={() => onTap(photo.id)}
+    >
+      <img
+        src={photo.thumbUrl || photo.previewUrl}
+        alt={photo.fileName}
+        loading="lazy"
+        decoding="async"
+        style={{
+          objectFit: libraryFit,
+          background: libraryFit === "contain" ? "#121316" : undefined,
+        }}
+      />
+      <div style={{ position: "absolute", top: 4, left: 4, display: "flex", gap: 3 }}>
+        {photo.isRaw && (
+          <span className="badge accent" style={{ background: "rgba(0,0,0,0.75)" }}>
+            {showRawSourceBadge ? rawBadgeLabel : "RAW"}
+          </span>
+        )}
+        {photo.pickFlag === "pick" && (
+          <span className="badge ok" style={{ background: "rgba(0,0,0,0.75)" }}>
+            <Check size={9} />
+          </span>
+        )}
+      </div>
+      <div style={{ position: "absolute", top: 4, right: 4, display: "flex", gap: 4 }}>
+        {photo.immichStatus === "uploading" && (
+          <span className="badge accent">
+            <Loader2 size={10} />
+          </span>
+        )}
+        {photo.immichStatus === "uploaded" && (
+          <span className="badge ok">
+            <CheckCircle2 size={10} />
+          </span>
+        )}
+        {photo.immichStatus === "error" && <span className="badge err">!</span>}
+      </div>
+    </div>
+  );
+});
 
 export const LibraryPage: React.FC = () => {
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const {
     photos,
     activePhotoId,
@@ -40,17 +107,75 @@ export const LibraryPage: React.FC = () => {
   } = useMobileStore();
 
   const [filter, setFilter] = useState<LibFilter>("all");
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>("all");
+  const [sortMode, setSortMode] = useState<SortMode>("newest");
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchExportOpen, setBatchExportOpen] = useState(false);
 
+  // Virtualized grid viewport metrics
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewport, setViewport] = useState({ w: 360, h: 640 });
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      setViewport({ w: el.clientWidth || 360, h: el.clientHeight || 640 });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const visiblePhotos = useMemo(() => {
-    if (filter === "picked") return photos.filter((p) => p.pickFlag === "pick");
-    if (filter === "pending_immich") return photos.filter((p) => p.immichStatus !== "uploaded");
-    return photos;
-  }, [photos, filter]);
+    const q = searchQuery.trim().toLowerCase();
+    let list = photos;
+    if (filter === "picked") {
+      list = list.filter((p) => p.pickFlag === "pick");
+    } else if (filter === "pending_immich") {
+      list = list.filter((p) => p.immichStatus !== "uploaded");
+    }
+    if (formatFilter === "raw") {
+      list = list.filter((p) => p.isRaw);
+    } else if (formatFilter === "jpg") {
+      list = list.filter((p) => !p.isRaw);
+    }
+    if (q) {
+      list = list.filter((p) => p.fileName.toLowerCase().includes(q));
+    }
+    if (sortMode === "oldest") {
+      return [...list].sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+    }
+    if (sortMode === "name") {
+      return [...list].sort((a, b) => a.fileName.localeCompare(b.fileName));
+    }
+    return list;
+  }, [photos, filter, formatFilter, sortMode, searchQuery]);
 
   const pickedCount = useMemo(() => photos.filter((p) => p.pickFlag === "pick").length, [photos]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const isLandscapeWide = viewport.w >= 540;
+  const cols = isLandscapeWide
+    ? Math.min(6, display.libraryColumns + 2)
+    : display.libraryColumns;
+  const innerWidth = Math.max(120, viewport.w - 24);
+  const tileSize = Math.max(48, (innerWidth - GRID_GAP * (cols - 1)) / cols);
+  const rowStride = tileSize + GRID_GAP;
+  const totalRows = Math.ceil(visiblePhotos.length / cols);
+  const startRow = Math.max(0, Math.floor(scrollTop / rowStride) - OVERSCAN_ROWS);
+  const endRow = Math.min(
+    totalRows,
+    Math.ceil((scrollTop + viewport.h) / rowStride) + OVERSCAN_ROWS
+  );
+  const startIndex = startRow * cols;
+  const endIndex = Math.min(visiblePhotos.length, endRow * cols);
+  const windowedPhotos = visiblePhotos.slice(startIndex, endIndex);
+  const topPad = startRow * rowStride;
+  const bottomPad = Math.max(0, (totalRows - endRow) * rowStride);
 
   const handleFiles = async (list: FileList | null) => {
     if (!list || list.length === 0) return;
@@ -58,9 +183,17 @@ export const LibraryPage: React.FC = () => {
     if (fileRef.current) fileRef.current.value = "";
   };
 
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
+  const handleTileTap = useCallback(
+    (id: string) => {
+      if (selectMode) {
+        setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+      } else {
+        setActivePhotoId(id);
+        setActiveTab("develop");
+      }
+    },
+    [selectMode, setActivePhotoId, setActiveTab]
+  );
 
   const handleBatchUpload = async () => {
     for (const id of selectedIds) {
@@ -180,7 +313,89 @@ export const LibraryPage: React.FC = () => {
         </div>
       )}
 
-      <div className="scroll-body">
+      {/* Search, Format & Sort Strip */}
+      {photos.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            padding: "5px 12px",
+            background: "var(--bg-1)",
+            borderBottom: "1px solid var(--border)",
+            gap: 6,
+          }}
+        >
+          <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
+            <Search
+              size={12}
+              color="var(--text-2)"
+              style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }}
+            />
+            <input
+              className="input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search filename..."
+              style={{ padding: "4px 22px 4px 24px", fontSize: 11.5 }}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setSearchQuery("")}
+                style={{
+                  position: "absolute",
+                  right: 4,
+                  top: "50%",
+                  transform: "translateY(-50%)",
+                  background: "transparent",
+                  border: "none",
+                  color: "var(--text-2)",
+                  padding: 2,
+                  cursor: "pointer",
+                  display: "flex",
+                }}
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 3, flexShrink: 0 }}>
+            {(
+              [
+                ["all", "All"],
+                ["raw", "RAW"],
+                ["jpg", "JPG"],
+              ] as const
+            ).map(([fmt, label]) => (
+              <button
+                key={fmt}
+                className={`btn ${formatFilter === fmt ? "btn-primary" : ""}`}
+                style={{ padding: "3px 7px", fontSize: 10.5 }}
+                onClick={() => setFormatFilter(fmt)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <select
+            className="select"
+            value={sortMode}
+            onChange={(e) => setSortMode(e.target.value as SortMode)}
+            style={{ width: "auto", padding: "3px 6px", fontSize: 11, flexShrink: 0 }}
+          >
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+            <option value="name">Name A–Z</option>
+          </select>
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        className="scroll-body"
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      >
         {visiblePhotos.length === 0 ? (
           <div
             className="card"
@@ -209,75 +424,28 @@ export const LibraryPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div
-            className="photo-grid"
-            style={
-              {
-                "--grid-cols": String(display.libraryColumns),
-                "--grid-cols-landscape": String(Math.min(6, display.libraryColumns + 2)),
-              } as React.CSSProperties
-            }
-          >
-            {visiblePhotos.map((photo) => {
-              const isSelected = selectMode ? selectedIds.includes(photo.id) : photo.id === activePhotoId;
-              const rawBadgeLabel =
-                photo.rawSource === "pc_demosaic"
-                  ? "RAW·PC"
-                  : photo.rawSource === "image_decoder"
-                  ? "RAW·DEC"
-                  : "RAW";
-              return (
-                <div
-                  key={photo.id}
-                  className={`photo-tile ${isSelected ? "selected" : ""}`}
-                  style={{ opacity: photo.pickFlag === "reject" ? 0.45 : 1 }}
-                  onClick={() => {
-                    if (selectMode) {
-                      toggleSelect(photo.id);
-                    } else {
-                      setActivePhotoId(photo.id);
-                      setActiveTab("develop");
-                    }
-                  }}
-                >
-                  <img
-                    src={photo.thumbUrl || photo.previewUrl}
-                    alt={photo.fileName}
-                    loading="lazy"
-                    decoding="async"
-                    style={{
-                      objectFit: display.libraryFit,
-                      background: display.libraryFit === "contain" ? "#0b0f17" : undefined,
-                    }}
+          <div style={{ paddingTop: topPad, paddingBottom: bottomPad }}>
+            <div
+              className="photo-grid"
+              style={{
+                gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                gap: GRID_GAP,
+              }}
+            >
+              {windowedPhotos.map((photo) => {
+                const isSelected = selectMode ? selectedSet.has(photo.id) : photo.id === activePhotoId;
+                return (
+                  <LibraryTile
+                    key={photo.id}
+                    photo={photo}
+                    isSelected={isSelected}
+                    libraryFit={display.libraryFit}
+                    showRawSourceBadge={display.showRawSourceBadge}
+                    onTap={handleTileTap}
                   />
-                  <div style={{ position: "absolute", top: 4, left: 4, display: "flex", gap: 3 }}>
-                    {photo.isRaw && (
-                      <span className="badge accent" style={{ background: "rgba(0,0,0,0.75)" }}>
-                        {display.showRawSourceBadge ? rawBadgeLabel : "RAW"}
-                      </span>
-                    )}
-                    {photo.pickFlag === "pick" && (
-                      <span className="badge ok" style={{ background: "rgba(0,0,0,0.75)" }}>
-                        <Check size={9} />
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ position: "absolute", top: 4, right: 4, display: "flex", gap: 4 }}>
-                    {photo.immichStatus === "uploading" && (
-                      <span className="badge accent">
-                        <Loader2 size={10} />
-                      </span>
-                    )}
-                    {photo.immichStatus === "uploaded" && (
-                      <span className="badge ok">
-                        <CheckCircle2 size={10} />
-                      </span>
-                    )}
-                    {photo.immichStatus === "error" && <span className="badge err">!</span>}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         )}
       </div>

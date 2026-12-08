@@ -264,7 +264,12 @@ export class MobileDevelopRenderer {
 
     // Tier 1 (Mobile) / Tier 2 (Desktop fallback): Lean Mobile WebGL2 GLES3 Shader
     try {
-      const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true });
+      const gl = canvas.getContext("webgl2", {
+        alpha: false,
+        antialias: false,
+        preserveDrawingBuffer: true,
+        powerPreference: "high-performance",
+      });
       if (gl) {
         this.initMobileWebGL2(gl);
         this.gl = gl;
@@ -481,7 +486,7 @@ export class MobileDevelopRenderer {
       if (this.maskTex) this.gl.deleteTexture(this.maskTex);
       if (this.prog) this.gl.deleteProgram(this.prog);
       if (this.vao) this.gl.deleteVertexArray(this.vao);
-      this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+      this.gl.flush();
       this.gl = null;
     }
   }

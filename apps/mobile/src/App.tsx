@@ -19,7 +19,7 @@ export const App: React.FC = () => {
     void hydrateLibrary();
     if (Capacitor.isNativePlatform()) {
       void StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
-      void StatusBar.setBackgroundColor({ color: "#0c0f14" }).catch(() => {});
+      void StatusBar.setBackgroundColor({ color: "#1e2024" }).catch(() => {});
     }
 
     // Silent offline-safe update check 2s after launch

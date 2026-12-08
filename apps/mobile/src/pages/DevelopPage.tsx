@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
+import { Capacitor } from "@capacitor/core";
+import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import {
   Check,
   Clipboard,
@@ -93,6 +95,7 @@ export const DevelopPage: React.FC = () => {
     presets,
     pcHybrid,
     exportSettings,
+    setActivePhotoId,
     updatePhotoRecipe,
     applyPresetToActive,
     saveCurrentAsPreset,
@@ -110,7 +113,9 @@ export const DevelopPage: React.FC = () => {
   } = useMobileStore();
 
   const photo = photos.find((p) => p.id === activePhotoId) ?? photos[0] ?? null;
+  const activeIndex = photo ? photos.findIndex((p) => p.id === photo.id) : -1;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<MobileDevelopRenderer | null>(null);
   const loadedImgRef = useRef<HTMLImageElement | null>(null);
   const baseDimsRef = useRef<{ w: number; h: number }>({ w: 1200, h: 800 });
@@ -132,7 +137,7 @@ export const DevelopPage: React.FC = () => {
   const [pcRawBusy, setPcRawBusy] = useState(false);
   const [activeAiMaskLabel, setActiveAiMaskLabel] = useState<string>("");
 
-  // 2-Finger Pinch-to-Zoom & 1-Finger Pan gesture state
+  // 2-Finger Pinch-to-Zoom, 1-Finger Pan, Horizontal Swipe, and Long-Press Before/After
   const gestureRef = useRef<{
     pinchDist: number;
     startZoom: number;
@@ -141,7 +146,43 @@ export const DevelopPage: React.FC = () => {
     origPanX: number;
     origPanY: number;
     dragging: boolean;
-  }>({ pinchDist: 0, startZoom: 1, panStartX: 0, panStartY: 0, origPanX: 0, origPanY: 0, dragging: false });
+    swipeStartX: number;
+    swipeStartY: number;
+    swipeLastX: number;
+    swipeLastY: number;
+    swiping: boolean;
+    holdTimer: ReturnType<typeof setTimeout> | null;
+    holdingBefore: boolean;
+  }>({
+    pinchDist: 0,
+    startZoom: 1,
+    panStartX: 0,
+    panStartY: 0,
+    origPanX: 0,
+    origPanY: 0,
+    dragging: false,
+    swipeStartX: 0,
+    swipeStartY: 0,
+    swipeLastX: 0,
+    swipeLastY: 0,
+    swiping: false,
+    holdTimer: null,
+    holdingBefore: false,
+  });
+
+  const triggerLightHaptic = () => {
+    if (Capacitor.isNativePlatform()) {
+      void Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (!photo || !filmstripRef.current) return;
+    const activeEl = filmstripRef.current.querySelector<HTMLElement>(
+      `[data-filmstrip-id="${photo.id}"]`
+    );
+    activeEl?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+  }, [photo?.id]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -192,21 +233,25 @@ export const DevelopPage: React.FC = () => {
 
   useEffect(() => {
     if (!photo || !engineRef.current || !canvasRef.current) return;
-    const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
-    const swap = rot90 === 90 || rot90 === 270;
-    const targetW = swap ? baseDimsRef.current.h : baseDimsRef.current.w;
-    const targetH = swap ? baseDimsRef.current.w : baseDimsRef.current.h;
-    if (canvasRef.current.width !== targetW || canvasRef.current.height !== targetH) {
-      canvasRef.current.width = targetW;
-      canvasRef.current.height = targetH;
-      imgAspectRef.current = targetW / targetH;
-      setCanvasDims({ w: targetW, h: targetH });
-    }
-    engineRef.current.render(
-      photo.recipe,
-      showBefore ? "before" : "off",
-      imgAspectRef.current
-    );
+    const rafId = window.requestAnimationFrame(() => {
+      if (!engineRef.current || !canvasRef.current) return;
+      const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
+      const swap = rot90 === 90 || rot90 === 270;
+      const targetW = swap ? baseDimsRef.current.h : baseDimsRef.current.w;
+      const targetH = swap ? baseDimsRef.current.w : baseDimsRef.current.h;
+      if (canvasRef.current.width !== targetW || canvasRef.current.height !== targetH) {
+        canvasRef.current.width = targetW;
+        canvasRef.current.height = targetH;
+        imgAspectRef.current = targetW / targetH;
+        setCanvasDims({ w: targetW, h: targetH });
+      }
+      engineRef.current.render(
+        photo.recipe,
+        showBefore ? "before" : "off",
+        imgAspectRef.current
+      );
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [photo?.recipe, showBefore]);
 
   if (!photo) {
@@ -223,24 +268,51 @@ export const DevelopPage: React.FC = () => {
     );
   }
 
+  const clearHoldTimer = () => {
+    if (gestureRef.current.holdTimer) {
+      clearTimeout(gestureRef.current.holdTimer);
+      gestureRef.current.holdTimer = null;
+    }
+  };
+
   const handleTouchStart = (e: React.TouchEvent) => {
+    clearHoldTimer();
     if (e.touches.length === 2) {
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       gestureRef.current.pinchDist = Math.hypot(dx, dy);
       gestureRef.current.startZoom = zoom;
       gestureRef.current.dragging = false;
+      gestureRef.current.swiping = false;
+      if (gestureRef.current.holdingBefore) {
+        gestureRef.current.holdingBefore = false;
+        setShowBefore(false);
+      }
     } else if (e.touches.length === 1 && zoom > 1.02) {
       gestureRef.current.dragging = true;
+      gestureRef.current.swiping = false;
       gestureRef.current.panStartX = e.touches[0].clientX;
       gestureRef.current.panStartY = e.touches[0].clientY;
       gestureRef.current.origPanX = pan.x;
       gestureRef.current.origPanY = pan.y;
+    } else if (e.touches.length === 1) {
+      gestureRef.current.swiping = true;
+      gestureRef.current.swipeStartX = e.touches[0].clientX;
+      gestureRef.current.swipeStartY = e.touches[0].clientY;
+      gestureRef.current.swipeLastX = e.touches[0].clientX;
+      gestureRef.current.swipeLastY = e.touches[0].clientY;
+      gestureRef.current.holdTimer = setTimeout(() => {
+        gestureRef.current.holdingBefore = true;
+        gestureRef.current.swiping = false;
+        setShowBefore(true);
+        triggerLightHaptic();
+      }, 220);
     }
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
     if (e.touches.length === 2 && gestureRef.current.pinchDist > 0) {
+      clearHoldTimer();
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       const dist = Math.hypot(dx, dy);
@@ -251,15 +323,41 @@ export const DevelopPage: React.FC = () => {
       const dx = e.touches[0].clientX - gestureRef.current.panStartX;
       const dy = e.touches[0].clientY - gestureRef.current.panStartY;
       setPan({ x: gestureRef.current.origPanX + dx, y: gestureRef.current.origPanY + dy });
+    } else if (e.touches.length === 1 && gestureRef.current.swiping) {
+      const cx = e.touches[0].clientX;
+      const cy = e.touches[0].clientY;
+      gestureRef.current.swipeLastX = cx;
+      gestureRef.current.swipeLastY = cy;
+      if (Math.hypot(cx - gestureRef.current.swipeStartX, cy - gestureRef.current.swipeStartY) > 12) {
+        clearHoldTimer();
+      }
     }
   };
 
   const handleTouchEnd = () => {
+    clearHoldTimer();
+    if (gestureRef.current.holdingBefore) {
+      gestureRef.current.holdingBefore = false;
+      setShowBefore(false);
+    } else if (gestureRef.current.swiping && photos.length > 1 && activeIndex >= 0) {
+      const dx = gestureRef.current.swipeLastX - gestureRef.current.swipeStartX;
+      const dy = gestureRef.current.swipeLastY - gestureRef.current.swipeStartY;
+      if (Math.abs(dx) >= 60 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        const nextIdx = dx < 0 ? activeIndex + 1 : activeIndex - 1;
+        if (nextIdx >= 0 && nextIdx < photos.length) {
+          setActivePhotoId(photos[nextIdx].id);
+          triggerLightHaptic();
+        }
+      }
+    }
     gestureRef.current.pinchDist = 0;
     gestureRef.current.dragging = false;
+    gestureRef.current.swiping = false;
   };
 
   const handleBasicChange = (key: keyof BasicSettings, value: number) => {
+    const prevVal = photo.recipe.basic[key];
+    if (value === 0 && prevVal !== 0) triggerLightHaptic();
     updatePhotoRecipe(photo.id, (prev) => ({
       ...prev,
       basic: { ...prev.basic, [key]: value },
@@ -267,6 +365,8 @@ export const DevelopPage: React.FC = () => {
   };
 
   const handleHslChange = (channel: "hue" | "saturation" | "luminance", value: number) => {
+    const prevVal = photo.recipe.hsl[channel][hslBand];
+    if (value === 0 && prevVal !== 0) triggerLightHaptic();
     updatePhotoRecipe(photo.id, (prev) => ({
       ...prev,
       hsl: {
@@ -557,43 +657,119 @@ export const DevelopPage: React.FC = () => {
 
       {/* Split-Screen Responsive Workspace (Stacked in Portrait, Side-by-Side in Landscape) */}
       <div className="develop-workspace">
-        {/* Viewport with 2-Finger Pinch-to-Zoom & 1-Finger Pan */}
-        <div
-          className="develop-viewport"
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          onDoubleClick={() => {
-            if (zoom > 1.05) {
-              setZoom(1);
-              setPan({ x: 0, y: 0 });
-            } else {
-              setZoom(2.2);
-            }
-          }}
-        >
-          <canvas
-            ref={canvasRef}
-            style={{
-              width: "auto",
-              height: "auto",
-              maxWidth: "100%",
-              maxHeight: "100%",
-              aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
-              objectFit: "contain",
-              display: "block",
-              transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-              transition: gestureRef.current.dragging || gestureRef.current.pinchDist > 0 ? "none" : "transform 140ms ease-out",
+        <div className="develop-stage-col">
+          {/* Viewport with 2-Finger Pinch-to-Zoom, 1-Finger Pan, Swipe & Long-Press Before/After */}
+          <div
+            className="develop-viewport"
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+            onTouchCancel={handleTouchEnd}
+            onDoubleClick={() => {
+              if (zoom > 1.05) {
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              } else {
+                setZoom(2.2);
+              }
             }}
-          />
-          {showBefore && (
-            <div className="badge accent" style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.78)" }}>
-              BEFORE (ORIGINAL)
-            </div>
-          )}
-          {zoom > 1.05 && (
-            <div className="badge" style={{ position: "absolute", top: 10, right: 10, background: "rgba(0,0,0,0.75)" }}>
-              {zoom.toFixed(1)}×
+          >
+            <canvas
+              ref={canvasRef}
+              style={{
+                width: "auto",
+                height: "auto",
+                maxWidth: "100%",
+                maxHeight: "100%",
+                aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
+                objectFit: "contain",
+                display: "block",
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                transition: gestureRef.current.dragging || gestureRef.current.pinchDist > 0 ? "none" : "transform 140ms ease-out",
+              }}
+            />
+            {showBefore && (
+              <div className="badge accent" style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.82)" }}>
+                BEFORE (ORIGINAL)
+              </div>
+            )}
+            {zoom > 1.05 && (
+              <div className="badge" style={{ position: "absolute", top: 10, right: 10, background: "rgba(0,0,0,0.75)" }}>
+                {zoom.toFixed(1)}×
+              </div>
+            )}
+            {photos.length > 1 && activeIndex >= 0 && (
+              <div
+                className="badge"
+                style={{
+                  position: "absolute",
+                  bottom: 8,
+                  right: 8,
+                  background: "rgba(0,0,0,0.68)",
+                  color: "var(--text-1)",
+                  pointerEvents: "none",
+                }}
+              >
+                {activeIndex + 1} / {photos.length}
+              </div>
+            )}
+          </div>
+
+          {/* Always-Visible Compact Filmstrip (Portrait & Landscape, Lightroom Mobile style) */}
+          {photos.length > 1 && (
+            <div ref={filmstripRef} className="develop-filmstrip">
+              {photos.map((p) => {
+                const isActive = p.id === photo.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    data-filmstrip-id={p.id}
+                    className={`develop-filmstrip-item ${isActive ? "active" : ""}`}
+                    onClick={() => {
+                      if (!isActive) {
+                        setActivePhotoId(p.id);
+                        triggerLightHaptic();
+                      }
+                    }}
+                  >
+                    <img
+                      src={p.thumbUrl || p.previewUrl}
+                      alt={p.fileName}
+                      loading="lazy"
+                      decoding="async"
+                    />
+                    {p.pickFlag === "pick" && (
+                      <span
+                        style={{
+                          position: "absolute",
+                          top: 2,
+                          left: 2,
+                          width: 6,
+                          height: 6,
+                          borderRadius: "50%",
+                          background: "var(--ok)",
+                          boxShadow: "0 0 0 1px rgba(0,0,0,0.7)",
+                        }}
+                      />
+                    )}
+                    {p.pickFlag === "reject" && (
+                      <span
+                        style={{
+                          position: "absolute",
+                          top: 2,
+                          left: 2,
+                          width: 6,
+                          height: 6,
+                          borderRadius: "50%",
+                          background: "var(--danger)",
+                          boxShadow: "0 0 0 1px rgba(0,0,0,0.7)",
+                        }}
+                      />
+                    )}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>

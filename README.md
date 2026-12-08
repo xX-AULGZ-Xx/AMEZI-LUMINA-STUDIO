@@ -1,10 +1,10 @@
-# AMEZI Lumina Studio (`v2.7.2`) & Mobile (`v1.4.2`)
+# AMEZI Lumina Studio (`v2.7.2`) & Mobile (`v1.5.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.7.2` · Mobile `v1.4.2`)
+## Key Highlights (Desktop `v2.7.2` · Mobile `v1.5.0`)
 
 ### Electron Native Chromium Shell, Safe Studio UI + ANGLE OpenGL & Adaptive Workspace (`v2.7.2`)
 - **Electron Native Chromium Shell + Headless Python Sidecar (`amezi_worker.exe`):** Dedicated Electron desktop runtime (`apps/desktop/electron/main.cjs` + `preload.cjs`) paired with a lean headless FastAPI worker (zero WinForms/WebView2 overhead, Win32 parent-PID orphan watchdog, and safe WebGL2 context lifecycle). Defaults to **Safe Studio UI + ANGLE OpenGL (`--use-angle=gl`, `--disable-gpu-rasterization`, SkiaGraphite & DirectComposition overlays disabled)** so scrollable UI panels stay 100% solid while WebGL2 16-bit Develop stays 100% Hardware GPU-accelerated — with a **Display & GPU Renderer Mode** switcher (`ANGLE OpenGL` / `ANGLE D3D11` / `Software Compatibility`) + 1-click **Restart** in Settings → General.
@@ -82,7 +82,11 @@
 - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
 - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
 
-### AMEZI Lumina Mobile (Android APK `v1.4.2` — `apps/mobile/`)
+### AMEZI Lumina Mobile (Android APK `v1.5.0` — `apps/mobile/`)
+- **Pro Studio Dark UI, Virtualized Library & Touch Develop UX (`v1.5.0`):**
+  - Neutral Studio Charcoal palette (`#16171a` / `#1e2024` / `#38bdf8`) matching Desktop `v2.7.2` with zero blue cast, `tabular-nums` readouts, and synced Android `StatusBar`.
+  - **Windowed/Virtualized Library Grid** (`ResizeObserver` + `React.memo` tiles + `content-visibility: auto`) for 60fps scrolling across 500–2,000+ photos, plus **Filename Search**, **RAW / JPG Format Filter**, and **Sort (`Newest` / `Oldest` / `Name A–Z`)**.
+  - **Always-Visible Develop Filmstrip (`46px`, Portrait & Landscape)** with auto-centering active thumbnail, **Horizontal Swipe Left/Right** to switch photos, **Long-Press (`220ms`) = Before/After**, **Haptic Zero-Detent** on sliders, `rAF` coalesced WebGL2 rendering (`alpha: false`, safe `dispose()` without `WEBGL_lose_context`), and LRU-capped RAW file handle memory cleanup.
 - **Hybrid Standalone + 1-Tap QR PC Pairing (`Scan QR`):** Scan the PC `Mobile Sync` QR code with the rear camera (`BarcodeDetector` + offline `jsQR` fallback + `Scan from Image`) to pair over LAN/Tailscale and auto-test connection — send single, Picked, multi-selected, or auto-tethered photos (`RAW + EditRecipe` or `Baked JPEG`) straight to PC Studio.
 - **Pro Mobile RAW Engine & Portrait EXIF Support:**
   - Zero-RAM `RandomAccessFile` structured parser (TIFF IFD0/SubIFD `II`/`MM`, Nikon MakerNote `PreviewIFD`, Canon `.CR3` ISOBMFF `PRVW`, Fujifilm `.RAF` offset) with automatic **Android `ImageDecoder` (API 28+)** real RAW fallback when embedded previews are missing or `< 1200px`, plus **16-bit PC RAW Demosaic**.
@@ -126,7 +130,7 @@
 ## Architecture
 
 - **`apps/desktop/`** — Electron Native Shell (`electron/main.cjs`, `preload.cjs`), React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
-- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.4.2`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
+- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.5.0`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer, Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, ONNX AI, QR Scanner, Immich & PC Sync client, and IndexedDB library
 - **`backend/`** — Python 3.12 FastAPI local worker (`worker_entrypoint.py`), SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
 - **`installer/`** — Headless PyInstaller worker (`amezi_worker.spec`), `@electron/packager` Chromium packager, and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
@@ -181,4 +185,4 @@ Requires JDK 21 & Android SDK (`android-35`):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\apps\mobile\scripts\build_release_apk.ps1
 ```
-Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.4.2_arm64.apk`
+Output: `apps/mobile/output/AMEZI_Lumina_Mobile_v1.5.0_arm64.apk`

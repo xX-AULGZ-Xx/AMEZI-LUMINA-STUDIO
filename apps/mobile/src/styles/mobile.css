@@ -1,19 +1,22 @@
 :root {
-  --bg-0: #0a0d12;
-  --bg-1: #121720;
-  --bg-2: #1a212e;
-  --border: #252f40;
-  --text-0: #f3f6fb;
-  --text-1: #c5d0e0;
-  --text-2: #7e8da4;
-  --accent: #26d0ce;
-  --accent-dim: rgba(38, 208, 206, 0.14);
-  --danger: #ff5c72;
-  --ok: #38d996;
+  /* v1.5.0 Pro Studio Dark Palette (Neutral Charcoal — matches Desktop v2.7.2, zero blue cast) */
+  --bg-0: #16171a;
+  --bg-1: #1e2024;
+  --bg-2: #272a30;
+  --bg-3: #333740;
+  --border: #31353f;
+  --text-0: #f0f2f5;
+  --text-1: #b8bec9;
+  --text-2: #7e8696;
+  --accent: #38bdf8;
+  --accent-dim: rgba(56, 189, 248, 0.14);
+  --danger: #ef4444;
+  --ok: #22c55e;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
+  color-scheme: dark;
 }
 
 * {
@@ -135,9 +138,9 @@ body,
 }
 
 .btn-primary {
-  background: var(--accent);
-  color: #061417;
-  border-color: var(--accent);
+  background: #0284c7;
+  color: #ffffff;
+  border-color: #0ea5e9;
 }
 
 .btn-ghost {
@@ -186,6 +189,8 @@ body,
   overflow: hidden;
   background: var(--bg-2);
   border: 2px solid transparent;
+  content-visibility: auto;
+  contain-intrinsic-size: 120px;
 }
 
 .photo-tile.selected {
@@ -207,12 +212,13 @@ body,
   border-radius: 999px;
   font-size: 10px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   background: var(--bg-2);
   color: var(--text-1);
 }
 
 .badge.ok {
-  background: rgba(56, 217, 150, 0.16);
+  background: rgba(34, 197, 94, 0.16);
   color: var(--ok);
 }
 
@@ -222,7 +228,7 @@ body,
 }
 
 .badge.err {
-  background: rgba(255, 92, 114, 0.18);
+  background: rgba(239, 68, 68, 0.18);
   color: var(--danger);
 }
 
@@ -320,9 +326,9 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
 }
 
 .sub-tab.active {
-  background: var(--accent);
-  color: #061417;
-  border-color: var(--accent);
+  background: #0284c7;
+  color: #ffffff;
+  border-color: #0ea5e9;
 }
 
 /* Develop Workspace (Portrait default: stacked; Landscape: Split-Screen) */
@@ -334,17 +340,83 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
   overflow: hidden;
 }
 
+.develop-stage-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .develop-viewport {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  background: #05070a;
+  background: #101114;
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
   position: relative;
   touch-action: none;
+}
+
+.develop-filmstrip {
+  height: 46px;
+  background: var(--bg-0);
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-shrink: 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.develop-filmstrip::-webkit-scrollbar {
+  display: none;
+}
+
+.develop-filmstrip-item {
+  position: relative;
+  width: 38px;
+  height: 36px;
+  border-radius: 5px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--bg-2);
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.develop-filmstrip-item.active {
+  border-color: var(--accent);
+}
+
+.develop-filmstrip-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.scroll-body {
+  overflow-anchor: none;
+}
+
+.scroll-body::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.scroll-body::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
 }
 
 .develop-deck {

@@ -29,8 +29,17 @@ import type {
 
 const STORAGE_KEY = "amezi_lumina_mobile_settings_v1";
 
-/** In-memory reference to original Gallery RAW File objects for PC Hybrid 16-bit Demosaic */
+/** In-memory reference to original Gallery RAW File objects for PC Hybrid 16-bit Demosaic (LRU-capped) */
+const MAX_RAW_FILE_REFS = 40;
 const rawFilesMap = new Map<string, File>();
+
+function rememberRawFile(photoId: string, file: File) {
+  rawFilesMap.set(photoId, file);
+  if (rawFilesMap.size > MAX_RAW_FILE_REFS) {
+    const oldestKey = rawFilesMap.keys().next().value;
+    if (oldestKey) rawFilesMap.delete(oldestKey);
+  }
+}
 
 interface PersistedConfig {
   immich?: Partial<ImmichSettings>;
@@ -317,7 +326,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
       }
       const photoId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       if (isRaw) {
-        rawFilesMap.set(photoId, file);
+        rememberRawFile(photoId, file);
       }
       const photo: MobilePhoto = {
         id: photoId,
