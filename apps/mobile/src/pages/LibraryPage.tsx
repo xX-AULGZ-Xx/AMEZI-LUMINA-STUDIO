@@ -11,6 +11,7 @@ import {
   Search,
   Server,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
@@ -73,6 +74,11 @@ const LibraryTile = React.memo<{
         )}
       </div>
       <div style={{ position: "absolute", top: 4, right: 4, display: "flex", gap: 4 }}>
+        {(photo.rating ?? 0) > 0 && (
+          <span className="badge" style={{ background: "rgba(0,0,0,0.78)", color: "#f59e0b" }}>
+            <Star size={9} fill="#f59e0b" /> {photo.rating}
+          </span>
+        )}
         {photo.immichStatus === "uploading" && (
           <span className="badge accent">
             <Loader2 size={10} />
@@ -114,6 +120,7 @@ export const LibraryPage: React.FC = () => {
 
   const [filter, setFilter] = useState<LibFilter>("all");
   const [formatFilter, setFormatFilter] = useState<FormatFilter>("all");
+  const [minRating, setMinRating] = useState<number>(0);
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectMode, setSelectMode] = useState(false);
@@ -149,6 +156,9 @@ export const LibraryPage: React.FC = () => {
     } else if (formatFilter === "jpg") {
       list = list.filter((p) => !p.isRaw);
     }
+    if (minRating > 0) {
+      list = list.filter((p) => (p.rating ?? 0) >= minRating);
+    }
     if (q) {
       list = list.filter((p) => p.fileName.toLowerCase().includes(q));
     }
@@ -159,7 +169,7 @@ export const LibraryPage: React.FC = () => {
       return [...list].sort((a, b) => a.fileName.localeCompare(b.fileName));
     }
     return list;
-  }, [photos, filter, formatFilter, sortMode, searchQuery]);
+  }, [photos, filter, formatFilter, minRating, sortMode, searchQuery]);
 
   const pickedCount = useMemo(() => photos.filter((p) => p.pickFlag === "pick").length, [photos]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -384,6 +394,19 @@ export const LibraryPage: React.FC = () => {
               </button>
             ))}
           </div>
+          <select
+            className="select"
+            value={minRating}
+            onChange={(e) => setMinRating(Number(e.target.value))}
+            style={{ width: "auto", padding: "3px 5px", fontSize: 10.5, flexShrink: 0 }}
+            title="Filter by Star Rating"
+          >
+            <option value={0}>★ All</option>
+            <option value={1}>1★+</option>
+            <option value={3}>3★+</option>
+            <option value={4}>4★+</option>
+            <option value={5}>5★</option>
+          </select>
           <select
             className="select"
             value={sortMode}

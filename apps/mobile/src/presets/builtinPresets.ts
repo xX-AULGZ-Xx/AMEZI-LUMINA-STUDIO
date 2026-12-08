@@ -134,22 +134,129 @@ export const BUILTIN_MOBILE_PRESETS: MobilePreset[] = [
   },
 ];
 
-export function applyPresetToRecipe(base: EditRecipe, preset: MobilePreset): EditRecipe {
+import type { CopySettingsMask } from "../types/mobile";
+
+function lerpNum(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function scaleWheel(
+  w: EditRecipe["colorGrading"]["shadows"] | undefined,
+  amt: number
+): EditRecipe["colorGrading"]["shadows"] {
+  if (!w) return { hue: 0, sat: 0, lum: 0 };
+  return {
+    hue: w.hue,
+    sat: Math.max(0, Math.min(100, Math.round(w.sat * amt))),
+    lum: Math.max(-100, Math.min(100, Math.round(w.lum * amt))),
+  };
+}
+
+export function applyPresetToRecipe(
+  base: EditRecipe,
+  preset: MobilePreset,
+  amount = 1
+): EditRecipe {
   if (preset.id === "as_shot") {
-    return defaultRecipe();
+    return { ...defaultRecipe(), crop: base.crop, masks: base.masks };
   }
+  const amt = Math.max(0, Math.min(1.5, Number.isFinite(amount) ? amount : 1));
   const fresh = defaultRecipe();
+  const pb = { ...fresh.basic, ...(preset.recipePatch.basic ?? {}) };
+  const pg = { ...fresh.colorGrading, ...(preset.recipePatch.colorGrading ?? {}) };
+  const pe = { ...fresh.effects, ...(preset.recipePatch.effects ?? {}) };
+
+  const scaledBasic = {
+    ...fresh.basic,
+    exposure: Number((pb.exposure * amt).toFixed(2)),
+    contrast: Math.round(pb.contrast * amt),
+    highlights: Math.round(pb.highlights * amt),
+    shadows: Math.round(pb.shadows * amt),
+    whites: Math.round(pb.whites * amt),
+    blacks: Math.round(pb.blacks * amt),
+    temperature: Math.round(pb.temperature * amt),
+    tint: Math.round(pb.tint * amt),
+    texture: Math.round(pb.texture * amt),
+    clarity: Math.round(pb.clarity * amt),
+    dehaze: Math.round(pb.dehaze * amt),
+    vibrance: Math.round(pb.vibrance * amt),
+    saturation: Math.round(pb.saturation * amt),
+  };
+
   return {
     ...fresh,
     ...preset.recipePatch,
-    basic: {
-      ...fresh.basic,
-      ...(preset.recipePatch.basic ?? {}),
-    },
+    basic: scaledBasic,
     colorGrading: {
-      ...fresh.colorGrading,
-      ...(preset.recipePatch.colorGrading ?? {}),
+      shadows: scaleWheel(pg.shadows, amt),
+      midtones: scaleWheel(pg.midtones, amt),
+      highlights: scaleWheel(pg.highlights, amt),
+      globalWheel: scaleWheel(pg.globalWheel, amt),
+      blending: pg.blending ?? 50,
+      balance: Math.round((pg.balance ?? 0) * amt),
+    },
+    effects: {
+      ...fresh.effects!,
+      vignetteAmount: Math.round(lerpNum(0, pe.vignetteAmount ?? 0, amt)),
+      grainAmount: Math.max(0, Math.min(100, Math.round(lerpNum(0, pe.grainAmount ?? 0, amt)))),
+      glowAmount: Math.max(0, Math.min(100, Math.round(lerpNum(0, pe.glowAmount ?? 0, amt)))),
     },
     crop: base.crop,
+    masks: base.masks,
   };
+}
+
+export function applySelectivePaste(
+  target: EditRecipe,
+  source: EditRecipe,
+  mask: CopySettingsMask
+): EditRecipe {
+  const next: EditRecipe = {
+    ...target,
+    basic: { ...target.basic },
+    toneCurve: { ...target.toneCurve },
+    hsl: {
+      hue: { ...target.hsl.hue },
+      saturation: { ...target.hsl.saturation },
+      luminance: { ...target.hsl.luminance },
+    },
+    colorGrading: { ...target.colorGrading },
+    effects: target.effects ? { ...target.effects } : undefined,
+    crop: { ...target.crop },
+  };
+  if (mask.light) {
+    next.basic.exposure = source.basic.exposure;
+    next.basic.contrast = source.basic.contrast;
+    next.basic.highlights = source.basic.highlights;
+    next.basic.shadows = source.basic.shadows;
+    next.basic.whites = source.basic.whites;
+    next.basic.blacks = source.basic.blacks;
+  }
+  if (mask.color) {
+    next.basic.temperature = source.basic.temperature;
+    next.basic.tint = source.basic.tint;
+    next.basic.vibrance = source.basic.vibrance;
+    next.basic.saturation = source.basic.saturation;
+  }
+  if (mask.detail) {
+    next.basic.texture = source.basic.texture;
+    next.basic.clarity = source.basic.clarity;
+    next.basic.dehaze = source.basic.dehaze;
+  }
+  if (mask.curve) {
+    next.toneCurve = JSON.parse(JSON.stringify(source.toneCurve)) as EditRecipe["toneCurve"];
+  }
+  if (mask.hsl) {
+    next.hsl = JSON.parse(JSON.stringify(source.hsl)) as EditRecipe["hsl"];
+  }
+  if (mask.grading) {
+    next.colorGrading = JSON.parse(JSON.stringify(source.colorGrading)) as EditRecipe["colorGrading"];
+  }
+  if (mask.fx) {
+    next.effects = JSON.parse(JSON.stringify(source.effects)) as EditRecipe["effects"];
+  }
+  if (mask.crop) {
+    next.crop = JSON.parse(JSON.stringify(source.crop)) as EditRecipe["crop"];
+  }
+  return next;
 }

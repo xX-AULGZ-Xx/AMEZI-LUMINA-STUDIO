@@ -2,25 +2,34 @@ import React, { useEffect, useRef, useState } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import {
+  Activity,
   Check,
   Clipboard,
   CloudUpload,
+  Columns2,
   Copy,
   Cpu,
   Crop,
+  Disc,
   Download,
   Eye,
   Film,
   FlipHorizontal2,
+  History,
+  Info,
   Palette,
+  Pipette,
   Plus,
+  Redo2,
   RotateCcw,
   RotateCw,
   Server,
   Sliders,
   Sparkles,
+  Star,
   Sun,
   Trash2,
+  Undo2,
   Upload,
   Wand2,
   X,
@@ -33,16 +42,37 @@ import {
   type LocalMaskAdjustments,
   type LocalMaskLayer,
 } from "@studio-types/studio";
+import { CopySettingsSheet, VersionsSheet } from "../components/CopySettingsSheet";
 import { ExportModal } from "../components/ExportModal";
+import { MobileColorWheel } from "../components/MobileColorWheel";
+import { MobileCropOverlay } from "../components/MobileCropOverlay";
+import { MobileHistogramHud, type HudMode } from "../components/MobileHistogramHud";
+import { MobileMaskOverlay } from "../components/MobileMaskOverlay";
+import { MobileToneCurve } from "../components/MobileToneCurve";
 import { decodeBase64Bytes, OnnxAi } from "../plugins/onnxAi";
 import { analyzeImageAutoTone } from "../services/autoToneService";
 import { loadHtmlImage, saveXmpPresetFile } from "../services/exportService";
-import { MobileDevelopRenderer, type RendererTier } from "../services/mobileDevelopRenderer";
+import {
+  MobileDevelopRenderer,
+  rasterizeManualMask,
+  solveWbFromNeutralRgb,
+  type RendererTier,
+} from "../services/mobileDevelopRenderer";
 import { offloadHeavyAiToPc, type PcAiOffloadMode } from "../services/pcHybridClient";
 import { serializeRecipeToXmp } from "../services/xmpParser";
 import { useMobileStore } from "../stores/mobileStore";
+import type { MobilePreset } from "../types/mobile";
 
-type ToolGroup = "presets" | "light" | "color" | "hsl" | "detail" | "crop" | "fx" | "ai";
+type ToolGroup = "presets" | "light" | "curve" | "color" | "hsl" | "grading" | "detail" | "crop" | "fx" | "ai";
+
+const WB_PRESETS: Array<{ label: string; temp: number; tint: number }> = [
+  { label: "As Shot", temp: 0, tint: 0 },
+  { label: "Daylight", temp: 6, tint: 2 },
+  { label: "Cloudy", temp: 18, tint: 5 },
+  { label: "Shade", temp: 28, tint: 7 },
+  { label: "Tungsten", temp: -28, tint: 4 },
+  { label: "Flash", temp: 10, tint: 4 },
+];
 
 const LIGHT_SLIDERS: Array<{ key: keyof BasicSettings; label: string; min: number; max: number; step: number }> = [
   { key: "exposure", label: "Exposure", min: -3, max: 3, step: 0.05 },
@@ -92,18 +122,27 @@ export const DevelopPage: React.FC = () => {
     photos,
     activePhotoId,
     copiedRecipe,
+    copiedMask,
+    historyPast,
+    historyFuture,
     presets,
     pcHybrid,
     exportSettings,
     setActivePhotoId,
     updatePhotoRecipe,
+    undoActiveRecipe,
+    redoActiveRecipe,
     applyPresetToActive,
     saveCurrentAsPreset,
     deleteUserPreset,
     resetActiveRecipe,
-    copyActiveRecipe,
+    copyActiveRecipeWithMask,
     pasteRecipeToPhotos,
+    savePhotoVersion,
+    applyPhotoVersion,
+    deletePhotoVersion,
     importXmpPresets,
+    setPhotoRating,
     setPhotoFlag,
     uploadPhotoToImmich,
     decodeRawViaPc,
@@ -127,6 +166,17 @@ export const DevelopPage: React.FC = () => {
   const [rendererTier, setRendererTier] = useState<RendererTier>("webgl2-mobile");
   const [hslBand, setHslBand] = useState<keyof HSLChannels>("orange");
   const [showBefore, setShowBefore] = useState(false);
+  const [splitMode, setSplitMode] = useState(false);
+  const [splitX, setSplitX] = useState(0.5);
+  const [hudMode, setHudMode] = useState<HudMode>("histogram");
+  const [showClipping, setShowClipping] = useState(false);
+  const [showMaskOverlay, setShowMaskOverlay] = useState(true);
+  const [wbPickerMode, setWbPickerMode] = useState(false);
+  const [copySheetOpen, setCopySheetOpen] = useState(false);
+  const [versionsSheetOpen, setVersionsSheetOpen] = useState(false);
+  const [presetAmount, setPresetAmount] = useState(1);
+  const [activePresetObj, setActivePresetObj] = useState<MobilePreset | null>(null);
+  const [renderTick, setRenderTick] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [exportModalOpen, setExportModalOpen] = useState(false);
@@ -221,7 +271,20 @@ export const DevelopPage: React.FC = () => {
         setCanvasDims({ w, h });
         engineRef.current.clearMaskTextures();
         engineRef.current.uploadImage(img, true);
-        engineRef.current.render(photo.recipe, showBefore ? "before" : "off", w / h);
+        // Re-rasterize persisted Linear/Radial manual mask if present
+        const m0 = photo.recipe.masks?.[0];
+        if (m0 && (m0.type === "linear" || m0.type === "radial")) {
+          const pack0 = rasterizeManualMask(m0, 256);
+          engineRef.current.uploadMaskPacks(pack0, new Uint8Array(256 * 256 * 4), 256, 256);
+          setActiveAiMaskLabel(m0.name || (m0.type === "linear" ? "Linear Gradient" : "Radial Gradient"));
+        }
+        engineRef.current.render(
+          photo.recipe,
+          showBefore ? "before" : splitMode ? "split" : "off",
+          w / h,
+          { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay }
+        );
+        setRenderTick((t) => t + 1);
       })
       .catch(() => {
         if (!cancelled) showToast("Failed to decode image preview", "error");
@@ -247,12 +310,14 @@ export const DevelopPage: React.FC = () => {
       }
       engineRef.current.render(
         photo.recipe,
-        showBefore ? "before" : "off",
-        imgAspectRef.current
+        showBefore ? "before" : splitMode ? "split" : "off",
+        imgAspectRef.current,
+        { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay }
       );
+      setRenderTick((t) => t + 1);
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [photo?.recipe, showBefore]);
+  }, [photo?.recipe, showBefore, splitMode, splitX, showClipping, showMaskOverlay, toolGroup]);
 
   if (!photo) {
     return (
@@ -498,6 +563,9 @@ export const DevelopPage: React.FC = () => {
   };
 
   const activeMask = photo.recipe.masks?.[0];
+  const canUndo = (historyPast[photo.id]?.length ?? 0) > 0;
+  const canRedo = (historyFuture[photo.id]?.length ?? 0) > 0;
+
   const updateActiveMaskAdj = (patch: Partial<LocalMaskAdjustments>) => {
     if (!activeMask) return;
     updatePhotoRecipe(photo.id, (prev) => ({
@@ -506,18 +574,65 @@ export const DevelopPage: React.FC = () => {
     }));
   };
 
+  const applyManualMaskLayer = (layer: LocalMaskLayer) => {
+    const pack0 = rasterizeManualMask(layer, 256);
+    engineRef.current?.uploadMaskPacks(pack0, new Uint8Array(256 * 256 * 4), 256, 256);
+    setActiveAiMaskLabel(layer.name);
+    updatePhotoRecipe(photo.id, (prev) => ({ ...prev, masks: [layer] }));
+  };
+
+  const createManualMask = (kind: "linear" | "radial") => {
+    const layer: LocalMaskLayer =
+      kind === "linear"
+        ? {
+            id: `linear_${Date.now()}`,
+            name: "Linear Gradient",
+            type: "linear",
+            enabled: true,
+            invert: false,
+            opacity: 1,
+            feather: 50,
+            radial: { cx: 0.5, cy: 0.5, rx: 0.3, ry: 0.3, angleDeg: 0 },
+            linear: { x0: 0.5, y0: 0.08, x1: 0.5, y1: 0.52 },
+            strokes: [],
+            adjustments: { ...defaultMaskAdjustments(), exposure: -0.45 },
+          }
+        : {
+            id: `radial_${Date.now()}`,
+            name: "Radial Gradient",
+            type: "radial",
+            enabled: true,
+            invert: false,
+            opacity: 1,
+            feather: 55,
+            radial: { cx: 0.5, cy: 0.45, rx: 0.3, ry: 0.32, angleDeg: 0 },
+            linear: { x0: 0.5, y0: 0.08, x1: 0.5, y1: 0.52 },
+            strokes: [],
+            adjustments: { ...defaultMaskAdjustments(), exposure: 0.35 },
+          };
+    applyManualMaskLayer(layer);
+    setShowMaskOverlay(true);
+    triggerLightHaptic();
+  };
+
+  const cycleHudMode = () => {
+    setHudMode((m) => (m === "histogram" ? "exif" : m === "exif" ? "hidden" : "histogram"));
+  };
+
   const activeSliders =
     toolGroup === "light" ? LIGHT_SLIDERS : toolGroup === "color" ? COLOR_SLIDERS : DETAIL_SLIDERS;
 
   const toolTabs: Array<[ToolGroup, string, LucideIcon]> = [
     ["presets", "Presets", Sparkles],
     ["light", "Light", Sun],
+    ["curve", "Curve", Activity],
     ["color", "Color", Palette],
     ["hsl", "HSL", Sliders],
+    ["grading", "Grading", Disc],
     ["detail", "Detail", Sliders],
     ["crop", "Crop", Crop],
     ["fx", "FX", Film],
-    ["ai", "AI", Wand2],
+    ["ai", "Mask/AI", Wand2],
   ];
 
   return (
@@ -541,25 +656,73 @@ export const DevelopPage: React.FC = () => {
               : `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${rendererTier === "webgl2-pro" ? "WebGL2 16-bit" : rendererTier === "webgl2-mobile" ? "WebGL2 Mobile" : "Canvas 2D"} · ${photo.width}×${photo.height}`}
           </div>
         </div>
-        <div style={{ display: "flex", gap: 5 }}>
+        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+          <button
+            className="btn"
+            style={{ padding: "5px 6px" }}
+            disabled={!canUndo}
+            onClick={() => {
+              undoActiveRecipe();
+              triggerLightHaptic();
+            }}
+            title="Undo"
+          >
+            <Undo2 size={13} />
+          </button>
+          <button
+            className="btn"
+            style={{ padding: "5px 6px" }}
+            disabled={!canRedo}
+            onClick={() => {
+              redoActiveRecipe();
+              triggerLightHaptic();
+            }}
+            title="Redo"
+          >
+            <Redo2 size={13} />
+          </button>
+          <button
+            className={`btn ${splitMode ? "btn-primary" : ""}`}
+            style={{ padding: "5px 6px" }}
+            onClick={() => setSplitMode((v) => !v)}
+            title="Split Before/After"
+          >
+            <Columns2 size={13} />
+          </button>
+          <button
+            className="btn"
+            style={{ padding: "5px 6px" }}
+            onClick={() => setVersionsSheetOpen(true)}
+            title="Photo Versions"
+          >
+            <History size={13} />
+          </button>
+          <button
+            className={`btn ${hudMode !== "hidden" ? "btn-primary" : ""}`}
+            style={{ padding: "5px 6px" }}
+            onClick={cycleHudMode}
+            title="Cycle Histogram / EXIF / Hide"
+          >
+            <Info size={13} />
+          </button>
           <button
             className={`btn ${showBefore ? "btn-primary" : ""}`}
-            style={{ padding: "6px 7px" }}
+            style={{ padding: "5px 6px" }}
             onPointerDown={() => setShowBefore(true)}
             onPointerUp={() => setShowBefore(false)}
             onPointerLeave={() => setShowBefore(false)}
             title="Hold to view Before"
           >
-            <Eye size={14} />
+            <Eye size={13} />
           </button>
-          <button className="btn" style={{ padding: "6px 7px" }} onClick={resetActiveRecipe} title="Reset">
-            <RotateCcw size={14} />
+          <button className="btn" style={{ padding: "5px 6px" }} onClick={resetActiveRecipe} title="Reset">
+            <RotateCcw size={13} />
           </button>
           {pcHybrid.serverUrl && (
             <button
               className="btn"
               style={{
-                padding: "6px 7px",
+                padding: "5px 6px",
                 borderColor: photo.pcSyncStatus === "synced" ? "var(--ok)" : undefined,
                 color: photo.pcSyncStatus === "synced" ? "var(--ok)" : undefined,
               }}
@@ -567,66 +730,94 @@ export const DevelopPage: React.FC = () => {
               onClick={() => void sendPhotoToPc(photo.id)}
               title="Send Photo + EditRecipe to PC Studio"
             >
-              <Server size={14} />
+              <Server size={13} />
             </button>
           )}
           <button
             className="btn"
-            style={{ padding: "6px 7px" }}
+            style={{ padding: "5px 6px" }}
             disabled={photo.immichStatus === "uploading"}
             onClick={() => void uploadPhotoToImmich(photo.id)}
             title="Upload Edited to Immich"
           >
-            <CloudUpload size={14} />
+            <CloudUpload size={13} />
           </button>
           <button
             className="btn btn-primary"
-            style={{ padding: "6px 9px" }}
+            style={{ padding: "5px 8px", fontSize: 11.5 }}
             onClick={() => setExportModalOpen(true)}
           >
-            <Download size={14} /> Export
+            <Download size={13} />
           </button>
         </div>
       </header>
 
-      {/* Quick Culling + Copy/Paste Bar */}
+      {/* Quick Culling + Star Rating + Selective Copy/Paste Bar */}
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: "5px 12px",
+          padding: "5px 10px",
           background: "var(--bg-0)",
           borderBottom: "1px solid var(--border)",
           gap: 6,
+          overflowX: "auto",
         }}
       >
-        <div style={{ display: "flex", gap: 5 }}>
+        <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
           <button
             className={`btn ${photo.pickFlag === "pick" ? "btn-primary" : ""}`}
-            style={{ padding: "3px 8px", fontSize: 11 }}
+            style={{ padding: "3px 7px", fontSize: 11 }}
             onClick={() => setPhotoFlag(photo.id, photo.pickFlag === "pick" ? "none" : "pick")}
           >
-            <Check size={12} /> Pick
+            <Check size={12} />
           </button>
           <button
             className="btn"
             style={{
-              padding: "3px 8px",
+              padding: "3px 7px",
               fontSize: 11,
               borderColor: photo.pickFlag === "reject" ? "var(--danger)" : undefined,
               color: photo.pickFlag === "reject" ? "var(--danger)" : undefined,
             }}
             onClick={() => setPhotoFlag(photo.id, photo.pickFlag === "reject" ? "none" : "reject")}
           >
-            <X size={12} /> Reject
+            <X size={12} />
           </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 1, marginLeft: 3 }}>
+            {[1, 2, 3, 4, 5].map((star) => {
+              const filled = (photo.rating ?? 0) >= star;
+              return (
+                <button
+                  key={star}
+                  type="button"
+                  onClick={() => {
+                    const next = photo.rating === star ? 0 : star;
+                    setPhotoRating(photo.id, next);
+                    triggerLightHaptic();
+                  }}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    padding: "2px 2px",
+                    cursor: "pointer",
+                    display: "flex",
+                    color: filled ? "#f59e0b" : "var(--text-2)",
+                  }}
+                  title={`Rate ${star} star${star > 1 ? "s" : ""}`}
+                >
+                  <Star size={13} fill={filled ? "#f59e0b" : "none"} />
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <div style={{ display: "flex", gap: 5 }}>
+        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
           {photo.isRaw && pcHybrid.serverUrl && (
             <button
               className={`btn ${photo.rawSource === "pc_demosaic" ? "btn-primary" : ""}`}
-              style={{ padding: "3px 8px", fontSize: 11 }}
+              style={{ padding: "3px 7px", fontSize: 10.5 }}
               disabled={pcRawBusy}
               onClick={async () => {
                 setPcRawBusy(true);
@@ -638,15 +829,15 @@ export const DevelopPage: React.FC = () => {
               }}
               title="Decode full 16-bit RAW on connected PC Server"
             >
-              <Server size={11} /> {pcRawBusy ? "Decoding..." : photo.rawSource === "pc_demosaic" ? "16-bit PC ✓" : "16-bit PC RAW"}
+              <Server size={11} /> {pcRawBusy ? "..." : photo.rawSource === "pc_demosaic" ? "16b ✓" : "16b PC"}
             </button>
           )}
-          <button className="btn" style={{ padding: "3px 8px", fontSize: 11 }} onClick={copyActiveRecipe}>
+          <button className="btn" style={{ padding: "3px 7px", fontSize: 11 }} onClick={() => setCopySheetOpen(true)}>
             <Copy size={11} /> Copy
           </button>
           <button
             className="btn"
-            style={{ padding: "3px 8px", fontSize: 11 }}
+            style={{ padding: "3px 7px", fontSize: 11 }}
             disabled={!copiedRecipe}
             onClick={() => pasteRecipeToPhotos([photo.id])}
           >
@@ -674,22 +865,150 @@ export const DevelopPage: React.FC = () => {
               }
             }}
           >
-            <canvas
-              ref={canvasRef}
+            <div
               style={{
-                width: "auto",
-                height: "auto",
+                position: "relative",
                 maxWidth: "100%",
                 maxHeight: "100%",
-                aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
-                objectFit: "contain",
-                display: "block",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
                 transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
                 transition: gestureRef.current.dragging || gestureRef.current.pinchDist > 0 ? "none" : "transform 140ms ease-out",
               }}
+              onClick={(e) => {
+                if (!wbPickerMode || !canvasRef.current || !engineRef.current) return;
+                const r = canvasRef.current.getBoundingClientRect();
+                if (r.width <= 1 || r.height <= 1) return;
+                const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+                const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+                const rgb = engineRef.current.samplePatchRgb(nx, ny);
+                if (rgb) {
+                  const wb = solveWbFromNeutralRgb(rgb[0], rgb[1], rgb[2]);
+                  updatePhotoRecipe(photo.id, (prev) => ({
+                    ...prev,
+                    basic: { ...prev.basic, temperature: wb.temperature, tint: wb.tint },
+                  }));
+                  triggerLightHaptic();
+                  showToast(`WB Sampled: Temp ${wb.temperature}, Tint ${wb.tint}`, "success");
+                }
+                setWbPickerMode(false);
+              }}
+            >
+              <canvas
+                ref={canvasRef}
+                style={{
+                  width: "auto",
+                  height: "auto",
+                  maxWidth: "100%",
+                  maxHeight: "100%",
+                  aspectRatio: `${canvasDims.w} / ${canvasDims.h}`,
+                  objectFit: "contain",
+                  display: "block",
+                  cursor: wbPickerMode ? "crosshair" : undefined,
+                }}
+              />
+              {toolGroup === "crop" && (
+                <MobileCropOverlay
+                  crop={photo.recipe.crop}
+                  onChange={(nextCrop) =>
+                    updatePhotoRecipe(photo.id, (prev) => ({ ...prev, crop: nextCrop }))
+                  }
+                />
+              )}
+              {toolGroup === "ai" && activeMask && (activeMask.type === "linear" || activeMask.type === "radial") && (
+                <MobileMaskOverlay
+                  layer={activeMask}
+                  onChange={(nextLayer) => applyManualMaskLayer(nextLayer)}
+                />
+              )}
+              {splitMode && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    bottom: 0,
+                    left: `${splitX * 100}%`,
+                    width: 28,
+                    marginLeft: -14,
+                    zIndex: 12,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    touchAction: "none",
+                    cursor: "ew-resize",
+                  }}
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onTouchMove={(e) => {
+                    e.stopPropagation();
+                    const r = canvasRef.current?.getBoundingClientRect();
+                    if (!r || r.width <= 1) return;
+                    const t = e.touches[0];
+                    if (t) setSplitX(Math.max(0.05, Math.min(0.95, (t.clientX - r.left) / r.width)));
+                  }}
+                  onTouchEnd={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  }}
+                  onPointerMove={(e) => {
+                    if (e.buttons === 0) return;
+                    e.stopPropagation();
+                    const r = canvasRef.current?.getBoundingClientRect();
+                    if (!r || r.width <= 1) return;
+                    setSplitX(Math.max(0.05, Math.min(0.95, (e.clientX - r.left) / r.width)));
+                  }}
+                >
+                  <div style={{ width: 2, height: "100%", background: "#ffffff", boxShadow: "0 0 6px rgba(0,0,0,0.8)" }} />
+                  <div
+                    style={{
+                      position: "absolute",
+                      width: 24,
+                      height: 24,
+                      borderRadius: "50%",
+                      background: "rgba(22, 23, 26, 0.9)",
+                      border: "2px solid #ffffff",
+                      color: "#ffffff",
+                      fontSize: 10,
+                      fontWeight: 700,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    ⇆
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <MobileHistogramHud
+              mode={hudMode}
+              onCycleMode={cycleHudMode}
+              sourceCanvas={canvasRef.current}
+              renderTick={renderTick}
+              photo={photo}
+              showClipping={showClipping}
+              onToggleClipping={() => setShowClipping((v) => !v)}
             />
+
+            {wbPickerMode && (
+              <div
+                className="badge accent"
+                style={{
+                  position: "absolute",
+                  bottom: 8,
+                  left: "50%",
+                  transform: "translateX(-50%)",
+                  background: "rgba(0,0,0,0.85)",
+                  zIndex: 14,
+                }}
+              >
+                Tap a neutral grey/white area on photo to set WB
+              </div>
+            )}
             {showBefore && (
-              <div className="badge accent" style={{ position: "absolute", top: 10, left: 10, background: "rgba(0,0,0,0.82)" }}>
+              <div className="badge accent" style={{ position: "absolute", top: 10, right: 10, background: "rgba(0,0,0,0.82)", zIndex: 9 }}>
                 BEFORE (ORIGINAL)
               </div>
             )}
@@ -836,6 +1155,34 @@ export const DevelopPage: React.FC = () => {
                 </div>
               )}
 
+              {activePresetObj && activePresetObj.id !== "as_shot" && (
+                <div className="slider-row" style={{ padding: "0 2px" }}>
+                  <div
+                    className="slider-header"
+                    onDoubleClick={() => {
+                      setPresetAmount(1);
+                      applyPresetToActive(activePresetObj, 1);
+                    }}
+                  >
+                    <span>Amount — {activePresetObj.name}</span>
+                    <strong>{Math.round(presetAmount * 100)}%</strong>
+                  </div>
+                  <input
+                    type="range"
+                    className="studio-slider"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={presetAmount}
+                    onChange={(e) => {
+                      const amt = Number(e.target.value);
+                      setPresetAmount(amt);
+                      applyPresetToActive(activePresetObj, amt);
+                    }}
+                  />
+                </div>
+              )}
+
               <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 4 }}>
                 <button
                   className="btn btn-primary"
@@ -881,7 +1228,11 @@ export const DevelopPage: React.FC = () => {
                       padding: "7px 10px",
                       gap: 4,
                     }}
-                    onClick={() => applyPresetToActive(preset)}
+                    onClick={() => {
+                      setActivePresetObj(preset);
+                      setPresetAmount(1);
+                      applyPresetToActive(preset, 1);
+                    }}
                   >
                     <span style={{ fontSize: 12, fontWeight: 700, paddingRight: preset.source === "user" ? 18 : 0 }}>
                       {preset.name}
@@ -923,6 +1274,20 @@ export const DevelopPage: React.FC = () => {
                 ))}
               </div>
             </div>
+          ) : toolGroup === "curve" ? (
+            <MobileToneCurve
+              curve={photo.recipe.toneCurve}
+              onChange={(nextCurve) =>
+                updatePhotoRecipe(photo.id, (prev) => ({ ...prev, toneCurve: nextCurve }))
+              }
+            />
+          ) : toolGroup === "grading" ? (
+            <MobileColorWheel
+              grading={photo.recipe.colorGrading}
+              onChange={(nextGrading) =>
+                updatePhotoRecipe(photo.id, (prev) => ({ ...prev, colorGrading: nextGrading }))
+              }
+            />
           ) : toolGroup === "hsl" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
@@ -1100,6 +1465,18 @@ export const DevelopPage: React.FC = () => {
               </button>
 
               <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
+                Manual Touch Masks (Drag Pins on Photo)
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                <button className="btn" onClick={() => createManualMask("linear")}>
+                  + Linear Gradient
+                </button>
+                <button className="btn" onClick={() => createManualMask("radial")}>
+                  + Radial Gradient
+                </button>
+              </div>
+
+              <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
                 <Cpu size={11} style={{ verticalAlign: "middle" }} /> On-Device ONNX AI Masks
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
@@ -1119,19 +1496,37 @@ export const DevelopPage: React.FC = () => {
 
               {activeMask && activeAiMaskLabel && (
                 <div className="card" style={{ padding: 8, gap: 6 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, fontWeight: 700 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, fontWeight: 700, gap: 6 }}>
                     <span style={{ color: "var(--accent)" }}>Active: {activeAiMaskLabel}</span>
-                    <button
-                      className="btn-ghost"
-                      style={{ fontSize: 11, padding: 0 }}
-                      onClick={() => {
-                        engineRef.current?.clearMaskTextures();
-                        updatePhotoRecipe(photo.id, (prev) => ({ ...prev, masks: [] }));
-                        setActiveAiMaskLabel("");
-                      }}
-                    >
-                      Clear
-                    </button>
+                    <div style={{ display: "flex", gap: 5 }}>
+                      <button
+                        className={`btn ${showMaskOverlay ? "btn-primary" : ""}`}
+                        style={{ fontSize: 10, padding: "2px 6px" }}
+                        onClick={() => setShowMaskOverlay((v) => !v)}
+                      >
+                        Overlay
+                      </button>
+                      {(activeMask.type === "linear" || activeMask.type === "radial") && (
+                        <button
+                          className={`btn ${activeMask.invert ? "btn-primary" : ""}`}
+                          style={{ fontSize: 10, padding: "2px 6px" }}
+                          onClick={() => applyManualMaskLayer({ ...activeMask, invert: !activeMask.invert })}
+                        >
+                          Invert
+                        </button>
+                      )}
+                      <button
+                        className="btn-ghost"
+                        style={{ fontSize: 11, padding: "0 4px", color: "var(--danger)" }}
+                        onClick={() => {
+                          engineRef.current?.clearMaskTextures();
+                          updatePhotoRecipe(photo.id, (prev) => ({ ...prev, masks: [] }));
+                          setActiveAiMaskLabel("");
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
                   </div>
                   <div className="slider-row">
                     <div className="slider-header">
@@ -1164,7 +1559,7 @@ export const DevelopPage: React.FC = () => {
                     />
                   </div>
                   <div className="slider-row">
-                    <div className="slider-header">
+                    <div className="slider-header" onDoubleClick={() => updateActiveMaskAdj({ clarity: 0 })}>
                       <span>Mask Clarity</span>
                       <strong>{Math.round(activeMask.adjustments.clarity ?? 0)}</strong>
                     </div>
@@ -1176,6 +1571,36 @@ export const DevelopPage: React.FC = () => {
                       step={1}
                       value={activeMask.adjustments.clarity ?? 0}
                       onChange={(e) => updateActiveMaskAdj({ clarity: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="slider-row">
+                    <div className="slider-header" onDoubleClick={() => updateActiveMaskAdj({ highlights: 0 })}>
+                      <span>Mask Highlights</span>
+                      <strong>{Math.round(activeMask.adjustments.highlights ?? 0)}</strong>
+                    </div>
+                    <input
+                      type="range"
+                      className="studio-slider"
+                      min={-100}
+                      max={100}
+                      step={1}
+                      value={activeMask.adjustments.highlights ?? 0}
+                      onChange={(e) => updateActiveMaskAdj({ highlights: Number(e.target.value) })}
+                    />
+                  </div>
+                  <div className="slider-row">
+                    <div className="slider-header" onDoubleClick={() => updateActiveMaskAdj({ shadows: 0 })}>
+                      <span>Mask Shadows</span>
+                      <strong>{Math.round(activeMask.adjustments.shadows ?? 0)}</strong>
+                    </div>
+                    <input
+                      type="range"
+                      className="studio-slider"
+                      min={-100}
+                      max={100}
+                      step={1}
+                      value={activeMask.adjustments.shadows ?? 0}
+                      onChange={(e) => updateActiveMaskAdj({ shadows: Number(e.target.value) })}
                     />
                   </div>
                 </div>
@@ -1199,11 +1624,46 @@ export const DevelopPage: React.FC = () => {
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {toolGroup === "color" && (
+                <div style={{ display: "flex", gap: 5, overflowX: "auto", paddingBottom: 4 }}>
+                  <button
+                    className={`btn ${wbPickerMode ? "btn-primary" : ""}`}
+                    style={{ padding: "4px 8px", fontSize: 11, flexShrink: 0 }}
+                    onClick={() => setWbPickerMode((v) => !v)}
+                    title="Tap a neutral point on the photo to set White Balance"
+                  >
+                    <Pipette size={12} /> WB Dropper
+                  </button>
+                  {WB_PRESETS.map((wb) => (
+                    <button
+                      key={wb.label}
+                      className="btn"
+                      style={{ padding: "4px 8px", fontSize: 10.5, flexShrink: 0 }}
+                      onClick={() => {
+                        updatePhotoRecipe(photo.id, (prev) => ({
+                          ...prev,
+                          basic: { ...prev.basic, temperature: wb.temp, tint: wb.tint },
+                        }));
+                        triggerLightHaptic();
+                      }}
+                    >
+                      {wb.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               {activeSliders.map((s) => {
                 const rawVal = Number(photo.recipe.basic[s.key] ?? 0);
                 return (
                   <div key={s.key} className="slider-row">
-                    <div className="slider-header">
+                    <div
+                      className="slider-header"
+                      onDoubleClick={() => {
+                        handleBasicChange(s.key, 0);
+                        triggerLightHaptic();
+                      }}
+                      title="Double-tap to reset to 0"
+                    >
                       <span>{s.label}</span>
                       <strong>{s.key === "exposure" ? rawVal.toFixed(2) : Math.round(rawVal)}</strong>
                     </div>
@@ -1226,6 +1686,20 @@ export const DevelopPage: React.FC = () => {
       </div>
       </div>
       <ExportModal open={exportModalOpen} photos={[photo]} onClose={() => setExportModalOpen(false)} />
+      <CopySettingsSheet
+        open={copySheetOpen}
+        initialMask={copiedMask}
+        onConfirm={(mask) => copyActiveRecipeWithMask(mask)}
+        onClose={() => setCopySheetOpen(false)}
+      />
+      <VersionsSheet
+        open={versionsSheetOpen}
+        versions={photo.versions ?? []}
+        onSaveVersion={(name) => savePhotoVersion(photo.id, name)}
+        onApplyVersion={(verId) => applyPhotoVersion(photo.id, verId)}
+        onDeleteVersion={(verId) => deletePhotoVersion(photo.id, verId)}
+        onClose={() => setVersionsSheetOpen(false)}
+      />
     </div>
   );
 };

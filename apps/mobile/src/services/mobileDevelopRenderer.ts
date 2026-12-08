@@ -10,9 +10,171 @@
 import { Capacitor } from "@capacitor/core";
 import { WebGLDevelopEngine } from "@studio-engine/webglDevelop";
 import { computeBradfordWbGlMat3 } from "@studio-engine/whiteBalance";
-import type { EditRecipe } from "@studio-types/studio";
+import type { EditRecipe, LocalMaskLayer, ToneCurveSettings } from "@studio-types/studio";
 
 export type RendererTier = "webgl2-pro" | "webgl2-mobile" | "canvas2d";
+
+export interface MobileRenderOptions {
+  splitX?: number;
+  showClipping?: boolean;
+  showMaskOverlay?: boolean;
+}
+
+/** Monotone cubic spline (Fritsch-Carlson) evaluator for 0..1 Tone Curve control points. */
+function evalMonotoneCurve(points: number[][] | undefined, outLen = 256): Uint8Array {
+  const lut = new Uint8Array(outLen);
+  const pts = (points && points.length >= 2 ? points : [[0, 0], [1, 1]])
+    .map((p) => [Math.max(0, Math.min(1, p[0] ?? 0)), Math.max(0, Math.min(1, p[1] ?? 0))])
+    .sort((a, b) => a[0] - b[0]);
+
+  const n = pts.length;
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const dx: number[] = [];
+  const dy: number[] = [];
+  const slopes: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const d = Math.max(1e-5, xs[i + 1] - xs[i]);
+    dx.push(d);
+    dy.push(ys[i + 1] - ys[i]);
+    slopes.push((ys[i + 1] - ys[i]) / d);
+  }
+  const m = new Array<number>(n).fill(0);
+  m[0] = slopes[0] ?? 1;
+  m[n - 1] = slopes[n - 2] ?? 1;
+  for (let i = 1; i < n - 1; i++) {
+    if (slopes[i - 1] * slopes[i] <= 0) m[i] = 0;
+    else m[i] = (slopes[i - 1] + slopes[i]) * 0.5;
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(slopes[i]) < 1e-6) {
+      m[i] = 0;
+      m[i + 1] = 0;
+    } else {
+      const a = m[i] / slopes[i];
+      const b = m[i + 1] / slopes[i];
+      const h = Math.hypot(a, b);
+      if (h > 3) {
+        const s = 3 / h;
+        m[i] = s * a * slopes[i];
+        m[i + 1] = s * b * slopes[i];
+      }
+    }
+  }
+
+  for (let idx = 0; idx < outLen; idx++) {
+    const x = idx / (outLen - 1);
+    let y: number;
+    if (x <= xs[0]) {
+      y = ys[0];
+    } else if (x >= xs[n - 1]) {
+      y = ys[n - 1];
+    } else {
+      let seg = 0;
+      while (seg < n - 2 && x > xs[seg + 1]) seg++;
+      const h = dx[seg];
+      const t = (x - xs[seg]) / h;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      y =
+        (2 * t3 - 3 * t2 + 1) * ys[seg] +
+        (t3 - 2 * t2 + t) * h * m[seg] +
+        (-2 * t3 + 3 * t2) * ys[seg + 1] +
+        (t3 - t2) * h * m[seg + 1];
+    }
+    lut[idx] = Math.max(0, Math.min(255, Math.round(y * 255)));
+  }
+  return lut;
+}
+
+/** Builds a 256x1 RGBA8 LUT: R=red, G=green, B=blue, A=master RGB curve. */
+export function buildCurveLut256(curve?: ToneCurveSettings): Uint8Array {
+  const r = evalMonotoneCurve(curve?.r);
+  const g = evalMonotoneCurve(curve?.g);
+  const b = evalMonotoneCurve(curve?.b);
+  const rgb = evalMonotoneCurve(curve?.rgb);
+  const out = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    out[i * 4 + 0] = r[i];
+    out[i * 4 + 1] = g[i];
+    out[i * 4 + 2] = b[i];
+    out[i * 4 + 3] = rgb[i];
+  }
+  return out;
+}
+
+function wheelToVec4(w?: { hue: number; sat: number; lum: number }): [number, number, number, number] {
+  if (!w) return [0, 0, 0, 0];
+  const s = Math.max(0, Math.min(100, w.sat ?? 0)) / 100;
+  const lum = Math.max(-100, Math.min(100, w.lum ?? 0)) / 100;
+  if (s <= 1e-4) return [0, 0, 0, lum];
+  const h = (((w.hue ?? 0) % 360) + 360) % 360;
+  const rad = (h * Math.PI) / 180;
+  // Convert hue angle to zero-mean RGB tint vector
+  const r = Math.cos(rad);
+  const g = Math.cos(rad - (2 * Math.PI) / 3);
+  const b = Math.cos(rad - (4 * Math.PI) / 3);
+  return [r * s, g * s, b * s, lum];
+}
+
+/** Fast CPU rasterizer for Linear Gradient and Radial Gradient masks into a 256x256 RGBA8 pack. */
+export function rasterizeManualMask(layer: LocalMaskLayer, size = 256): Uint8Array {
+  const out = new Uint8Array(size * size * 4);
+  const invert = Boolean(layer.invert);
+  const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
+  const feather = Math.max(0.02, Math.min(1, (layer.feather ?? 50) / 100));
+
+  for (let py = 0; py < size; py++) {
+    const y = (py + 0.5) / size;
+    for (let px = 0; px < size; px++) {
+      const x = (px + 0.5) / size;
+      let val = 0;
+      if (layer.type === "linear") {
+        const x1 = layer.linear?.x0 ?? 0.5;
+        const y1 = layer.linear?.y0 ?? 0.05;
+        const x2 = layer.linear?.x1 ?? 0.5;
+        const y2 = layer.linear?.y1 ?? 0.55;
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const len2 = Math.max(1e-5, dx * dx + dy * dy);
+        const t = ((x - x1) * dx + (y - y1) * dy) / len2;
+        const clamped = Math.max(0, Math.min(1, 1 - t));
+        val = clamped * clamped * (3 - 2 * clamped);
+      } else if (layer.type === "radial") {
+        const cx = layer.radial?.cx ?? 0.5;
+        const cy = layer.radial?.cy ?? 0.5;
+        const rx = Math.max(0.02, layer.radial?.rx ?? 0.28);
+        const ry = Math.max(0.02, layer.radial?.ry ?? 0.28);
+        const d = Math.hypot((x - cx) / rx, (y - cy) / ry);
+        const inner = Math.max(0, 1 - feather);
+        if (d <= inner) val = 1;
+        else if (d >= 1) val = 0;
+        else {
+          const u = (1 - d) / Math.max(1e-4, 1 - inner);
+          val = u * u * (3 - 2 * u);
+        }
+      }
+      if (invert) val = 1 - val;
+      const byte = Math.max(0, Math.min(255, Math.round(val * opacity * 255)));
+      const idx = (py * size + px) * 4;
+      out[idx] = byte;
+      out[idx + 1] = 0;
+      out[idx + 2] = 0;
+      out[idx + 3] = 255;
+    }
+  }
+  return out;
+}
+
+/** Estimates Bradford Temperature & Tint (-100..+100) to neutralize a sampled sRGB patch (0..255). */
+export function solveWbFromNeutralRgb(r: number, g: number, b: number): { temperature: number; tint: number } {
+  const rl = Math.pow(Math.max(1, r) / 255, 2.2);
+  const gl = Math.pow(Math.max(1, g) / 255, 2.2);
+  const bl = Math.pow(Math.max(1, b) / 255, 2.2);
+  const temp = Math.max(-100, Math.min(100, Math.round(Math.log(bl / rl) * 85)));
+  const tint = Math.max(-100, Math.min(100, Math.round(Math.log(gl / Math.sqrt(rl * bl)) * 95)));
+  return { temperature: temp, tint };
+}
 
 const MOBILE_VERT = `#version 300 es
 in vec2 a_pos;
@@ -31,8 +193,12 @@ out vec4 outColor;
 
 uniform sampler2D u_tex;
 uniform sampler2D u_maskTex;
+uniform sampler2D u_curveLut;
 uniform int u_hasMask;
 uniform int u_showBefore;
+uniform float u_splitX;
+uniform int u_showClipping;
+uniform int u_maskOverlay;
 
 // Basic & 4-Zone HDR
 uniform float u_exposure;
@@ -64,8 +230,15 @@ uniform float u_vignette;
 uniform float u_grain;
 uniform float u_glow;
 
-// Active AI Mask local adjustments (exposure, temp, clarity)
+// 3-Way Color Grading (rgb tint + lum in .w)
+uniform vec4 u_cgShadows;
+uniform vec4 u_cgMidtones;
+uniform vec4 u_cgHighlights;
+uniform vec2 u_cgBlendBal;
+
+// Active Mask local adjustments (exposure, temp, clarity) + (highlights, shadows)
 uniform vec3 u_maskAdj;
+uniform vec2 u_maskAdj2;
 
 vec3 rgb2hsl(vec3 c) {
   float mx = max(c.r, max(c.g, c.b));
@@ -129,7 +302,7 @@ void main() {
   }
 
   vec3 col = texture(u_tex, uv).rgb;
-  if (u_showBefore == 1) {
+  if (u_showBefore == 1 || (u_splitX >= 0.0 && v_uv.x < u_splitX)) {
     outColor = vec4(col, 1.0);
     return;
   }
@@ -156,6 +329,16 @@ void main() {
   // Contrast & Clarity (midtone S-curve)
   float cAmt = (u_contrast + u_clarity * 0.45) / 100.0;
   col = clamp((col - 0.5) * (1.0 + cAmt * 0.75) + 0.5, 0.0, 1.0);
+
+  // Interactive Tone Curve (Master RGB in .a, then R/G/B channels)
+  float mr = texture(u_curveLut, vec2(col.r, 0.5)).a;
+  float mg = texture(u_curveLut, vec2(col.g, 0.5)).a;
+  float mb = texture(u_curveLut, vec2(col.b, 0.5)).a;
+  col = vec3(
+    texture(u_curveLut, vec2(mr, 0.5)).r,
+    texture(u_curveLut, vec2(mg, 0.5)).g,
+    texture(u_curveLut, vec2(mb, 0.5)).b
+  );
 
   // 8-Band HSL
   vec3 hsl = rgb2hsl(col);
@@ -193,7 +376,19 @@ void main() {
   float satScale = 1.0 + (u_saturation / 100.0);
   col = clamp(mix(vec3(y), col, max(0.0, vibScale * satScale)), 0.0, 1.0);
 
-  // AI Local Mask Adjustment
+  // 3-Way Color Grading (Shadows / Midtones / Highlights)
+  float cgY = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float pivot = clamp(0.5 + u_cgBlendBal.y * 0.25, 0.2, 0.8);
+  float blend = mix(0.18, 0.48, clamp(u_cgBlendBal.x, 0.0, 1.0));
+  float wSh = 1.0 - smoothstep(max(0.0, pivot - blend), min(1.0, pivot + blend * 0.35), cgY);
+  float wHi = smoothstep(max(0.0, pivot - blend * 0.35), min(1.0, pivot + blend), cgY);
+  float wMid = max(0.0, 1.0 - wSh - wHi);
+  float rollProtect = smoothstep(0.0, 0.06, cgY) * (1.0 - smoothstep(0.94, 1.0, cgY));
+  vec3 cgTint = (u_cgShadows.rgb * wSh + u_cgMidtones.rgb * wMid + u_cgHighlights.rgb * wHi) * 0.22 * rollProtect;
+  float cgLum = (u_cgShadows.w * wSh + u_cgMidtones.w * wMid + u_cgHighlights.w * wHi) * 0.14;
+  col = clamp(col + cgTint + vec3(cgLum), 0.0, 1.0);
+
+  // Local Mask Adjustment (AI, Linear Gradient, Radial Gradient) + optional Ruby Overlay
   if (u_hasMask == 1) {
     float m = texture(u_maskTex, uv).r;
     if (m > 0.005) {
@@ -201,7 +396,14 @@ void main() {
       mCol.r = clamp(mCol.r + (u_maskAdj.y / 100.0) * 0.12, 0.0, 1.0);
       mCol.b = clamp(mCol.b - (u_maskAdj.y / 100.0) * 0.12, 0.0, 1.0);
       mCol = clamp((mCol - 0.5) * (1.0 + (u_maskAdj.z / 100.0) * 0.45) + 0.5, 0.0, 1.0);
+      float mLuma = dot(mCol, vec3(0.2126, 0.7152, 0.0722));
+      float mHi = smoothstep(0.45, 0.95, mLuma);
+      float mSh = 1.0 - smoothstep(0.05, 0.55, mLuma);
+      mCol = clamp(mCol + (u_maskAdj2.x / 100.0) * 0.32 * mHi + (u_maskAdj2.y / 100.0) * 0.35 * mSh, 0.0, 1.0);
       col = mix(col, clamp(mCol, 0.0, 1.0), m);
+      if (u_maskOverlay == 1) {
+        col = mix(col, vec3(0.92, 0.14, 0.22), m * 0.48);
+      }
     }
   }
 
@@ -226,6 +428,15 @@ void main() {
     col = clamp(col + n * (u_grain / 100.0) * 0.14, 0.0, 1.0);
   }
 
+  // Highlight / Shadow Clipping Warning (Lightroom J key)
+  if (u_showClipping == 1) {
+    if (col.r >= 0.992 || col.g >= 0.992 || col.b >= 0.992) {
+      col = vec3(1.0, 0.12, 0.16);
+    } else if (col.r <= 0.004 && col.g <= 0.004 && col.b <= 0.004) {
+      col = vec3(0.12, 0.45, 1.0);
+    }
+  }
+
   outColor = vec4(col, 1.0);
 }
 `;
@@ -241,6 +452,7 @@ export class MobileDevelopRenderer {
   private vao: WebGLVertexArrayObject | null = null;
   private tex: WebGLTexture | null = null;
   private maskTex: WebGLTexture | null = null;
+  private curveTex: WebGLTexture | null = null;
   private hasMask = false;
 
   // Canvas2D fallback state
@@ -335,6 +547,9 @@ export class MobileDevelopRenderer {
     };
     this.tex = mkTex();
     this.maskTex = mkTex();
+    this.curveTex = mkTex();
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildCurveLut256());
   }
 
   uploadImage(img: HTMLImageElement, isOriginal = true): void {
@@ -398,13 +613,53 @@ export class MobileDevelopRenderer {
     }
   }
 
-  render(recipe: EditRecipe, compareMode: "off" | "split" | "before", sourceAspect = 1.5): void {
+  samplePatchRgb(normX: number, normY: number): [number, number, number] | null {
+    const img = this.currentImg;
+    if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+    const w = Math.min(512, img.naturalWidth);
+    const h = Math.max(1, Math.round((img.naturalHeight / img.naturalWidth) * w));
+    const tmp = document.createElement("canvas");
+    tmp.width = w;
+    tmp.height = h;
+    const ctx = tmp.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, w, h);
+    const cx = Math.max(2, Math.min(w - 3, Math.round(normX * w)));
+    const cy = Math.max(2, Math.min(h - 3, Math.round(normY * h)));
+    const data = ctx.getImageData(cx - 2, cy - 2, 5, 5).data;
+    let r = 0, g = 0, b = 0;
+    const count = 25;
+    for (let i = 0; i < data.length; i += 4) {
+      r += data[i];
+      g += data[i + 1];
+      b += data[i + 2];
+    }
+    return [r / count, g / count, b / count];
+  }
+
+  render(
+    recipe: EditRecipe,
+    compareMode: "off" | "split" | "before",
+    sourceAspect = 1.5,
+    options?: MobileRenderOptions
+  ): void {
+    const splitX = compareMode === "split" ? (options?.splitX ?? 0.5) : -1;
+    const showClipping = Boolean(options?.showClipping);
+    const showMaskOverlay = Boolean(options?.showMaskOverlay);
+
     if (this.proEngine) {
-      this.proEngine.render(recipe, compareMode, 0.5, false, sourceAspect, false);
+      this.proEngine.render(
+        recipe,
+        compareMode,
+        splitX >= 0 ? splitX : 0.5,
+        showClipping,
+        sourceAspect,
+        showMaskOverlay
+      );
       return;
     }
 
-    if (this.gl && this.prog && this.vao && this.tex && this.maskTex) {
+    if (this.gl && this.prog && this.vao && this.tex && this.maskTex && this.curveTex) {
       const gl = this.gl;
       const u = (name: string) => gl.getUniformLocation(this.prog!, name);
       gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
@@ -415,12 +670,29 @@ export class MobileDevelopRenderer {
       gl.bindTexture(gl.TEXTURE_2D, this.tex);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        256,
+        1,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        buildCurveLut256(recipe.toneCurve)
+      );
 
       const b = recipe.basic;
       gl.uniform1i(u("u_tex"), 0);
       gl.uniform1i(u("u_maskTex"), 1);
+      gl.uniform1i(u("u_curveLut"), 2);
       gl.uniform1i(u("u_hasMask"), this.hasMask && (recipe.masks?.length ?? 0) > 0 ? 1 : 0);
       gl.uniform1i(u("u_showBefore"), compareMode === "before" ? 1 : 0);
+      gl.uniform1f(u("u_splitX"), splitX);
+      gl.uniform1i(u("u_showClipping"), showClipping ? 1 : 0);
+      gl.uniform1i(u("u_maskOverlay"), showMaskOverlay ? 1 : 0);
 
       gl.uniform1f(u("u_exposure"), b.exposure ?? 0);
       gl.uniform1f(u("u_contrast"), b.contrast ?? 0);
@@ -439,6 +711,19 @@ export class MobileDevelopRenderer {
       gl.uniform1fv(u("u_hslSat"), new Float32Array(order.map((k) => recipe.hsl.saturation[k] ?? 0)));
       gl.uniform1fv(u("u_hslLum"), new Float32Array(order.map((k) => recipe.hsl.luminance[k] ?? 0)));
 
+      const cg = recipe.colorGrading;
+      const shV = wheelToVec4(cg?.shadows);
+      const midV = wheelToVec4(cg?.midtones);
+      const hiV = wheelToVec4(cg?.highlights);
+      gl.uniform4f(u("u_cgShadows"), shV[0], shV[1], shV[2], shV[3]);
+      gl.uniform4f(u("u_cgMidtones"), midV[0], midV[1], midV[2], midV[3]);
+      gl.uniform4f(u("u_cgHighlights"), hiV[0], hiV[1], hiV[2], hiV[3]);
+      gl.uniform2f(
+        u("u_cgBlendBal"),
+        (cg?.blending ?? 50) / 100,
+        (cg?.balance ?? 0) / 100
+      );
+
       const c = recipe.crop;
       gl.uniform4f(u("u_cropRect"), c.x ?? 0, c.y ?? 0, c.w ?? 1, c.h ?? 1);
       gl.uniform1f(u("u_angleRad"), ((c.angleDeg ?? 0) * Math.PI) / 180);
@@ -451,6 +736,7 @@ export class MobileDevelopRenderer {
 
       const m0 = recipe.masks?.[0]?.adjustments;
       gl.uniform3f(u("u_maskAdj"), m0?.exposure ?? 0, m0?.temperature ?? 0, m0?.clarity ?? 0);
+      gl.uniform2f(u("u_maskAdj2"), m0?.highlights ?? 0, m0?.shadows ?? 0);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return;
@@ -484,6 +770,7 @@ export class MobileDevelopRenderer {
     if (this.gl) {
       if (this.tex) this.gl.deleteTexture(this.tex);
       if (this.maskTex) this.gl.deleteTexture(this.maskTex);
+      if (this.curveTex) this.gl.deleteTexture(this.curveTex);
       if (this.prog) this.gl.deleteProgram(this.prog);
       if (this.vao) this.gl.deleteVertexArray(this.vao);
       this.gl.flush();

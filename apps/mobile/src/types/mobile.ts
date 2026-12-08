@@ -11,6 +11,35 @@ export type ImmichUploadStatus = "idle" | "queued" | "uploading" | "uploaded" | 
 export type PcSyncStatus = "idle" | "uploading" | "synced" | "error";
 export type PcSendMode = "original_with_recipe" | "baked_jpeg";
 
+export interface PhotoVersion {
+  id: string;
+  name: string;
+  createdAt: number;
+  recipe: EditRecipe;
+}
+
+export interface CopySettingsMask {
+  light: boolean;
+  color: boolean;
+  curve: boolean;
+  hsl: boolean;
+  grading: boolean;
+  detail: boolean;
+  fx: boolean;
+  crop: boolean;
+}
+
+export const DEFAULT_COPY_SETTINGS_MASK: CopySettingsMask = {
+  light: true,
+  color: true,
+  curve: true,
+  hsl: true,
+  grading: true,
+  detail: true,
+  fx: true,
+  crop: false,
+};
+
 export interface MobilePhoto {
   id: string;
   fileName: string;
@@ -39,6 +68,7 @@ export interface MobilePhoto {
   immichAssetId?: string;
   immichError?: string;
   pcSyncStatus?: PcSyncStatus;
+  versions?: PhotoVersion[];
 }
 
 export interface MobilePreset {

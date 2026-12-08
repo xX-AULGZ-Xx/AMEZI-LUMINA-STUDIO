@@ -496,4 +496,98 @@ describe("AMEZI Lumina Mobile — Core Services", () => {
     const bad = parseQrPairingPayload("hello-not-a-url");
     expect(bad.ok).toBe(false);
   });
+
+  it("builds monotone Tone Curve LUT, rasterizes Linear/Radial masks, solves WB, and blends Preset Amount + Selective Paste", async () => {
+    const { buildCurveLut256, rasterizeManualMask, solveWbFromNeutralRgb } = await import(
+      "../services/mobileDevelopRenderer"
+    );
+    const { applyPresetToRecipe, applySelectivePaste, BUILTIN_MOBILE_PRESETS } = await import(
+      "../presets/builtinPresets"
+    );
+    const { defaultMaskAdjustments, defaultRecipe } = await import("@studio-types/studio");
+
+    // 1. Tone Curve 256-entry RGBA8 LUT monotonicity
+    const lut = buildCurveLut256({
+      rgb: [[0, 0], [0.25, 0.2], [0.75, 0.82], [1, 1]],
+      r: [[0, 0], [1, 1]],
+      g: [[0, 0], [1, 1]],
+      b: [[0, 0], [1, 1]],
+    });
+    expect(lut.length).toBe(256 * 4);
+    expect(lut[0 * 4 + 3]).toBe(0);
+    expect(lut[255 * 4 + 3]).toBe(255);
+    expect(lut[64 * 4 + 3]).toBeLessThan(64);
+    expect(lut[192 * 4 + 3]).toBeGreaterThan(192);
+
+    // 2. Manual Linear & Radial Mask rasterizer
+    const linPack = rasterizeManualMask(
+      {
+        id: "m1",
+        name: "Linear",
+        type: "linear",
+        enabled: true,
+        invert: false,
+        opacity: 1,
+        feather: 50,
+        radial: { cx: 0.5, cy: 0.5, rx: 0.3, ry: 0.3, angleDeg: 0 },
+        linear: { x0: 0.5, y0: 0.1, x1: 0.5, y1: 0.9 },
+        strokes: [],
+        adjustments: defaultMaskAdjustments(),
+      },
+      32
+    );
+    expect(linPack[0]).toBeGreaterThan(220); // top of gradient = strong
+    expect(linPack[(31 * 32 + 16) * 4]).toBeLessThan(30); // bottom = 0
+
+    const radPack = rasterizeManualMask(
+      {
+        id: "m2",
+        name: "Radial",
+        type: "radial",
+        enabled: true,
+        invert: false,
+        opacity: 1,
+        feather: 50,
+        radial: { cx: 0.5, cy: 0.5, rx: 0.3, ry: 0.3, angleDeg: 0 },
+        linear: { x0: 0.5, y0: 0.1, x1: 0.5, y1: 0.9 },
+        strokes: [],
+        adjustments: defaultMaskAdjustments(),
+      },
+      32
+    );
+    expect(radPack[(16 * 32 + 16) * 4]).toBe(255); // center = full
+    expect(radPack[0]).toBe(0); // corner = outside
+
+    // 3. WB neutral patch solver
+    const coolPatch = solveWbFromNeutralRgb(160, 180, 220); // bluish cast -> warm positive temp
+    expect(coolPatch.temperature).toBeGreaterThan(10);
+
+    // 4. Preset Amount blending
+    const chrome = BUILTIN_MOBILE_PRESETS.find((p) => p.id === "fuji_classic_chrome")!;
+    const half = applyPresetToRecipe(defaultRecipe(), chrome, 0.5);
+    const full = applyPresetToRecipe(defaultRecipe(), chrome, 1.0);
+    expect(half.basic.contrast).toBe(Math.round(full.basic.contrast * 0.5));
+
+    // 5. Selective Copy/Paste mask
+    const src = defaultRecipe();
+    src.basic.exposure = 1.25;
+    src.basic.temperature = 25;
+    src.crop.rotate90 = 90;
+    const dst = defaultRecipe();
+    dst.basic.exposure = -0.5;
+    dst.crop.rotate90 = 180;
+    const pasted = applySelectivePaste(dst, src, {
+      light: false,
+      color: true,
+      curve: false,
+      hsl: false,
+      grading: false,
+      detail: false,
+      fx: false,
+      crop: false,
+    });
+    expect(pasted.basic.temperature).toBe(25);
+    expect(pasted.basic.exposure).toBe(-0.5); // untouched
+    expect(pasted.crop.rotate90).toBe(180); // untouched
+  });
 });

@@ -3,7 +3,7 @@ import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import { create } from "zustand";
 import { defaultRecipe, type EditRecipe } from "@studio-types/studio";
 import type { NativeTetherPhotoEvent } from "../plugins/mobileTether";
-import { applyPresetToRecipe, BUILTIN_MOBILE_PRESETS } from "../presets/builtinPresets";
+import { applyPresetToRecipe, applySelectivePaste, BUILTIN_MOBILE_PRESETS } from "../presets/builtinPresets";
 import { renderRecipeToJpegBlob } from "../services/exportService";
 import { uploadBlobToImmich } from "../services/immichService";
 import {
@@ -15,16 +15,19 @@ import {
 import { demosaicRawOnPc, uploadPhotoToPc } from "../services/pcHybridClient";
 import { createFastThumbnailBlob, extractPreviewBlobFromFile } from "../services/rawPreviewJs";
 import { parseXmpPreset } from "../services/xmpParser";
-import type {
-  DisplaySettings,
-  ExportSettings,
-  ImmichSettings,
-  MobilePhoto,
-  MobilePreset,
-  MobileTab,
-  PcHybridSettings,
-  RawEngineSettings,
-  TetherSettings,
+import {
+  DEFAULT_COPY_SETTINGS_MASK,
+  type CopySettingsMask,
+  type DisplaySettings,
+  type ExportSettings,
+  type ImmichSettings,
+  type MobilePhoto,
+  type MobilePreset,
+  type MobileTab,
+  type PcHybridSettings,
+  type PhotoVersion,
+  type RawEngineSettings,
+  type TetherSettings,
 } from "../types/mobile";
 
 const STORAGE_KEY = "amezi_lumina_mobile_settings_v1";
@@ -193,6 +196,9 @@ interface MobileStoreState {
   photos: MobilePhoto[];
   activePhotoId: string | null;
   copiedRecipe: EditRecipe | null;
+  copiedMask: CopySettingsMask;
+  historyPast: Record<string, EditRecipe[]>;
+  historyFuture: Record<string, EditRecipe[]>;
   presets: MobilePreset[];
   immich: ImmichSettings;
   pcHybrid: PcHybridSettings;
@@ -210,12 +216,18 @@ interface MobileStoreState {
   addPhotosFromFiles: (files: File[], source?: MobilePhoto["source"]) => Promise<void>;
   addPhotoFromNativeTether: (ev: NativeTetherPhotoEvent) => Promise<void>;
   updatePhotoRecipe: (photoId: string, updater: (prev: EditRecipe) => EditRecipe) => void;
-  applyPresetToActive: (preset: MobilePreset) => void;
+  undoActiveRecipe: () => void;
+  redoActiveRecipe: () => void;
+  applyPresetToActive: (preset: MobilePreset, amount?: number) => void;
   saveCurrentAsPreset: (name: string, category?: string) => MobilePreset | null;
   deleteUserPreset: (presetId: string) => void;
   resetActiveRecipe: () => void;
   copyActiveRecipe: () => void;
+  copyActiveRecipeWithMask: (mask: CopySettingsMask) => void;
   pasteRecipeToPhotos: (photoIds: string[]) => void;
+  savePhotoVersion: (photoId: string, name: string) => PhotoVersion | null;
+  applyPhotoVersion: (photoId: string, versionId: string) => void;
+  deletePhotoVersion: (photoId: string, versionId: string) => void;
   importXmpPresets: (files: File[]) => Promise<void>;
   setPhotoRating: (photoId: string, rating: number) => void;
   setPhotoFlag: (photoId: string, flag: MobilePhoto["pickFlag"]) => void;
@@ -237,6 +249,12 @@ interface MobileStoreState {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+const MAX_HISTORY_STEPS = 30;
+const lastHistoryPushMs = new Map<string, number>();
+
+function cloneRecipe(r: EditRecipe): EditRecipe {
+  return JSON.parse(JSON.stringify(r)) as EditRecipe;
+}
 
 function persistAllConfig(s: MobileStoreState) {
   saveConfig({
@@ -257,6 +275,9 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
   photos: [],
   activePhotoId: null,
   copiedRecipe: null,
+  copiedMask: { ...DEFAULT_COPY_SETTINGS_MASK },
+  historyPast: {},
+  historyFuture: {},
   presets: [
     ...BUILTIN_MOBILE_PRESETS,
     ...(saved.userPresets ?? []),
@@ -476,20 +497,100 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
 
   updatePhotoRecipe: (photoId, updater) =>
     set((s) => {
+      const target = s.photos.find((p) => p.id === photoId);
+      if (!target) return s;
+      const now = Date.now();
+      const lastPush = lastHistoryPushMs.get(photoId) ?? 0;
+      let historyPast = s.historyPast;
+      let historyFuture = s.historyFuture;
+      if (now - lastPush > 420) {
+        const prevStack = s.historyPast[photoId] ?? [];
+        historyPast = {
+          ...s.historyPast,
+          [photoId]: [...prevStack.slice(-(MAX_HISTORY_STEPS - 1)), cloneRecipe(target.recipe)],
+        };
+        if (s.historyFuture[photoId]?.length) {
+          historyFuture = { ...s.historyFuture, [photoId]: [] };
+        }
+      }
+      lastHistoryPushMs.set(photoId, now);
+
       const photos = s.photos.map((p) => {
         if (p.id !== photoId) return p;
         const updated = { ...p, recipe: updater(p.recipe) };
         schedulePersistMeta(updated);
         return updated;
       });
-      return { photos };
+      return { photos, historyPast, historyFuture };
     }),
 
-  applyPresetToActive: (preset) => {
+  undoActiveRecipe: () => {
+    const state = get();
+    const id = state.activePhotoId;
+    if (!id) return;
+    const past = state.historyPast[id];
+    if (!past || past.length === 0) return;
+    const active = state.photos.find((p) => p.id === id);
+    if (!active) return;
+    const prevRecipe = past[past.length - 1];
+    lastHistoryPushMs.delete(id);
+    set((s) => {
+      const future = s.historyFuture[id] ?? [];
+      const photos = s.photos.map((p) => {
+        if (p.id !== id) return p;
+        const updated = { ...p, recipe: cloneRecipe(prevRecipe) };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return {
+        photos,
+        historyPast: { ...s.historyPast, [id]: past.slice(0, -1) },
+        historyFuture: {
+          ...s.historyFuture,
+          [id]: [...future.slice(-(MAX_HISTORY_STEPS - 1)), cloneRecipe(active.recipe)],
+        },
+      };
+    });
+  },
+
+  redoActiveRecipe: () => {
+    const state = get();
+    const id = state.activePhotoId;
+    if (!id) return;
+    const future = state.historyFuture[id];
+    if (!future || future.length === 0) return;
+    const active = state.photos.find((p) => p.id === id);
+    if (!active) return;
+    const nextRecipe = future[future.length - 1];
+    lastHistoryPushMs.delete(id);
+    set((s) => {
+      const past = s.historyPast[id] ?? [];
+      const photos = s.photos.map((p) => {
+        if (p.id !== id) return p;
+        const updated = { ...p, recipe: cloneRecipe(nextRecipe) };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return {
+        photos,
+        historyPast: {
+          ...s.historyPast,
+          [id]: [...past.slice(-(MAX_HISTORY_STEPS - 1)), cloneRecipe(active.recipe)],
+        },
+        historyFuture: { ...s.historyFuture, [id]: future.slice(0, -1) },
+      };
+    });
+  },
+
+  applyPresetToActive: (preset, amount = 1) => {
     const id = get().activePhotoId;
     if (!id) return;
-    get().updatePhotoRecipe(id, (prev) => applyPresetToRecipe(prev, preset));
-    get().showToast(`Preset: ${preset.name}`, "info");
+    lastHistoryPushMs.delete(id);
+    get().updatePhotoRecipe(id, (prev) => applyPresetToRecipe(prev, preset, amount));
+    get().showToast(
+      amount !== 1 ? `Preset: ${preset.name} (${Math.round(amount * 100)}%)` : `Preset: ${preset.name}`,
+      "info"
+    );
   },
 
   saveCurrentAsPreset: (name, category = "My Presets") => {
@@ -533,30 +634,82 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
   },
 
   copyActiveRecipe: () => {
+    get().copyActiveRecipeWithMask(get().copiedMask);
+  },
+
+  copyActiveRecipeWithMask: (mask) => {
     const state = get();
     const active = state.photos.find((p) => p.id === state.activePhotoId);
     if (!active) return;
-    set({ copiedRecipe: JSON.parse(JSON.stringify(active.recipe)) as EditRecipe });
-    state.showToast(`Copied recipe from ${active.fileName}`, "info");
+    const activeModules = Object.values(mask).filter(Boolean).length;
+    set({
+      copiedRecipe: cloneRecipe(active.recipe),
+      copiedMask: { ...mask },
+    });
+    state.showToast(`Copied ${activeModules} module${activeModules !== 1 ? "s" : ""} from ${active.fileName}`, "info");
   },
 
   pasteRecipeToPhotos: (photoIds) => {
-    const { copiedRecipe } = get();
+    const { copiedRecipe, copiedMask } = get();
     if (!copiedRecipe || photoIds.length === 0) return;
     const idSet = new Set(photoIds);
     set((s) => {
       const photos = s.photos.map((p) => {
         if (!idSet.has(p.id)) return p;
-        const cloned = JSON.parse(JSON.stringify(copiedRecipe)) as EditRecipe;
-        cloned.crop = p.recipe.crop; // Preserve each photo's own crop
-        const updated = { ...p, recipe: cloned };
+        const nextRecipe = applySelectivePaste(p.recipe, copiedRecipe, copiedMask);
+        const updated = { ...p, recipe: nextRecipe };
         schedulePersistMeta(updated);
         return updated;
       });
       return { photos };
     });
-    get().showToast(`Pasted recipe to ${photoIds.length} photo${photoIds.length > 1 ? "s" : ""}`, "success");
+    get().showToast(`Pasted settings to ${photoIds.length} photo${photoIds.length > 1 ? "s" : ""}`, "success");
   },
+
+  savePhotoVersion: (photoId, name) => {
+    const state = get();
+    const photo = state.photos.find((p) => p.id === photoId);
+    const cleanName = (name || "").trim() || `Version ${(photo?.versions?.length ?? 0) + 1}`;
+    if (!photo) return null;
+    const ver: PhotoVersion = {
+      id: `ver_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      createdAt: Date.now(),
+      recipe: cloneRecipe(photo.recipe),
+    };
+    set((s) => {
+      const photos = s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const updated = { ...p, versions: [ver, ...(p.versions ?? [])] };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return { photos };
+    });
+    state.showToast(`Saved version: ${cleanName}`, "success");
+    return ver;
+  },
+
+  applyPhotoVersion: (photoId, versionId) => {
+    const state = get();
+    const photo = state.photos.find((p) => p.id === photoId);
+    const ver = photo?.versions?.find((v) => v.id === versionId);
+    if (!photo || !ver) return;
+    lastHistoryPushMs.delete(photoId);
+    state.updatePhotoRecipe(photoId, () => cloneRecipe(ver.recipe));
+    state.showToast(`Loaded version: ${ver.name}`, "info");
+  },
+
+  deletePhotoVersion: (photoId, versionId) =>
+    set((s) => {
+      const photos = s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        const updated = { ...p, versions: (p.versions ?? []).filter((v) => v.id !== versionId) };
+        schedulePersistMeta(updated);
+        return updated;
+      });
+      return { photos };
+    }),
 
   importXmpPresets: async (files) => {
     const imported: MobilePreset[] = [];
