@@ -1,12 +1,13 @@
-# AMEZI Lumina Studio (`v2.8.2`) & Mobile (`v1.7.0`)
+# AMEZI Lumina Studio (`v2.8.3`) & Mobile (`v1.7.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.2` · Mobile `v1.7.0`)
+## Key Highlights (Desktop `v2.8.3` · Mobile `v1.7.0`)
 
-### Electron Native D3D11 Compositor Fix, Finger-Tracking Browsing & Post-Import 16-bit RAW Pipeline (`v2.8.2`)
+### Self-Healing Thumbnail/Proxy Cache, Native D3D11 Fix & Finger-Tracking Browsing (`v2.8.3`)
+- **Automatic Self-Healing Thumbnail & Proxy Recovery:** `/api/media/{id}/thumb` and `/api/media/{id}/proxy` automatically detect missing, moved, or 0-byte cache files and regenerate them on the fly (~8–15ms/RAW from embedded JPEG) without showing broken image icons.
 - **Rock-Solid Native D3D11 Electron Display Renderer (Zero Black Tile Glitches):**
   - Switched Electron 45's default renderer to **Native D3D11 (Chrome/Edge Default)** by removing legacy ANGLE-OpenGL / partial-rasterization flags (`--use-angle=gl`, `--disable-gpu-rasterization`, `--disable-zero-copy`) that caused black compositor rectangles on Windows 11, with automatic `GPUCache / ShaderCache / DawnGraphiteCache` purge on version upgrade or mode switch — plus selectable `D3D11 Safe (No DirectComposition)` and `Software Compatibility (CPU)` fallbacks in **Settings → General**.
 - **Zero-Lag Finger-Tracking Photo Browsing & Jump-Select (2,000+ Photos):**

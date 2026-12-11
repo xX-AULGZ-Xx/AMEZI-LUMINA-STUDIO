@@ -1085,8 +1085,19 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/media/{vc_id}/thumb")
     def get_thumb(vc_id: str) -> FileResponse:
         item = catalog.get_virtual_copy(vc_id)
+        p = Path(item["thumbPath"])
+        if not p.exists() or p.stat().st_size == 0:
+            alt = catalog.cache_dir / f"{item['fileHash']}_thumb.jpg"
+            if alt.exists() and alt.stat().st_size > 0:
+                p = alt
+            else:
+                src = Path(item["filePath"])
+                if src.exists():
+                    _, p, _, _ = ensure_proxy_and_thumbnail(src, catalog.cache_dir, item["fileHash"])
+                else:
+                    raise HTTPException(status_code=404, detail="Thumbnail cache missing and source file offline")
         return FileResponse(
-            item["thumbPath"],
+            str(p),
             media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=3600"},
         )
@@ -1106,6 +1117,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     pass
             if fast_jpg.exists():
                 p = fast_jpg
+        if not p.exists() or p.stat().st_size == 0:
+            alt = catalog.cache_dir / f"{item['fileHash']}_proxy8.jpg"
+            if alt.exists() and alt.stat().st_size > 0:
+                p = alt
+            else:
+                src = Path(item["filePath"])
+                if src.exists():
+                    p, _, _, _ = ensure_proxy_and_thumbnail(src, catalog.cache_dir, item["fileHash"])
+                else:
+                    raise HTTPException(status_code=404, detail="Proxy cache missing and source file offline")
         media_type = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
         return FileResponse(
             str(p),
