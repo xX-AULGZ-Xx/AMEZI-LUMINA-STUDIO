@@ -1,8 +1,23 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
+import CameraAltRoundedIcon from "@mui/icons-material/CameraAltRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
+import QrCodeScannerRoundedIcon from "@mui/icons-material/QrCodeScannerRounded";
+import {
+  Alert,
+  Box,
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  IconButton,
+  Stack,
+  Typography,
+} from "@mui/material";
 import jsQR from "jsqr";
-import { Camera, Image as ImageIcon, QrCode, X } from "lucide-react";
 
 interface QrScannerModalProps {
   open: boolean;
@@ -71,11 +86,13 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
         await video.play();
         setStatusText("Point camera at the QR code on PC Studio");
 
-        // Try Chromium native BarcodeDetector if present, with jsQR fallback
         let detector: BarcodeDetectorLike | null = null;
         try {
-          const BD = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike })
-            .BarcodeDetector;
+          const BD = (
+            window as unknown as {
+              BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike;
+            }
+          ).BarcodeDetector;
           if (BD) {
             detector = new BD({ formats: ["qr_code"] });
           }
@@ -96,7 +113,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                 return;
               }
             } catch {
-              detector = null; // fall back to jsQR cleanly
+              detector = null;
             }
           }
 
@@ -171,103 +188,107 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
     }
   };
 
-  if (!open) return null;
-
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 1100,
-        background: "rgba(4, 7, 12, 0.96)",
-        display: "flex",
-        flexDirection: "column",
-        paddingTop: "var(--safe-top)",
-        paddingBottom: "var(--safe-bottom)",
-      }}
-    >
-      <header className="mobile-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <QrCode size={17} color="var(--accent)" />
-          <h1>{title}</h1>
-        </div>
-        <button className="btn" style={{ padding: "6px 8px" }} onClick={onClose}>
-          <X size={15} />
-        </button>
-      </header>
-
-      <div
-        style={{
-          flex: 1,
-          minHeight: 0,
-          position: "relative",
+    <Dialog open={open} onClose={onClose} fullWidth maxWidth="xs">
+      <DialogTitle
+        sx={{
           display: "flex",
           alignItems: "center",
-          justifyContent: "center",
-          overflow: "hidden",
-          background: "#000",
+          justifyContent: "space-between",
+          py: 1.25,
+          px: 2,
+          borderBottom: "1px solid",
+          borderColor: "divider",
         }}
       >
-        <video
-          ref={videoRef}
-          playsInline
-          muted
-          style={{ width: "100%", height: "100%", objectFit: "cover" }}
-        />
-        <canvas ref={canvasRef} style={{ display: "none" }} />
+        <Stack direction="row" spacing={1} alignItems="center">
+          <QrCodeScannerRoundedIcon sx={{ color: "primary.main", fontSize: 20 }} />
+          <Typography variant="h6" sx={{ fontSize: 15 }}>
+            {title}
+          </Typography>
+        </Stack>
+        <IconButton onClick={onClose}>
+          <CloseRoundedIcon fontSize="small" />
+        </IconButton>
+      </DialogTitle>
 
-        {/* Viewfinder Reticle */}
-        {!cameraError && (
-          <div
-            style={{
-              position: "absolute",
-              width: "min(68vw, 68vh, 260px)",
-              height: "min(68vw, 68vh, 260px)",
-              border: "2px solid var(--accent)",
-              borderRadius: 16,
-              boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.45)",
-              pointerEvents: "none",
-            }}
+      <DialogContent sx={{ p: 0, bgcolor: "#000", position: "relative" }}>
+        <Box
+          sx={{
+            position: "relative",
+            width: "100%",
+            aspectRatio: "4 / 3",
+            minHeight: 260,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            overflow: "hidden",
+          }}
+        >
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            style={{ width: "100%", height: "100%", objectFit: "cover" }}
           />
-        )}
+          <canvas ref={canvasRef} style={{ display: "none" }} />
 
-        {cameraError && (
-          <div
-            className="card"
-            style={{
-              position: "absolute",
-              maxWidth: 320,
-              margin: 16,
-              alignItems: "center",
-              textAlign: "center",
-            }}
-          >
-            <Camera size={28} color="var(--accent)" />
-            <div style={{ fontSize: 12.5, color: "var(--text-1)", lineHeight: 1.5 }}>{cameraError}</div>
-          </div>
-        )}
-      </div>
+          {!cameraError && (
+            <Box
+              sx={{
+                position: "absolute",
+                width: 210,
+                height: 210,
+                border: "2px solid",
+                borderColor: "primary.main",
+                borderRadius: 3,
+                boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.45)",
+                pointerEvents: "none",
+              }}
+            />
+          )}
 
-      <div
-        style={{
-          padding: "12px 14px",
-          background: "var(--bg-1)",
-          borderTop: "1px solid var(--border)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-          alignItems: "center",
-        }}
-      >
-        <div style={{ fontSize: 12, color: "var(--text-2)" }}>{statusText}</div>
-        <div style={{ display: "flex", gap: 8, width: "100%", maxWidth: 360 }}>
-          <button className="btn" style={{ flex: 1 }} onClick={() => fileInputRef.current?.click()}>
-            <ImageIcon size={14} /> Scan from Image
-          </button>
-          <button className="btn" onClick={onClose}>
-            Cancel
-          </button>
-        </div>
+          {cameraError && (
+            <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", p: 2 }}>
+              <Alert
+                severity="warning"
+                icon={<CameraAltRoundedIcon />}
+                sx={{ maxWidth: 320, borderRadius: 2 }}
+              >
+                {cameraError}
+              </Alert>
+            </Box>
+          )}
+        </Box>
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          sx={{
+            display: "block",
+            textAlign: "center",
+            py: 1,
+            px: 1.5,
+            bgcolor: "background.paper",
+            borderTop: "1px solid",
+            borderColor: "divider",
+          }}
+        >
+          {statusText}
+        </Typography>
+      </DialogContent>
+
+      <DialogActions sx={{ px: 2, py: 1.25, gap: 1 }}>
+        <Button
+          fullWidth
+          variant="outlined"
+          startIcon={<ImageRoundedIcon fontSize="small" />}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          Scan from Image
+        </Button>
+        <Button variant="outlined" onClick={onClose}>
+          Cancel
+        </Button>
         <input
           ref={fileInputRef}
           type="file"
@@ -275,7 +296,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
           style={{ display: "none" }}
           onChange={(e) => void handleImageFile(e.target.files?.[0] ?? null)}
         />
-      </div>
-    </div>
+      </DialogActions>
+    </Dialog>
   );
 };

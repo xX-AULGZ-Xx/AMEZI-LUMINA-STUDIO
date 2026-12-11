@@ -11,6 +11,7 @@ import {
   Save,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
   Zap,
@@ -40,7 +41,7 @@ interface SettingsModalProps {
   onOpenUpdateModal?: () => void;
 }
 
-type SettingsTab = "general" | "performance" | "storage" | "defaults" | "diagnostics";
+type SettingsTab = "general" | "performance" | "ai_models" | "storage" | "defaults" | "diagnostics";
 
 const ACCENT_SWATCHES = [
   { label: "Lumina Sky", hex: "#38bdf8" },
@@ -70,6 +71,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [gpuStatus, setGpuStatus] = useState<Awaited<ReturnType<typeof studioApi.getGpuStatus>> | null>(null);
   const [cacheStats, setCacheStats] = useState<Awaited<ReturnType<typeof studioApi.getCacheStats>> | null>(null);
   const [diag, setDiag] = useState<Awaited<ReturnType<typeof studioApi.getDiagnostics>> | null>(null);
+  const [aiModels, setAiModels] = useState<Awaited<ReturnType<typeof studioApi.listModels>>["models"]>([]);
+  const [modelsDir, setModelsDir] = useState("");
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -80,11 +85,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const { uiScale, setUiScale, resetLayout } = useLayoutStore();
 
   const loadAll = async () => {
-    const [stRes, gpuRes, cacheRes, diagRes, natRes] = await Promise.all([
+    const [stRes, gpuRes, cacheRes, diagRes, modelsRes, natRes] = await Promise.all([
       studioApi.getSystemSettings().catch(() => null),
       studioApi.getGpuStatus().catch(() => null),
       studioApi.getCacheStats().catch(() => null),
       studioApi.getDiagnostics().catch(() => null),
+      studioApi.listModels().catch(() => null),
       isNativeDesktop() ? getNativeDesktopInfo() : Promise.resolve(null),
     ]);
     if (stRes) {
@@ -94,9 +100,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (gpuRes) setGpuStatus(gpuRes);
     if (cacheRes) setCacheStats(cacheRes);
     if (diagRes) setDiag(diagRes);
+    if (modelsRes) {
+      setAiModels(modelsRes.models);
+      setModelsDir(modelsRes.modelsDir);
+    }
     if (natRes) {
       setNativeInfo(natRes);
       if (natRes.gpuMode) setSelectedGpuMode(natRes.gpuMode);
+    }
+  };
+
+  const handleDownloadModel = async (id: string) => {
+    setDownloadingModelId(id);
+    setModelError(null);
+    try {
+      await studioApi.downloadModel(id);
+      const refreshed = await studioApi.listModels().catch(() => null);
+      if (refreshed) {
+        setAiModels(refreshed.models);
+        setModelsDir(refreshed.modelsDir);
+      }
+      setSavedNotice("Model Installed ✓");
+      window.setTimeout(() => setSavedNotice(null), 1800);
+    } catch (err) {
+      setModelError(err instanceof Error ? err.message : "Download failed");
+    } finally {
+      setDownloadingModelId(null);
     }
   };
 
@@ -187,6 +216,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const navItems: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
     { id: "general", label: "General & Studio", icon: <Settings size={14} /> },
     { id: "performance", label: "Performance & GPU", icon: <Cpu size={14} /> },
+    { id: "ai_models", label: "Local AI Models", icon: <Sparkles size={14} /> },
     { id: "storage", label: "Storage & Catalog", icon: <Database size={14} /> },
     { id: "defaults", label: "Import & Export", icon: <SlidersHorizontal size={14} /> },
     { id: "diagnostics", label: "About & Diagnostics", icon: <Activity size={14} /> },
@@ -628,7 +658,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <span>
                             <strong>RAM LRU:</strong> {cacheStats.ramItems}/{cacheStats.ramMaxItems} ({cacheStats.ramMb} MB ·{" "}
                             {cacheStats.hitRatePct}% hit) · <strong>Disk:</strong> {cacheStats.diskFiles} files (
-                            {cacheStats.diskMb} MB)
+                            {cacheStats.diskMb >= 1024
+                              ? `${(cacheStats.diskMb / 1024).toFixed(2)} GB`
+                              : `${cacheStats.diskMb} MB`}
+                            )
                           </span>
                         </div>
                         <div style={{ display: "flex", gap: 6 }}>
@@ -646,6 +679,124 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* TAB 2B: LOCAL AI MODELS (ZERO-CREDIT ONNX) */}
+                {tab === "ai_models" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <div style={{ fontSize: 13, fontWeight: 700 }}>Local AI Models (Zero-Credit ONNX)</div>
+                      {gpuStatus && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            background: gpuStatus.hasCudaRuntime ? "rgba(34,197,94,0.16)" : "rgba(56,189,248,0.14)",
+                            color: gpuStatus.hasCudaRuntime ? "#4ade80" : "var(--accent)",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {gpuStatus.accelerator}
+                        </span>
+                      )}
+                    </div>
+
+                    {modelsDir && (
+                      <div
+                        style={{
+                          padding: "7px 10px",
+                          borderRadius: 6,
+                          background: "var(--bg-0)",
+                          border: "1px solid var(--border)",
+                          fontSize: 11,
+                          color: "var(--text-1)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={modelsDir}
+                      >
+                        <strong>Models Folder:</strong> {modelsDir}
+                      </div>
+                    )}
+
+                    {gpuStatus?.cudaUpgradeRecommended && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "#fde047",
+                          background: "rgba(250, 204, 21, 0.08)",
+                          border: "1px solid rgba(250, 204, 21, 0.28)",
+                          borderRadius: 6,
+                          padding: "7px 10px",
+                        }}
+                      >
+                        NVIDIA GPU detected! Run <code>.\scripts\enable_nvidia_cuda.ps1</code> for native CUDA 12 / cuDNN acceleration.
+                      </div>
+                    )}
+
+                    {modelError && <div style={{ color: "var(--reject)", fontSize: 11.5 }}>{modelError}</div>}
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      {aiModels.map((m) => {
+                        const isDownloading = downloadingModelId === m.id;
+                        return (
+                          <div
+                            key={m.id}
+                            style={{
+                              background: "var(--bg-0)",
+                              border: "1px solid var(--border)",
+                              borderRadius: 7,
+                              padding: "10px 12px",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 12,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 2 }}>
+                                {m.name}{" "}
+                                <span style={{ color: "var(--text-2)", fontWeight: 400 }}>
+                                  ({m.sizeMb < 1 ? `${Math.round(m.sizeMb * 1024)} KB` : `${m.sizeMb} MB`})
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-1)" }}>{m.description}</div>
+                            </div>
+                            {m.installed ? (
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  color: "var(--pick)",
+                                  fontWeight: 600,
+                                  fontSize: 11,
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                <CheckCircle2 size={14} /> Installed
+                              </span>
+                            ) : (
+                              <button
+                                className="btn btn-primary"
+                                style={{ whiteSpace: "nowrap" }}
+                                disabled={downloadingModelId !== null}
+                                onClick={() => void handleDownloadModel(m.id)}
+                              >
+                                <Download size={13} /> {isDownloading ? "Downloading..." : "Download"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                      Downloaded models activate immediately on {gpuStatus?.accelerator || "GPU"} without restarting.
+                    </div>
                   </div>
                 )}
 

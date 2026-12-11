@@ -258,7 +258,7 @@ vec2 transformGeoUv(vec2 uvIn) {
     abs(u_lensScaleVig.x - 100.0) > 0.001
   ) {
     vec2 p = (uv - 0.5) * 2.0;
-    float sc = clamp(u_lensScaleVig.x / 100.0, 0.5, 1.5);
+    float sc = clamp(u_lensScaleVig.x / 100.0, 0.5, 1.8);
     p /= sc;
     float asp = u_lensParams.w / 100.0;
     p.x *= (1.0 + asp * 0.25);
@@ -2111,14 +2111,43 @@ export class WebGLDevelopEngine {
       lt?.horizontal ?? 0,
       lt?.aspect ?? 0
     );
-    gl.uniform2f(u("u_lensScaleVig"), lt?.scale ?? 100, lt?.vignetteFix ?? 0);
     const lpEnabled = Boolean(lt?.profileEnabled);
     const lpDistMult = (lt?.profileDistortion ?? 100) / 100.0;
     const lpVigMult = (lt?.profileVignette ?? 100) / 100.0;
+    const effProfK1 = lpEnabled ? this.lensProfK1 * lpDistMult : 0;
+    const effProfK2 = lpEnabled ? this.lensProfK2 * lpDistMult : 0;
+
+    // Auto-crop/scale to compensate for black edges introduced by Lens Profile radial distortion
+    let lensAutoScale = 1.0;
+    if (lpEnabled && (Math.abs(effProfK1) > 1e-5 || Math.abs(effProfK2) > 1e-5)) {
+      const maxExtent = (sc: number) => {
+        const inv = 1.0 / sc;
+        let m = 0;
+        for (let i = 0; i <= 8; i++) {
+          const y = i / 8.0;
+          const r2 = (1.0 + y * y) * inv * inv;
+          const ext = inv * Math.abs(1.0 + effProfK1 * r2 + effProfK2 * r2 * r2);
+          if (ext > m) m = ext;
+        }
+        return m;
+      };
+      if (maxExtent(1.0) > 1.0) {
+        let lo = 1.0;
+        let hi = 1.6;
+        for (let iter = 0; iter < 16; iter++) {
+          const mid = 0.5 * (lo + hi);
+          if (maxExtent(mid) > 1.0) lo = mid;
+          else hi = mid;
+        }
+        lensAutoScale = Math.min(1.6, hi * 1.003);
+      }
+    }
+
+    gl.uniform2f(u("u_lensScaleVig"), (lt?.scale ?? 100) * lensAutoScale, lt?.vignetteFix ?? 0);
     gl.uniform4f(
       u("u_lensProfParams"),
-      lpEnabled ? this.lensProfK1 * lpDistMult : 0,
-      lpEnabled ? this.lensProfK2 * lpDistMult : 0,
+      effProfK1,
+      effProfK2,
       lpEnabled ? this.lensProfV1 * lpVigMult : 0,
       lpEnabled ? this.lensProfV2 * lpVigMult : 0
     );

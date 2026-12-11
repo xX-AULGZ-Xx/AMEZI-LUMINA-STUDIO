@@ -1,5 +1,25 @@
 import React, { useState } from "react";
-import { Check, Copy, History, Plus, Trash2, X } from "lucide-react";
+import AddRoundedIcon from "@mui/icons-material/AddRounded";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
+import {
+  Box,
+  Button,
+  Checkbox,
+  Drawer,
+  IconButton,
+  List,
+  ListItem,
+  ListItemButton,
+  ListItemIcon,
+  ListItemText,
+  Stack,
+  TextField,
+  Typography,
+} from "@mui/material";
 import { DEFAULT_COPY_SETTINGS_MASK, type CopySettingsMask, type PhotoVersion } from "../types/mobile";
 
 const COPY_MODULES: Array<{ key: keyof CopySettingsMask; label: string }> = [
@@ -21,45 +41,39 @@ export const CopySettingsSheet: React.FC<{
 }> = ({ open, initialMask, onConfirm, onClose }) => {
   const [mask, setMask] = useState<CopySettingsMask>(initialMask);
 
-  if (!open) return null;
-
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 900,
-        background: "rgba(0,0,0,0.68)",
-        display: "flex",
-        alignItems: "flex-end",
-        justifyContent: "center",
+    <Drawer
+      anchor="bottom"
+      open={open}
+      onClose={onClose}
+      PaperProps={{
+        sx: {
+          px: 2,
+          pt: 1,
+          pb: "calc(16px + var(--safe-bottom))",
+        },
       }}
-      onClick={onClose}
     >
-      <div
-        className="card"
-        style={{
-          width: "100%",
-          maxWidth: 460,
-          borderRadius: "16px 16px 0 0",
-          padding: "14px 16px calc(16px + var(--safe-bottom))",
-          gap: 10,
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
-            <Copy size={15} color="var(--accent)" /> Selective Copy Settings
-          </div>
-          <button className="btn btn-ghost" style={{ padding: 4 }} onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
+      <Box sx={{ display: "flex", justifyContent: "center", pb: 1 }}>
+        <Box sx={{ width: 36, height: 4, borderRadius: 999, bgcolor: "divider" }} />
+      </Box>
 
-        <div style={{ display: "flex", gap: 6 }}>
-          <button
-            className="btn"
-            style={{ padding: "4px 10px", fontSize: 11 }}
+      <Stack spacing={1.25}>
+        <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <Stack direction="row" spacing={0.75} alignItems="center">
+            <ContentCopyRoundedIcon sx={{ fontSize: 17, color: "primary.main" }} />
+            <Typography variant="h6" sx={{ fontSize: 14.5 }}>
+              Selective Copy Settings
+            </Typography>
+          </Stack>
+          <IconButton onClick={onClose}>
+            <CloseRoundedIcon fontSize="small" />
+          </IconButton>
+        </Box>
+
+        <Stack direction="row" spacing={0.75}>
+          <Button
+            variant="outlined"
             onClick={() =>
               setMask({
                 light: true,
@@ -74,53 +88,53 @@ export const CopySettingsSheet: React.FC<{
             }
           >
             Select All
-          </button>
-          <button
-            className="btn"
-            style={{ padding: "4px 10px", fontSize: 11 }}
-            onClick={() => setMask({ ...DEFAULT_COPY_SETTINGS_MASK })}
-          >
+          </Button>
+          <Button variant="outlined" onClick={() => setMask({ ...DEFAULT_COPY_SETTINGS_MASK })}>
             Color &amp; Tone Only
-          </button>
-        </div>
+          </Button>
+        </Stack>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "42vh", overflowY: "auto" }}>
+        <List dense disablePadding sx={{ maxHeight: "42vh", overflowY: "auto" }}>
           {COPY_MODULES.map((m) => (
-            <label
-              key={m.key}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                padding: "7px 10px",
-                borderRadius: 8,
-                background: "var(--bg-0)",
-                border: "1px solid var(--border)",
-                fontSize: 12.5,
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={mask[m.key]}
-                onChange={(e) => setMask((prev) => ({ ...prev, [m.key]: e.target.checked }))}
-              />
-              <span>{m.label}</span>
-            </label>
+            <ListItem key={m.key} disablePadding sx={{ mb: 0.5 }}>
+              <ListItemButton
+                dense
+                onClick={() => setMask((prev) => ({ ...prev, [m.key]: !prev[m.key] }))}
+                sx={{
+                  borderRadius: 2,
+                  bgcolor: "background.default",
+                  border: "1px solid",
+                  borderColor: "divider",
+                  py: 0.4,
+                }}
+              >
+                <ListItemIcon sx={{ minWidth: 34 }}>
+                  <Checkbox edge="start" size="small" checked={mask[m.key]} tabIndex={-1} disableRipple />
+                </ListItemIcon>
+                <ListItemText
+                  primary={m.label}
+                  primaryTypographyProps={{ fontSize: 12.5, fontWeight: 500 }}
+                />
+              </ListItemButton>
+            </ListItem>
           ))}
-        </div>
+        </List>
 
-        <button
-          className="btn btn-primary"
-          style={{ width: "100%", padding: "10px 12px" }}
+        <Button
+          fullWidth
+          variant="contained"
+          size="medium"
+          startIcon={<CheckRoundedIcon />}
           onClick={() => {
             onConfirm(mask);
             onClose();
           }}
+          sx={{ py: 1 }}
         >
-          <Check size={15} /> Copy Selected Settings
-        </button>
-      </div>
-    </div>
+          Copy Selected Settings
+        </Button>
+      </Stack>
+    </Drawer>
   );
 };
 
@@ -134,114 +148,115 @@ export const VersionsSheet: React.FC<{
 }> = ({ open, versions, onSaveVersion, onApplyVersion, onDeleteVersion, onClose }) => {
   const [name, setName] = useState("");
 
-  if (!open) return null;
-
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 900,
-        background: "rgba(0,0,0,0.68)",
-        display: "flex",
-        alignItems: "flex-end",
-        justifyContent: "center",
+    <Drawer
+      anchor="bottom"
+      open={open}
+      onClose={onClose}
+      PaperProps={{
+        sx: {
+          px: 2,
+          pt: 1,
+          pb: "calc(16px + var(--safe-bottom))",
+        },
       }}
-      onClick={onClose}
     >
-      <div
-        className="card"
-        style={{
-          width: "100%",
-          maxWidth: 460,
-          borderRadius: "16px 16px 0 0",
-          padding: "14px 16px calc(16px + var(--safe-bottom))",
-          gap: 10,
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
-            <History size={15} color="var(--accent)" /> Photo Versions ({versions.length})
-          </div>
-          <button className="btn btn-ghost" style={{ padding: 4 }} onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
+      <Box sx={{ display: "flex", justifyContent: "center", pb: 1 }}>
+        <Box sx={{ width: 36, height: 4, borderRadius: 999, bgcolor: "divider" }} />
+      </Box>
 
-        <div style={{ display: "flex", gap: 6 }}>
-          <input
-            className="input"
+      <Stack spacing={1.25}>
+        <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <Stack direction="row" spacing={0.75} alignItems="center">
+            <HistoryRoundedIcon sx={{ fontSize: 18, color: "primary.main" }} />
+            <Typography variant="h6" sx={{ fontSize: 14.5 }}>
+              Photo Versions ({versions.length})
+            </Typography>
+          </Stack>
+          <IconButton onClick={onClose}>
+            <CloseRoundedIcon fontSize="small" />
+          </IconButton>
+        </Box>
+
+        <Stack direction="row" spacing={0.75}>
+          <TextField
+            fullWidth
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="Version name (e.g. Warm Film, B&W)..."
           />
-          <button
-            className="btn btn-primary"
-            style={{ flexShrink: 0 }}
+          <Button
+            variant="contained"
+            startIcon={<AddRoundedIcon />}
+            sx={{ flexShrink: 0, px: 1.75 }}
             onClick={() => {
               onSaveVersion(name);
               setName("");
             }}
           >
-            <Plus size={14} /> Save
-          </button>
-        </div>
+            Save
+          </Button>
+        </Stack>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "38vh", overflowY: "auto" }}>
+        <List dense disablePadding sx={{ maxHeight: "38vh", overflowY: "auto" }}>
           {versions.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--text-2)", textAlign: "center", padding: "14px 0" }}>
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ display: "block", textAlign: "center", py: 2 }}
+            >
               No saved versions yet. Save the current look to compare multiple grades non-destructively.
-            </div>
+            </Typography>
           ) : (
             versions.map((v) => (
-              <div
+              <ListItem
                 key={v.id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  background: "var(--bg-0)",
-                  border: "1px solid var(--border)",
-                  gap: 8,
+                disablePadding
+                sx={{
+                  mb: 0.75,
+                  borderRadius: 2,
+                  bgcolor: "background.default",
+                  border: "1px solid",
+                  borderColor: "divider",
+                  pr: 0.75,
                 }}
+                secondaryAction={
+                  <Stack direction="row" spacing={0.5} alignItems="center">
+                    <Button
+                      variant="outlined"
+                      sx={{ px: 1, py: 0.3, fontSize: 11 }}
+                      onClick={() => {
+                        onApplyVersion(v.id);
+                        onClose();
+                      }}
+                    >
+                      Load
+                    </Button>
+                    <IconButton size="small" color="error" onClick={() => onDeleteVersion(v.id)}>
+                      <DeleteOutlineRoundedIcon fontSize="small" />
+                    </IconButton>
+                  </Stack>
+                }
               >
-                <div
-                  style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+                <ListItemButton
                   onClick={() => {
                     onApplyVersion(v.id);
                     onClose();
                   }}
+                  sx={{ borderRadius: 2, pr: 11 }}
                 >
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{v.name}</div>
-                  <div style={{ fontSize: 10, color: "var(--text-2)" }}>
-                    {new Date(v.createdAt).toLocaleString()}
-                  </div>
-                </div>
-                <button
-                  className="btn"
-                  style={{ padding: "4px 8px", fontSize: 11 }}
-                  onClick={() => {
-                    onApplyVersion(v.id);
-                    onClose();
-                  }}
-                >
-                  Load
-                </button>
-                <button
-                  className="btn"
-                  style={{ padding: "4px 6px", color: "var(--danger)" }}
-                  onClick={() => onDeleteVersion(v.id)}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
+                  <ListItemText
+                    primary={v.name}
+                    secondary={new Date(v.createdAt).toLocaleString()}
+                    primaryTypographyProps={{ fontSize: 12.5, fontWeight: 600 }}
+                    secondaryTypographyProps={{ fontSize: 10 }}
+                  />
+                </ListItemButton>
+              </ListItem>
             ))
           )}
-        </div>
-      </div>
-    </div>
+        </List>
+      </Stack>
+    </Drawer>
   );
 };

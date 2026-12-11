@@ -1,9 +1,34 @@
 import React, { useRef, useState } from "react";
-import { Download, FolderOpen, Image as ImageIcon, Type, X } from "lucide-react";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
+import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
+import TitleRoundedIcon from "@mui/icons-material/TitleRounded";
+import {
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Checkbox,
+  Drawer,
+  FormControl,
+  FormControlLabel,
+  IconButton,
+  InputLabel,
+  LinearProgress,
+  MenuItem,
+  Select,
+  Stack,
+  TextField,
+  ToggleButton,
+  ToggleButtonGroup,
+  Typography,
+} from "@mui/material";
 import { ExportFolder } from "../plugins/exportFolder";
 import { renderRecipeToJpegBlob, saveExportedBlob } from "../services/exportService";
 import { useMobileStore } from "../stores/mobileStore";
 import type { ExportFormat, MobilePhoto, WatermarkPosition } from "../types/mobile";
+import { StudioSlider } from "./StudioSlider";
 import { WatermarkPreviewCanvas } from "./WatermarkPreviewCanvas";
 
 interface ExportModalProps {
@@ -30,9 +55,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
   const { exportSettings, updateExportSettings, showToast } = useMobileStore();
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
+  const [progressPct, setProgressPct] = useState(0);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
-
-  if (!open || photos.length === 0) return null;
 
   const wm = exportSettings.watermark;
 
@@ -69,12 +93,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
   };
 
   const handleExport = async () => {
+    if (photos.length === 0) return;
     setBusy(true);
+    setProgressPct(0);
     let okCount = 0;
     try {
       for (let i = 0; i < photos.length; i++) {
         const p = photos[i];
         setProgress(`Exporting ${i + 1}/${photos.length}...`);
+        setProgressPct(Math.round(((i + 0.5) / photos.length) * 100));
         const blob = await renderRecipeToJpegBlob(
           p.previewUrl,
           p.recipe,
@@ -89,6 +116,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
         );
         await saveExportedBlob(blob, p.fileName, exportSettings);
         okCount++;
+        setProgressPct(Math.round(((i + 1) / photos.length) * 100));
       }
       const destLabel =
         exportSettings.locationMode === "saf" && exportSettings.safDisplayName
@@ -101,317 +129,333 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
     } finally {
       setBusy(false);
       setProgress("");
+      setProgressPct(0);
     }
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 1000,
-        background: "rgba(0,0,0,0.72)",
-        display: "flex",
-        flexDirection: "column",
-        justifyContent: "flex-end",
-      }}
-      onClick={onClose}
-    >
-      <div
-        style={{
-          background: "var(--bg-1)",
-          borderTop: "1px solid var(--border)",
-          borderRadius: "16px 16px 0 0",
-          maxHeight: "86vh",
+    <Drawer
+      anchor="bottom"
+      open={open && photos.length > 0}
+      onClose={busy ? undefined : onClose}
+      PaperProps={{
+        sx: {
+          maxHeight: "88vh",
           display: "flex",
           flexDirection: "column",
-          paddingBottom: "var(--safe-bottom)",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "12px 14px",
-            borderBottom: "1px solid var(--border)",
-          }}
-        >
-          <div>
-            <div style={{ fontSize: 14.5, fontWeight: 700 }}>
-              Export {photos.length} Photo{photos.length > 1 ? "s" : ""}
-            </div>
-            <div style={{ fontSize: 11, color: "var(--text-2)" }}>
-              Auto-saved Size · Format · Watermark · Location
-            </div>
-          </div>
-          <button className="btn-ghost" onClick={onClose}>
-            <X size={18} />
-          </button>
-        </div>
+          pb: "var(--safe-bottom)",
+        },
+      }}
+    >
+      {/* Drag Handle Pill */}
+      <Box sx={{ display: "flex", justifyContent: "center", pt: 1, pb: 0.25 }}>
+        <Box sx={{ width: 36, height: 4, borderRadius: 999, bgcolor: "divider" }} />
+      </Box>
 
-        <div className="scroll-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {/* 1. Size Export & Format */}
-          <div className="card">
-            <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-              Size &amp; Format
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {SIZE_PRESETS.map((s) => (
-                <button
-                  key={s.value}
-                  className={`btn ${exportSettings.maxEdge === s.value ? "btn-primary" : ""}`}
-                  style={{ padding: "5px 10px", fontSize: 11.5 }}
-                  onClick={() => updateExportSettings({ maxEdge: s.value })}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <label style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 3 }}>
-                Custom Long Edge (px, 0 = Full)
-                <input
-                  className="input"
+      {/* Header */}
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          px: 2,
+          py: 1,
+          borderBottom: "1px solid",
+          borderColor: "divider",
+        }}
+      >
+        <Box>
+          <Typography variant="h6" sx={{ fontSize: 15 }}>
+            Export {photos.length} Photo{photos.length > 1 ? "s" : ""}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            Auto-saved Size · Format · Watermark · Location
+          </Typography>
+        </Box>
+        <IconButton onClick={onClose} disabled={busy}>
+          <CloseRoundedIcon fontSize="small" />
+        </IconButton>
+      </Box>
+
+      <Box className="scroll-body" sx={{ display: "flex", flexDirection: "column", gap: 1.5, p: 1.5 }}>
+        {/* 1. Size & Format */}
+        <Card>
+          <CardContent>
+            <Stack spacing={1.25}>
+              <Typography variant="overline" color="text.secondary">
+                Size &amp; Format
+              </Typography>
+              <Box sx={{ display: "flex", gap: 0.75, flexWrap: "wrap" }}>
+                {SIZE_PRESETS.map((s) => (
+                  <Button
+                    key={s.value}
+                    variant={exportSettings.maxEdge === s.value ? "contained" : "outlined"}
+                    onClick={() => updateExportSettings({ maxEdge: s.value })}
+                    sx={{ px: 1.25, py: 0.4, fontSize: 11.5 }}
+                  >
+                    {s.label}
+                  </Button>
+                ))}
+              </Box>
+              <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1 }}>
+                <TextField
+                  label="Custom Long Edge (0 = Full)"
                   type="number"
-                  min={0}
-                  max={8192}
+                  inputProps={{ min: 0, max: 8192 }}
                   value={exportSettings.maxEdge}
-                  onChange={(e) => updateExportSettings({ maxEdge: Math.max(0, Number(e.target.value) || 0) })}
+                  onChange={(e) =>
+                    updateExportSettings({ maxEdge: Math.max(0, Number(e.target.value) || 0) })
+                  }
                 />
-              </label>
-              <label style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 3 }}>
-                Format
-                <select
-                  className="select"
-                  value={exportSettings.format}
-                  onChange={(e) => updateExportSettings({ format: e.target.value as ExportFormat })}
-                >
-                  <option value="jpeg">JPEG (.jpg)</option>
-                  <option value="webp">WebP (.webp)</option>
-                  <option value="png">PNG Lossless (.png)</option>
-                </select>
-              </label>
-            </div>
-            {exportSettings.format !== "png" && (
-              <div className="slider-row">
-                <div className="slider-header">
-                  <span>Quality</span>
-                  <strong>{exportSettings.quality}%</strong>
-                </div>
-                <input
-                  type="range"
-                  className="studio-slider"
+                <FormControl size="small" fullWidth>
+                  <InputLabel>Format</InputLabel>
+                  <Select
+                    label="Format"
+                    value={exportSettings.format}
+                    onChange={(e) => updateExportSettings({ format: e.target.value as ExportFormat })}
+                  >
+                    <MenuItem value="jpeg">JPEG (.jpg)</MenuItem>
+                    <MenuItem value="webp">WebP (.webp)</MenuItem>
+                    <MenuItem value="png">PNG Lossless (.png)</MenuItem>
+                  </Select>
+                </FormControl>
+              </Box>
+              {exportSettings.format !== "png" && (
+                <StudioSlider
+                  label="Quality"
+                  value={exportSettings.quality}
                   min={60}
                   max={100}
                   step={1}
-                  value={exportSettings.quality}
-                  onChange={(e) => updateExportSettings({ quality: Number(e.target.value) })}
+                  defaultValue={92}
+                  formatValue={(v) => `${Math.round(v)}%`}
+                  onChange={(v) => updateExportSettings({ quality: v })}
                 />
-              </div>
-            )}
-          </div>
+              )}
+            </Stack>
+          </CardContent>
+        </Card>
 
-          {/* 2. Select Location */}
-          <div className="card">
-            <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-              Select Location
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
-              {(["pictures", "dcim", "download"] as const).map((loc) => (
-                <button
-                  key={loc}
-                  className={`btn ${exportSettings.locationMode === loc ? "btn-primary" : ""}`}
-                  style={{ padding: "6px 4px", fontSize: 11.5, textTransform: "capitalize" }}
-                  onClick={() => updateExportSettings({ locationMode: loc })}
-                >
-                  {loc}
-                </button>
-              ))}
-            </div>
-            <button
-              className={`btn ${exportSettings.locationMode === "saf" ? "btn-primary" : ""}`}
-              onClick={() => void handlePickSafFolder()}
-            >
-              <FolderOpen size={14} />
-              {exportSettings.locationMode === "saf" && exportSettings.safDisplayName
-                ? `Custom Folder: ${exportSettings.safDisplayName}`
-                : "Browse Any Folder / SD Card (Android SAF)"}
-            </button>
-            <label style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 3 }}>
-              Subfolder Name (Optional, e.g. Wedding_Dec05)
-              <input
-                className="input"
+        {/* 2. Select Location */}
+        <Card>
+          <CardContent>
+            <Stack spacing={1.25}>
+              <Typography variant="overline" color="text.secondary">
+                Select Location
+              </Typography>
+              <ToggleButtonGroup
+                exclusive
+                fullWidth
+                value={exportSettings.locationMode !== "saf" ? exportSettings.locationMode : null}
+                onChange={(_, val) => {
+                  if (val) updateExportSettings({ locationMode: val });
+                }}
+              >
+                <ToggleButton value="pictures">Pictures</ToggleButton>
+                <ToggleButton value="dcim">DCIM</ToggleButton>
+                <ToggleButton value="download">Download</ToggleButton>
+              </ToggleButtonGroup>
+              <Button
+                fullWidth
+                variant={exportSettings.locationMode === "saf" ? "contained" : "outlined"}
+                startIcon={<FolderOpenRoundedIcon fontSize="small" />}
+                onClick={() => void handlePickSafFolder()}
+              >
+                {exportSettings.locationMode === "saf" && exportSettings.safDisplayName
+                  ? `Custom Folder: ${exportSettings.safDisplayName}`
+                  : "Browse Any Folder / SD Card (Android SAF)"}
+              </Button>
+              <TextField
+                label="Subfolder Name (Optional)"
                 placeholder="Leave blank for root folder"
                 value={exportSettings.subfolder}
                 onChange={(e) => updateExportSettings({ subfolder: e.target.value })}
+                fullWidth
               />
-            </label>
-          </div>
+            </Stack>
+          </CardContent>
+        </Card>
 
-          {/* 3. Watermark */}
-          <div className="card">
-            <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-              Watermark
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
-              <button
-                className={`btn ${wm.mode === "off" ? "btn-primary" : ""}`}
-                style={{ padding: "6px 4px", fontSize: 11.5 }}
-                onClick={() => updateExportSettings({ watermark: { ...wm, mode: "off" } })}
+        {/* 3. Watermark */}
+        <Card>
+          <CardContent>
+            <Stack spacing={1.25}>
+              <Typography variant="overline" color="text.secondary">
+                Watermark
+              </Typography>
+              <ToggleButtonGroup
+                exclusive
+                fullWidth
+                value={wm.mode}
+                onChange={(_, val) => {
+                  if (val) updateExportSettings({ watermark: { ...wm, mode: val } });
+                }}
               >
-                Off
-              </button>
-              <button
-                className={`btn ${wm.mode === "text" ? "btn-primary" : ""}`}
-                style={{ padding: "6px 4px", fontSize: 11.5 }}
-                onClick={() => updateExportSettings({ watermark: { ...wm, mode: "text" } })}
-              >
-                <Type size={13} /> Text
-              </button>
-              <button
-                className={`btn ${wm.mode === "logo" ? "btn-primary" : ""}`}
-                style={{ padding: "6px 4px", fontSize: 11.5 }}
-                onClick={() => updateExportSettings({ watermark: { ...wm, mode: "logo" } })}
-              >
-                <ImageIcon size={13} /> PNG Logo
-              </button>
-            </div>
+                <ToggleButton value="off">Off</ToggleButton>
+                <ToggleButton value="text" sx={{ gap: 0.5 }}>
+                  <TitleRoundedIcon sx={{ fontSize: 15 }} /> Text
+                </ToggleButton>
+                <ToggleButton value="logo" sx={{ gap: 0.5 }}>
+                  <ImageRoundedIcon sx={{ fontSize: 15 }} /> PNG Logo
+                </ToggleButton>
+              </ToggleButtonGroup>
 
-            {wm.mode === "text" && (
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  className="input"
-                  style={{ flex: 1 }}
-                  placeholder="© Your Studio Name"
-                  value={wm.text}
-                  onChange={(e) => updateExportSettings({ watermark: { ...wm, text: e.target.value } })}
-                />
-                <input
-                  type="color"
-                  value={wm.textColor || "#ffffff"}
-                  onChange={(e) => updateExportSettings({ watermark: { ...wm, textColor: e.target.value } })}
-                  style={{ width: 42, height: 38, borderRadius: 8, border: "1px solid var(--border)", background: "transparent" }}
-                />
-              </div>
-            )}
-
-            {wm.mode === "logo" && (
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <button className="btn" style={{ flex: 1 }} onClick={() => logoInputRef.current?.click()}>
-                  <ImageIcon size={14} /> {wm.logoDataUrl ? "Change PNG Logo" : "Pick Transparent PNG Logo"}
-                </button>
-                {wm.logoDataUrl && (
-                  <img
-                    src={wm.logoDataUrl}
-                    alt="Logo preview"
-                    style={{ width: 44, height: 36, objectFit: "contain", background: "#1e2633", borderRadius: 6, padding: 3 }}
+              {wm.mode === "text" && (
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <TextField
+                    fullWidth
+                    placeholder="© Your Studio Name"
+                    value={wm.text}
+                    onChange={(e) =>
+                      updateExportSettings({ watermark: { ...wm, text: e.target.value } })
+                    }
                   />
-                )}
-                <input
-                  ref={logoInputRef}
-                  type="file"
-                  accept="image/png,image/webp"
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    void handlePickLogo(e.target.files?.[0] ?? null);
-                    e.target.value = "";
-                  }}
-                />
-              </div>
-            )}
-
-            {wm.mode !== "off" && (
-              <>
-                <WatermarkPreviewCanvas previewUrl={photos[0]?.previewUrl} watermark={wm} maxHeight={180} />
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <div style={{ fontSize: 11, color: "var(--text-1)", width: 70 }}>Position</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 28px)", gap: 4 }}>
-                    {POS_GRID.map((pos) => (
-                      <button
-                        key={pos}
-                        className={`btn ${wm.position === pos ? "btn-primary" : ""}`}
-                        style={{ width: 28, height: 24, padding: 0, fontSize: 10 }}
-                        onClick={() => updateExportSettings({ watermark: { ...wm, position: pos } })}
-                        title={pos}
-                      >
-                        •
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>Size</span>
-                    <strong>{wm.sizePct}%</strong>
-                  </div>
                   <input
-                    type="range"
-                    className="studio-slider"
+                    type="color"
+                    value={wm.textColor || "#ffffff"}
+                    onChange={(e) =>
+                      updateExportSettings({ watermark: { ...wm, textColor: e.target.value } })
+                    }
+                    style={{
+                      width: 40,
+                      height: 36,
+                      borderRadius: 8,
+                      border: "1px solid var(--border)",
+                      background: "transparent",
+                      cursor: "pointer",
+                      flexShrink: 0,
+                    }}
+                  />
+                </Stack>
+              )}
+
+              {wm.mode === "logo" && (
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <Button
+                    variant="outlined"
+                    fullWidth
+                    startIcon={<ImageRoundedIcon fontSize="small" />}
+                    onClick={() => logoInputRef.current?.click()}
+                  >
+                    {wm.logoDataUrl ? "Change PNG Logo" : "Pick Transparent PNG Logo"}
+                  </Button>
+                  {wm.logoDataUrl && (
+                    <img
+                      src={wm.logoDataUrl}
+                      alt="Logo preview"
+                      style={{
+                        width: 44,
+                        height: 36,
+                        objectFit: "contain",
+                        background: "#1e2633",
+                        borderRadius: 6,
+                        padding: 3,
+                      }}
+                    />
+                  )}
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept="image/png,image/webp"
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      void handlePickLogo(e.target.files?.[0] ?? null);
+                      e.target.value = "";
+                    }}
+                  />
+                </Stack>
+              )}
+
+              {wm.mode !== "off" && (
+                <>
+                  <WatermarkPreviewCanvas previewUrl={photos[0]?.previewUrl} watermark={wm} maxHeight={170} />
+                  <Stack direction="row" spacing={1.5} alignItems="center">
+                    <Typography variant="caption" color="text.secondary" sx={{ width: 64 }}>
+                      Position
+                    </Typography>
+                    <Box sx={{ display: "grid", gridTemplateColumns: "repeat(3, 30px)", gap: 0.5 }}>
+                      {POS_GRID.map((pos) => (
+                        <Button
+                          key={pos}
+                          variant={wm.position === pos ? "contained" : "outlined"}
+                          onClick={() => updateExportSettings({ watermark: { ...wm, position: pos } })}
+                          title={pos}
+                          sx={{ minWidth: 30, width: 30, height: 24, p: 0, fontSize: 12 }}
+                        >
+                          •
+                        </Button>
+                      ))}
+                    </Box>
+                  </Stack>
+
+                  <StudioSlider
+                    label="Size"
+                    value={wm.sizePct}
                     min={wm.mode === "logo" ? 5 : 2}
                     max={wm.mode === "logo" ? 45 : 14}
                     step={1}
-                    value={wm.sizePct}
-                    onChange={(e) => updateExportSettings({ watermark: { ...wm, sizePct: Number(e.target.value) } })}
+                    defaultValue={wm.mode === "logo" ? 18 : 4}
+                    formatValue={(v) => `${Math.round(v)}%`}
+                    onChange={(v) => updateExportSettings({ watermark: { ...wm, sizePct: v } })}
                   />
-                </div>
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>Opacity</span>
-                    <strong>{wm.opacity}%</strong>
-                  </div>
-                  <input
-                    type="range"
-                    className="studio-slider"
+                  <StudioSlider
+                    label="Opacity"
+                    value={wm.opacity}
                     min={10}
                     max={100}
                     step={5}
-                    value={wm.opacity}
-                    onChange={(e) => updateExportSettings({ watermark: { ...wm, opacity: Number(e.target.value) } })}
+                    defaultValue={80}
+                    formatValue={(v) => `${Math.round(v)}%`}
+                    onChange={(v) => updateExportSettings({ watermark: { ...wm, opacity: v } })}
                   />
-                </div>
-                <div className="slider-row">
-                  <div className="slider-header">
-                    <span>Margin</span>
-                    <strong>{wm.marginPct}%</strong>
-                  </div>
-                  <input
-                    type="range"
-                    className="studio-slider"
+                  <StudioSlider
+                    label="Margin"
+                    value={wm.marginPct}
                     min={0}
                     max={12}
                     step={1}
-                    value={wm.marginPct}
-                    onChange={(e) => updateExportSettings({ watermark: { ...wm, marginPct: Number(e.target.value) } })}
+                    defaultValue={3}
+                    formatValue={(v) => `${Math.round(v)}%`}
+                    onChange={(v) => updateExportSettings({ watermark: { ...wm, marginPct: v } })}
                   />
-                </div>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={wm.applyOnImmich}
-                    onChange={(e) => updateExportSettings({ watermark: { ...wm, applyOnImmich: e.target.checked } })}
+                  <FormControlLabel
+                    control={
+                      <Checkbox
+                        size="small"
+                        checked={wm.applyOnImmich}
+                        onChange={(e) =>
+                          updateExportSettings({ watermark: { ...wm, applyOnImmich: e.target.checked } })
+                        }
+                      />
+                    }
+                    label={
+                      <Typography variant="caption" color="text.secondary">
+                        Also apply Watermark &amp; Resize on Immich Upload
+                      </Typography>
+                    }
                   />
-                  <span>Also apply Watermark &amp; Resize on Immich Upload</span>
-                </label>
-              </>
-            )}
-          </div>
-        </div>
+                </>
+              )}
+            </Stack>
+          </CardContent>
+        </Card>
+      </Box>
 
-        <div style={{ padding: "10px 14px", borderTop: "1px solid var(--border)" }}>
-          <button
-            className="btn btn-primary"
-            style={{ width: "100%", padding: "11px 14px", fontSize: 13.5 }}
-            disabled={busy}
-            onClick={() => void handleExport()}
-          >
-            <Download size={16} />
-            {busy ? progress || "Exporting..." : `Export ${photos.length} Photo${photos.length > 1 ? "s" : ""}`}
-          </button>
-        </div>
-      </div>
-    </div>
+      {/* Sticky Footer CTA */}
+      <Box sx={{ px: 2, py: 1.25, borderTop: "1px solid", borderColor: "divider" }}>
+        {busy && <LinearProgress variant="determinate" value={progressPct} sx={{ mb: 1, borderRadius: 1 }} />}
+        <Button
+          fullWidth
+          variant="contained"
+          size="medium"
+          startIcon={<DownloadRoundedIcon />}
+          disabled={busy}
+          onClick={() => void handleExport()}
+          sx={{ py: 1.1, fontSize: 13.5 }}
+        >
+          {busy ? progress || "Exporting..." : `Export ${photos.length} Photo${photos.length > 1 ? "s" : ""}`}
+        </Button>
+      </Box>
+    </Drawer>
   );
 };

@@ -1,7 +1,7 @@
 {
   "name": "amezi-lumina-mobile",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
@@ -19,9 +19,12 @@
     "@capacitor/haptics": "^6.0.2",
     "@capacitor/preferences": "^6.0.3",
     "@capacitor/status-bar": "^6.0.2",
+    "@emotion/react": "^11.14.0",
+    "@emotion/styled": "^11.14.1",
+    "@mui/icons-material": "^6.5.0",
+    "@mui/material": "^6.5.0",
     "@types/qrcode": "^1.5.6",
     "jsqr": "^1.4.0",
-    "lucide-react": "^0.460.0",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

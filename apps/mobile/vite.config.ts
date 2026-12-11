@@ -19,5 +19,14 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "vendor-react": ["react", "react-dom"],
+          "vendor-mui": ["@mui/material", "@emotion/react", "@emotion/styled"],
+          "vendor-mui-icons": ["@mui/icons-material"],
+        },
+      },
+    },
   },
 });

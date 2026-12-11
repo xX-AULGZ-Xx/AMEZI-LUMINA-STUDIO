@@ -73,7 +73,30 @@ class GeometryStage(PipelineStage):
             px = (xx / max(1.0, float(w - 1)) - 0.5) * 2.0
             py = (yy / max(1.0, float(h - 1)) - 0.5) * 2.0
 
-            sc = max(0.5, min(1.5, float(lt.scale) / 100.0))
+            auto_scale = 1.0
+            if abs(prof_k1) > 1e-5 or abs(prof_k2) > 1e-5:
+                def _max_extent(s: float) -> float:
+                    inv = 1.0 / s
+                    m = 0.0
+                    for i in range(9):
+                        yv = i / 8.0
+                        r2_s = (1.0 + yv * yv) * inv * inv
+                        ext = inv * abs(1.0 + prof_k1 * r2_s + prof_k2 * r2_s * r2_s)
+                        if ext > m:
+                            m = ext
+                    return m
+
+                if _max_extent(1.0) > 1.0:
+                    lo, hi = 1.0, 1.6
+                    for _ in range(16):
+                        mid = 0.5 * (lo + hi)
+                        if _max_extent(mid) > 1.0:
+                            lo = mid
+                        else:
+                            hi = mid
+                    auto_scale = min(1.6, hi * 1.003)
+
+            sc = max(0.5, min(1.8, (float(lt.scale) / 100.0) * auto_scale))
             px = px / sc
             py = py / sc
 

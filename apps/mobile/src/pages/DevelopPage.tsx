@@ -1,40 +1,52 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
+import AddRoundedIcon from "@mui/icons-material/AddRounded";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
+import AutoFixHighRoundedIcon from "@mui/icons-material/AutoFixHighRounded";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
+import ColorizeRoundedIcon from "@mui/icons-material/ColorizeRounded";
+import CompareRoundedIcon from "@mui/icons-material/CompareRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import ContentPasteRoundedIcon from "@mui/icons-material/ContentPasteRounded";
+import CropRoundedIcon from "@mui/icons-material/CropRounded";
+import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import DnsRoundedIcon from "@mui/icons-material/DnsRounded";
+import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import FlipRoundedIcon from "@mui/icons-material/FlipRounded";
+import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
+import LensBlurRoundedIcon from "@mui/icons-material/LensBlurRounded";
+import MemoryRoundedIcon from "@mui/icons-material/MemoryRounded";
+import MovieFilterRoundedIcon from "@mui/icons-material/MovieFilterRounded";
+import PaletteRoundedIcon from "@mui/icons-material/PaletteRounded";
+import RedoRoundedIcon from "@mui/icons-material/RedoRounded";
+import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
+import Rotate90DegreesCwRoundedIcon from "@mui/icons-material/Rotate90DegreesCwRounded";
+import ShowChartRoundedIcon from "@mui/icons-material/ShowChartRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
+import UndoRoundedIcon from "@mui/icons-material/UndoRounded";
+import UploadFileRoundedIcon from "@mui/icons-material/UploadFileRounded";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
+import WbSunnyRoundedIcon from "@mui/icons-material/WbSunnyRounded";
 import {
-  Activity,
-  Check,
-  Clipboard,
-  CloudUpload,
-  Columns2,
-  Copy,
-  Cpu,
-  Crop,
-  Disc,
-  Download,
-  Eye,
-  Film,
-  FlipHorizontal2,
-  History,
-  Info,
-  Palette,
-  Pipette,
-  Plus,
-  Redo2,
-  RotateCcw,
-  RotateCw,
-  Server,
-  Sliders,
-  Sparkles,
-  Star,
-  Sun,
-  Trash2,
-  Undo2,
-  Upload,
-  Wand2,
-  X,
-  type LucideIcon,
-} from "lucide-react";
+  AppBar,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Chip,
+  IconButton,
+  Rating,
+  Stack,
+  Tab,
+  Tabs,
+  TextField,
+  Toolbar,
+  Typography,
+} from "@mui/material";
 import {
   defaultMaskAdjustments,
   type BasicSettings,
@@ -49,6 +61,7 @@ import { MobileCropOverlay } from "../components/MobileCropOverlay";
 import { MobileHistogramHud, type HudMode } from "../components/MobileHistogramHud";
 import { MobileMaskOverlay } from "../components/MobileMaskOverlay";
 import { MobileToneCurve } from "../components/MobileToneCurve";
+import { StudioSlider } from "../components/StudioSlider";
 import { decodeBase64Bytes, OnnxAi } from "../plugins/onnxAi";
 import { analyzeImageAutoTone } from "../services/autoToneService";
 import { loadHtmlImage, saveXmpPresetFile } from "../services/exportService";
@@ -321,15 +334,19 @@ export const DevelopPage: React.FC = () => {
 
   if (!photo) {
     return (
-      <div className="scroll-body" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <div className="card" style={{ alignItems: "center", textAlign: "center", padding: 24 }}>
-          <Sliders size={32} color="var(--accent)" />
-          <div style={{ fontWeight: 700 }}>No Photo Selected</div>
-          <button className="btn btn-primary" onClick={() => setActiveTab("library")}>
-            Go to Library
-          </button>
-        </div>
-      </div>
+      <Box className="scroll-body" sx={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <Card sx={{ maxWidth: 280, width: "100%" }}>
+          <CardContent sx={{ textAlign: "center", py: 3 }}>
+            <TuneRoundedIcon sx={{ fontSize: 36, color: "primary.main", mb: 1 }} />
+            <Typography variant="h6" sx={{ mb: 1.5 }}>
+              No Photo Selected
+            </Typography>
+            <Button variant="contained" onClick={() => setActiveTab("library")}>
+              Go to Library
+            </Button>
+          </CardContent>
+        </Card>
+      </Box>
     );
   }
 
@@ -622,203 +639,193 @@ export const DevelopPage: React.FC = () => {
   const activeSliders =
     toolGroup === "light" ? LIGHT_SLIDERS : toolGroup === "color" ? COLOR_SLIDERS : DETAIL_SLIDERS;
 
-  const toolTabs: Array<[ToolGroup, string, LucideIcon]> = [
-    ["presets", "Presets", Sparkles],
-    ["light", "Light", Sun],
-    ["curve", "Curve", Activity],
-    ["color", "Color", Palette],
-    ["hsl", "HSL", Sliders],
-    ["grading", "Grading", Disc],
-    ["detail", "Detail", Sliders],
-    ["crop", "Crop", Crop],
-    ["fx", "FX", Film],
-    ["ai", "Mask/AI", Wand2],
+  const toolTabs: Array<[ToolGroup, string, React.ReactElement]> = [
+    ["presets", "Presets", <AutoAwesomeRoundedIcon sx={{ fontSize: 15 }} />],
+    ["light", "Light", <WbSunnyRoundedIcon sx={{ fontSize: 15 }} />],
+    ["curve", "Curve", <ShowChartRoundedIcon sx={{ fontSize: 15 }} />],
+    ["color", "Color", <PaletteRoundedIcon sx={{ fontSize: 15 }} />],
+    ["hsl", "HSL", <TuneRoundedIcon sx={{ fontSize: 15 }} />],
+    ["grading", "Grading", <LensBlurRoundedIcon sx={{ fontSize: 15 }} />],
+    ["detail", "Detail", <TuneRoundedIcon sx={{ fontSize: 15 }} />],
+    ["crop", "Crop", <CropRoundedIcon sx={{ fontSize: 15 }} />],
+    ["fx", "FX", <MovieFilterRoundedIcon sx={{ fontSize: 15 }} />],
+    ["ai", "Mask/AI", <AutoFixHighRoundedIcon sx={{ fontSize: 15 }} />],
   ];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-      <header className="mobile-header">
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div
-            style={{
-              fontSize: 13,
-              fontWeight: 700,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
-            {photo.fileName}
-          </div>
-          <div style={{ fontSize: 10, color: "var(--text-2)" }}>
-            {photo.exifSummary
-              ? `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${photo.exifSummary}`
-              : `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${rendererTier === "webgl2-pro" ? "WebGL2 16-bit" : rendererTier === "webgl2-mobile" ? "WebGL2 Mobile" : "Canvas 2D"} · ${photo.width}×${photo.height}`}
-          </div>
-        </div>
-        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-          <button
-            className="btn"
-            style={{ padding: "5px 6px" }}
-            disabled={!canUndo}
-            onClick={() => {
-              undoActiveRecipe();
-              triggerLightHaptic();
-            }}
-            title="Undo"
-          >
-            <Undo2 size={13} />
-          </button>
-          <button
-            className="btn"
-            style={{ padding: "5px 6px" }}
-            disabled={!canRedo}
-            onClick={() => {
-              redoActiveRecipe();
-              triggerLightHaptic();
-            }}
-            title="Redo"
-          >
-            <Redo2 size={13} />
-          </button>
-          <button
-            className={`btn ${splitMode ? "btn-primary" : ""}`}
-            style={{ padding: "5px 6px" }}
-            onClick={() => setSplitMode((v) => !v)}
-            title="Split Before/After"
-          >
-            <Columns2 size={13} />
-          </button>
-          <button
-            className="btn"
-            style={{ padding: "5px 6px" }}
-            onClick={() => setVersionsSheetOpen(true)}
-            title="Photo Versions"
-          >
-            <History size={13} />
-          </button>
-          <button
-            className={`btn ${hudMode !== "hidden" ? "btn-primary" : ""}`}
-            style={{ padding: "5px 6px" }}
-            onClick={cycleHudMode}
-            title="Cycle Histogram / EXIF / Hide"
-          >
-            <Info size={13} />
-          </button>
-          <button
-            className={`btn ${showBefore ? "btn-primary" : ""}`}
-            style={{ padding: "5px 6px" }}
-            onPointerDown={() => setShowBefore(true)}
-            onPointerUp={() => setShowBefore(false)}
-            onPointerLeave={() => setShowBefore(false)}
-            title="Hold to view Before"
-          >
-            <Eye size={13} />
-          </button>
-          <button className="btn" style={{ padding: "5px 6px" }} onClick={resetActiveRecipe} title="Reset">
-            <RotateCcw size={13} />
-          </button>
-          {pcHybrid.serverUrl && (
-            <button
-              className="btn"
-              style={{
-                padding: "5px 6px",
-                borderColor: photo.pcSyncStatus === "synced" ? "var(--ok)" : undefined,
-                color: photo.pcSyncStatus === "synced" ? "var(--ok)" : undefined,
+    <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
+      <AppBar position="static">
+        <Toolbar variant="dense" sx={{ gap: 0.75, px: 1 }}>
+          <Box sx={{ minWidth: 0, flex: 1 }}>
+            <Typography variant="subtitle2" noWrap sx={{ fontSize: 12.5, lineHeight: 1.2 }}>
+              {photo.fileName}
+            </Typography>
+            <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block", fontSize: 9.5 }}>
+              {photo.exifSummary
+                ? `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${photo.exifSummary}`
+                : `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${rendererTier === "webgl2-pro" ? "WebGL2 16-bit" : rendererTier === "webgl2-mobile" ? "WebGL2 Mobile" : "Canvas 2D"} · ${photo.width}×${photo.height}`}
+            </Typography>
+          </Box>
+
+          <Stack direction="row" spacing={0.35} alignItems="center" sx={{ flexShrink: 0 }}>
+            <IconButton
+              disabled={!canUndo}
+              onClick={() => {
+                undoActiveRecipe();
+                triggerLightHaptic();
               }}
-              disabled={photo.pcSyncStatus === "uploading"}
-              onClick={() => void sendPhotoToPc(photo.id)}
-              title="Send Photo + EditRecipe to PC Studio"
+              title="Undo"
+              sx={{ p: 0.5 }}
             >
-              <Server size={13} />
-            </button>
-          )}
-          <button
-            className="btn"
-            style={{ padding: "5px 6px" }}
-            disabled={photo.immichStatus === "uploading"}
-            onClick={() => void uploadPhotoToImmich(photo.id)}
-            title="Upload Edited to Immich"
-          >
-            <CloudUpload size={13} />
-          </button>
-          <button
-            className="btn btn-primary"
-            style={{ padding: "5px 8px", fontSize: 11.5 }}
-            onClick={() => setExportModalOpen(true)}
-          >
-            <Download size={13} />
-          </button>
-        </div>
-      </header>
+              <UndoRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              disabled={!canRedo}
+              onClick={() => {
+                redoActiveRecipe();
+                triggerLightHaptic();
+              }}
+              title="Redo"
+              sx={{ p: 0.5 }}
+            >
+              <RedoRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              color={splitMode ? "primary" : "default"}
+              onClick={() => setSplitMode((v) => !v)}
+              title="Split Before/After"
+              sx={{ p: 0.5, bgcolor: splitMode ? "rgba(56,189,248,0.16)" : undefined }}
+            >
+              <CompareRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              onClick={() => setVersionsSheetOpen(true)}
+              title="Photo Versions"
+              sx={{ p: 0.5 }}
+            >
+              <HistoryRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              color={hudMode !== "hidden" ? "primary" : "default"}
+              onClick={cycleHudMode}
+              title="Cycle Histogram / EXIF / Hide"
+              sx={{ p: 0.5, bgcolor: hudMode !== "hidden" ? "rgba(56,189,248,0.16)" : undefined }}
+            >
+              <InfoOutlinedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              color={showBefore ? "primary" : "default"}
+              onPointerDown={() => setShowBefore(true)}
+              onPointerUp={() => setShowBefore(false)}
+              onPointerLeave={() => setShowBefore(false)}
+              title="Hold to view Before"
+              sx={{ p: 0.5, bgcolor: showBefore ? "rgba(56,189,248,0.16)" : undefined }}
+            >
+              <VisibilityRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton onClick={resetActiveRecipe} title="Reset" sx={{ p: 0.5 }}>
+              <RestartAltRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            {pcHybrid.serverUrl && (
+              <IconButton
+                color={photo.pcSyncStatus === "synced" ? "success" : "default"}
+                disabled={photo.pcSyncStatus === "uploading"}
+                onClick={() => void sendPhotoToPc(photo.id)}
+                title="Send Photo + EditRecipe to PC Studio"
+                sx={{ p: 0.5 }}
+              >
+                <DnsRoundedIcon sx={{ fontSize: 17 }} />
+              </IconButton>
+            )}
+            <IconButton
+              disabled={photo.immichStatus === "uploading"}
+              onClick={() => void uploadPhotoToImmich(photo.id)}
+              title="Upload Edited to Immich"
+              sx={{ p: 0.5 }}
+            >
+              <CloudUploadRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              onClick={() => setExportModalOpen(true)}
+              title="Export"
+              sx={{
+                p: 0.6,
+                bgcolor: "primary.dark",
+                color: "#fff",
+                "&:hover": { bgcolor: "primary.main" },
+              }}
+            >
+              <DownloadRoundedIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+          </Stack>
+        </Toolbar>
+      </AppBar>
 
       {/* Quick Culling + Star Rating + Selective Copy/Paste Bar */}
-      <div
-        style={{
+      <Box
+        sx={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: "5px 10px",
-          background: "var(--bg-0)",
-          borderBottom: "1px solid var(--border)",
-          gap: 6,
+          px: 1.25,
+          py: 0.5,
+          bgcolor: "background.default",
+          borderBottom: "1px solid",
+          borderColor: "divider",
+          gap: 0.75,
           overflowX: "auto",
+          flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
-          <button
-            className={`btn ${photo.pickFlag === "pick" ? "btn-primary" : ""}`}
-            style={{ padding: "3px 7px", fontSize: 11 }}
+        <Stack direction="row" spacing={0.5} alignItems="center" sx={{ flexShrink: 0 }}>
+          <IconButton
+            size="small"
             onClick={() => setPhotoFlag(photo.id, photo.pickFlag === "pick" ? "none" : "pick")}
-          >
-            <Check size={12} />
-          </button>
-          <button
-            className="btn"
-            style={{
-              padding: "3px 7px",
-              fontSize: 11,
-              borderColor: photo.pickFlag === "reject" ? "var(--danger)" : undefined,
-              color: photo.pickFlag === "reject" ? "var(--danger)" : undefined,
+            sx={{
+              p: 0.45,
+              border: "1px solid",
+              borderColor: photo.pickFlag === "pick" ? "primary.main" : "divider",
+              bgcolor: photo.pickFlag === "pick" ? "rgba(56,189,248,0.18)" : "background.paper",
+              color: photo.pickFlag === "pick" ? "primary.main" : "text.secondary",
             }}
-            onClick={() => setPhotoFlag(photo.id, photo.pickFlag === "reject" ? "none" : "reject")}
+            title="Pick"
           >
-            <X size={12} />
-          </button>
-          <div style={{ display: "flex", alignItems: "center", gap: 1, marginLeft: 3 }}>
-            {[1, 2, 3, 4, 5].map((star) => {
-              const filled = (photo.rating ?? 0) >= star;
-              return (
-                <button
-                  key={star}
-                  type="button"
-                  onClick={() => {
-                    const next = photo.rating === star ? 0 : star;
-                    setPhotoRating(photo.id, next);
-                    triggerLightHaptic();
-                  }}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    padding: "2px 2px",
-                    cursor: "pointer",
-                    display: "flex",
-                    color: filled ? "#f59e0b" : "var(--text-2)",
-                  }}
-                  title={`Rate ${star} star${star > 1 ? "s" : ""}`}
-                >
-                  <Star size={13} fill={filled ? "#f59e0b" : "none"} />
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+            <CheckRoundedIcon sx={{ fontSize: 14 }} />
+          </IconButton>
+          <IconButton
+            size="small"
+            onClick={() => setPhotoFlag(photo.id, photo.pickFlag === "reject" ? "none" : "reject")}
+            sx={{
+              p: 0.45,
+              border: "1px solid",
+              borderColor: photo.pickFlag === "reject" ? "error.main" : "divider",
+              bgcolor: photo.pickFlag === "reject" ? "rgba(239,68,68,0.16)" : "background.paper",
+              color: photo.pickFlag === "reject" ? "error.main" : "text.secondary",
+            }}
+            title="Reject"
+          >
+            <CloseRoundedIcon sx={{ fontSize: 14 }} />
+          </IconButton>
+          <Rating
+            size="small"
+            value={photo.rating ?? 0}
+            onChange={(_, val) => {
+              setPhotoRating(photo.id, val ?? 0);
+              triggerLightHaptic();
+            }}
+            sx={{ ml: 0.5, "& .MuiRating-iconFilled": { color: "#f59e0b" } }}
+          />
+        </Stack>
+
+        <Stack direction="row" spacing={0.5} alignItems="center" sx={{ flexShrink: 0 }}>
           {photo.isRaw && pcHybrid.serverUrl && (
-            <button
-              className={`btn ${photo.rawSource === "pc_demosaic" ? "btn-primary" : ""}`}
-              style={{ padding: "3px 7px", fontSize: 10.5 }}
+            <Chip
+              icon={<DnsRoundedIcon sx={{ fontSize: 12 }} />}
+              label={pcRawBusy ? "..." : photo.rawSource === "pc_demosaic" ? "16b ✓" : "16b PC"}
+              clickable
               disabled={pcRawBusy}
+              color={photo.rawSource === "pc_demosaic" ? "primary" : "default"}
+              variant={photo.rawSource === "pc_demosaic" ? "filled" : "outlined"}
               onClick={async () => {
                 setPcRawBusy(true);
                 try {
@@ -827,24 +834,28 @@ export const DevelopPage: React.FC = () => {
                   setPcRawBusy(false);
                 }
               }}
-              title="Decode full 16-bit RAW on connected PC Server"
-            >
-              <Server size={11} /> {pcRawBusy ? "..." : photo.rawSource === "pc_demosaic" ? "16b ✓" : "16b PC"}
-            </button>
+              sx={{ height: 24, fontSize: 10.5 }}
+            />
           )}
-          <button className="btn" style={{ padding: "3px 7px", fontSize: 11 }} onClick={() => setCopySheetOpen(true)}>
-            <Copy size={11} /> Copy
-          </button>
-          <button
-            className="btn"
-            style={{ padding: "3px 7px", fontSize: 11 }}
+          <Button
+            variant="outlined"
+            startIcon={<ContentCopyRoundedIcon sx={{ fontSize: 12 }} />}
+            onClick={() => setCopySheetOpen(true)}
+            sx={{ py: 0.25, px: 0.85, fontSize: 11 }}
+          >
+            Copy
+          </Button>
+          <Button
+            variant="outlined"
+            startIcon={<ContentPasteRoundedIcon sx={{ fontSize: 12 }} />}
             disabled={!copiedRecipe}
             onClick={() => pasteRecipeToPhotos([photo.id])}
+            sx={{ py: 0.25, px: 0.85, fontSize: 11 }}
           >
-            <Clipboard size={11} /> Paste
-          </button>
-        </div>
-      </div>
+            Paste
+          </Button>
+        </Stack>
+      </Box>
 
       {/* Split-Screen Responsive Workspace (Stacked in Portrait, Side-by-Side in Landscape) */}
       <div className="develop-workspace">
@@ -1101,589 +1112,563 @@ export const DevelopPage: React.FC = () => {
 
         {/* Horizontally Scrollable Pro Touch Control Deck */}
         <div className="develop-deck">
-        <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
-          {toolTabs.map(([id, label, Icon]) => (
-            <button
-              key={id}
-              className={`btn ${toolGroup === id ? "btn-primary" : ""}`}
-              style={{ padding: "5px 10px", fontSize: 11, flexShrink: 0 }}
-              onClick={() => setToolGroup(id)}
-            >
-              <Icon size={12} /> {label}
-            </button>
-          ))}
-        </div>
+          <Tabs
+            value={toolGroup}
+            onChange={(_, val: ToolGroup) => setToolGroup(val)}
+            variant="scrollable"
+            scrollButtons={false}
+            sx={{
+              minHeight: 34,
+              borderBottom: "1px solid",
+              borderColor: "divider",
+              "& .MuiTab-root": { minHeight: 34, py: 0.4, px: 1, fontSize: 11, gap: 0.5 },
+            }}
+          >
+            {toolTabs.map(([id, label, icon]) => (
+              <Tab key={id} value={id} label={label} icon={icon} iconPosition="start" />
+            ))}
+          </Tabs>
 
-        <div style={{ overflowY: "auto", paddingRight: 2 }}>
-          {toolGroup === "presets" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {savingPresetMode && (
-                <div className="card" style={{ padding: 8, gap: 6 }}>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      className="input"
-                      style={{ flex: 1, padding: "6px 8px", fontSize: 12 }}
-                      placeholder="Preset name (e.g. Warm Wedding)"
-                      value={newPresetName}
-                      onChange={(e) => setNewPresetName(e.target.value)}
-                    />
-                    <input
-                      className="input"
-                      style={{ width: 96, padding: "6px 8px", fontSize: 12 }}
-                      placeholder="Category"
-                      value={newPresetCat}
-                      onChange={(e) => setNewPresetCat(e.target.value)}
-                    />
-                  </div>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      className="btn btn-primary"
-                      style={{ flex: 1, padding: "6px 8px", fontSize: 11.5 }}
-                      disabled={!newPresetName.trim()}
-                      onClick={handleSaveNewPreset}
-                    >
-                      Save Current Adjustments
-                    </button>
-                    <button
-                      className="btn"
-                      style={{ padding: "6px 10px", fontSize: 11.5 }}
-                      onClick={() => setSavingPresetMode(false)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
+          <Box sx={{ overflowY: "auto", pr: 0.5, pt: 0.25 }}>
+            {toolGroup === "presets" ? (
+              <Stack spacing={1}>
+                {savingPresetMode && (
+                  <Card variant="outlined">
+                    <CardContent sx={{ p: 1, "&:last-child": { pb: 1 } }}>
+                      <Stack spacing={0.75}>
+                        <Stack direction="row" spacing={0.75}>
+                          <TextField
+                            fullWidth
+                            placeholder="Preset name (e.g. Warm Wedding)"
+                            value={newPresetName}
+                            onChange={(e) => setNewPresetName(e.target.value)}
+                          />
+                          <TextField
+                            sx={{ width: 100 }}
+                            placeholder="Category"
+                            value={newPresetCat}
+                            onChange={(e) => setNewPresetCat(e.target.value)}
+                          />
+                        </Stack>
+                        <Stack direction="row" spacing={0.75}>
+                          <Button
+                            fullWidth
+                            variant="contained"
+                            disabled={!newPresetName.trim()}
+                            onClick={handleSaveNewPreset}
+                          >
+                            Save Current Adjustments
+                          </Button>
+                          <Button variant="outlined" onClick={() => setSavingPresetMode(false)}>
+                            Cancel
+                          </Button>
+                        </Stack>
+                      </Stack>
+                    </CardContent>
+                  </Card>
+                )}
 
-              {activePresetObj && activePresetObj.id !== "as_shot" && (
-                <div className="slider-row" style={{ padding: "0 2px" }}>
-                  <div
-                    className="slider-header"
-                    onDoubleClick={() => {
-                      setPresetAmount(1);
-                      applyPresetToActive(activePresetObj, 1);
-                    }}
-                  >
-                    <span>Amount — {activePresetObj.name}</span>
-                    <strong>{Math.round(presetAmount * 100)}%</strong>
-                  </div>
-                  <input
-                    type="range"
-                    className="studio-slider"
+                {activePresetObj && activePresetObj.id !== "as_shot" && (
+                  <StudioSlider
+                    label={`Amount — ${activePresetObj.name}`}
+                    value={presetAmount}
                     min={0}
                     max={1.5}
                     step={0.05}
-                    value={presetAmount}
-                    onChange={(e) => {
-                      const amt = Number(e.target.value);
+                    defaultValue={1}
+                    compact
+                    formatValue={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(amt) => {
                       setPresetAmount(amt);
                       applyPresetToActive(activePresetObj, amt);
                     }}
                   />
-                </div>
-              )}
+                )}
 
-              <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 4 }}>
-                <button
-                  className="btn btn-primary"
-                  style={{ flexShrink: 0, flexDirection: "column", padding: "8px 10px", minWidth: 88 }}
-                  onClick={() => setSavingPresetMode((v) => !v)}
-                >
-                  <Plus size={14} />
-                  <span style={{ fontSize: 11 }}>Save Preset</span>
-                </button>
-                <button
-                  className="btn"
-                  style={{ flexShrink: 0, flexDirection: "column", padding: "8px 10px", minWidth: 88 }}
-                  onClick={() => xmpInputRef.current?.click()}
-                >
-                  <Upload size={14} />
-                  <span style={{ fontSize: 11 }}>Import .xmp</span>
-                </button>
-                <input
-                  ref={xmpInputRef}
-                  type="file"
-                  accept=".xmp,application/rdf+xml,text/xml"
-                  multiple
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    if (e.target.files?.length) {
-                      void importXmpPresets(Array.from(e.target.files));
-                      e.target.value = "";
-                    }
-                  }}
-                />
-                {presets.map((preset) => (
-                  <div
-                    key={preset.id}
-                    style={{
-                      position: "relative",
-                      flexShrink: 0,
-                      display: "flex",
-                      flexDirection: "column",
-                      minWidth: 116,
-                      borderRadius: 8,
-                      border: "1px solid var(--border)",
-                      background: "var(--bg-2)",
-                      padding: "7px 10px",
-                      gap: 4,
-                    }}
-                    onClick={() => {
-                      setActivePresetObj(preset);
-                      setPresetAmount(1);
-                      applyPresetToActive(preset, 1);
-                    }}
+                <Box sx={{ display: "flex", gap: 1, overflowX: "auto", pb: 0.5 }}>
+                  <Button
+                    variant="contained"
+                    sx={{ flexShrink: 0, flexDirection: "column", minWidth: 88, py: 0.9, gap: 0.25 }}
+                    onClick={() => setSavingPresetMode((v) => !v)}
                   >
-                    <span style={{ fontSize: 12, fontWeight: 700, paddingRight: preset.source === "user" ? 18 : 0 }}>
-                      {preset.name}
-                    </span>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                      <span style={{ fontSize: 10, color: "var(--text-2)" }}>{preset.category}</span>
-                      {preset.source === "user" && (
-                        <div style={{ display: "flex", gap: 4 }}>
-                          <button
-                            className="btn-ghost"
-                            style={{ padding: "1px 4px", fontSize: 9.5, color: "var(--accent)" }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const xml = serializeRecipeToXmp(preset.name, preset.recipePatch);
-                              void saveXmpPresetFile(xml, preset.name, exportSettings).then((out) =>
-                                showToast(`Exported ${out}`, "success")
-                              );
-                            }}
-                            title="Export .xmp"
-                          >
-                            .xmp
-                          </button>
-                          <button
-                            className="btn-ghost"
-                            style={{ padding: 1, color: "var(--danger)" }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              deleteUserPreset(preset.id);
-                              showToast(`Deleted preset: ${preset.name}`, "info");
-                            }}
-                            title="Delete preset"
-                          >
-                            <Trash2 size={11} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : toolGroup === "curve" ? (
-            <MobileToneCurve
-              curve={photo.recipe.toneCurve}
-              onChange={(nextCurve) =>
-                updatePhotoRecipe(photo.id, (prev) => ({ ...prev, toneCurve: nextCurve }))
-              }
-            />
-          ) : toolGroup === "grading" ? (
-            <MobileColorWheel
-              grading={photo.recipe.colorGrading}
-              onChange={(nextGrading) =>
-                updatePhotoRecipe(photo.id, (prev) => ({ ...prev, colorGrading: nextGrading }))
-              }
-            />
-          ) : toolGroup === "hsl" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 2 }}>
-                {HSL_BANDS.map((b) => (
-                  <button
-                    key={b.key}
-                    className="btn"
-                    style={{
-                      flexShrink: 0,
-                      padding: "5px 9px",
-                      fontSize: 11,
-                      borderColor: hslBand === b.key ? b.hex : "var(--border)",
-                      background: hslBand === b.key ? "rgba(255,255,255,0.08)" : "var(--bg-0)",
-                    }}
-                    onClick={() => setHslBand(b.key)}
+                    <AddRoundedIcon sx={{ fontSize: 16 }} />
+                    <Typography variant="caption" sx={{ fontSize: 10.5, fontWeight: 600 }}>
+                      Save Preset
+                    </Typography>
+                  </Button>
+                  <Button
+                    variant="outlined"
+                    sx={{ flexShrink: 0, flexDirection: "column", minWidth: 88, py: 0.9, gap: 0.25 }}
+                    onClick={() => xmpInputRef.current?.click()}
                   >
-                    <span style={{ width: 9, height: 9, borderRadius: "50%", background: b.hex }} />
-                    {b.label}
-                  </button>
-                ))}
-              </div>
-              {(["hue", "saturation", "luminance"] as const).map((ch) => (
-                <div key={ch} className="slider-row">
-                  <div className="slider-header">
-                    <span style={{ textTransform: "capitalize" }}>{hslBand} {ch}</span>
-                    <strong>{Math.round(photo.recipe.hsl[ch][hslBand])}</strong>
-                  </div>
+                    <UploadFileRoundedIcon sx={{ fontSize: 16 }} />
+                    <Typography variant="caption" sx={{ fontSize: 10.5, fontWeight: 600 }}>
+                      Import .xmp
+                    </Typography>
+                  </Button>
                   <input
-                    type="range"
-                    className="studio-slider"
+                    ref={xmpInputRef}
+                    type="file"
+                    accept=".xmp,application/rdf+xml,text/xml"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={(e) => {
+                      if (e.target.files?.length) {
+                        void importXmpPresets(Array.from(e.target.files));
+                        e.target.value = "";
+                      }
+                    }}
+                  />
+                  {presets.map((preset) => (
+                    <Card
+                      key={preset.id}
+                      onClick={() => {
+                        setActivePresetObj(preset);
+                        setPresetAmount(1);
+                        applyPresetToActive(preset, 1);
+                      }}
+                      sx={{
+                        flexShrink: 0,
+                        minWidth: 118,
+                        px: 1.25,
+                        py: 0.85,
+                        cursor: "pointer",
+                        bgcolor: activePresetObj?.id === preset.id ? "rgba(56,189,248,0.14)" : "#272a30",
+                        borderColor: activePresetObj?.id === preset.id ? "primary.main" : "divider",
+                      }}
+                    >
+                      <Typography variant="subtitle2" sx={{ fontSize: 12, lineHeight: 1.3 }}>
+                        {preset.name}
+                      </Typography>
+                      <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 0.5, mt: 0.35 }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10 }}>
+                          {preset.category}
+                        </Typography>
+                        {preset.source === "user" && (
+                          <Stack direction="row" spacing={0.25} alignItems="center">
+                            <Button
+                              size="small"
+                              variant="text"
+                              sx={{ p: "1px 4px", minWidth: 0, fontSize: 9.5 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const xml = serializeRecipeToXmp(preset.name, preset.recipePatch);
+                                void saveXmpPresetFile(xml, preset.name, exportSettings).then((out) =>
+                                  showToast(`Exported ${out}`, "success")
+                                );
+                              }}
+                              title="Export .xmp"
+                            >
+                              .xmp
+                            </Button>
+                            <IconButton
+                              size="small"
+                              color="error"
+                              sx={{ p: 0.25 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteUserPreset(preset.id);
+                                showToast(`Deleted preset: ${preset.name}`, "info");
+                              }}
+                              title="Delete preset"
+                            >
+                              <DeleteOutlineRoundedIcon sx={{ fontSize: 13 }} />
+                            </IconButton>
+                          </Stack>
+                        )}
+                      </Box>
+                    </Card>
+                  ))}
+                </Box>
+              </Stack>
+            ) : toolGroup === "curve" ? (
+              <MobileToneCurve
+                curve={photo.recipe.toneCurve}
+                onChange={(nextCurve) =>
+                  updatePhotoRecipe(photo.id, (prev) => ({ ...prev, toneCurve: nextCurve }))
+                }
+              />
+            ) : toolGroup === "grading" ? (
+              <MobileColorWheel
+                grading={photo.recipe.colorGrading}
+                onChange={(nextGrading) =>
+                  updatePhotoRecipe(photo.id, (prev) => ({ ...prev, colorGrading: nextGrading }))
+                }
+              />
+            ) : toolGroup === "hsl" ? (
+              <Stack spacing={0.75}>
+                <Box sx={{ display: "flex", gap: 0.6, overflowX: "auto", pb: 0.25 }}>
+                  {HSL_BANDS.map((b) => (
+                    <Chip
+                      key={b.key}
+                      label={b.label}
+                      clickable
+                      variant="outlined"
+                      onClick={() => setHslBand(b.key)}
+                      icon={
+                        <Box
+                          component="span"
+                          sx={{ width: 9, height: 9, borderRadius: "50%", bgcolor: b.hex, ml: 0.75 }}
+                        />
+                      }
+                      sx={{
+                        flexShrink: 0,
+                        height: 26,
+                        borderColor: hslBand === b.key ? b.hex : "divider",
+                        bgcolor: hslBand === b.key ? "rgba(255,255,255,0.08)" : "background.default",
+                      }}
+                    />
+                  ))}
+                </Box>
+                {(["hue", "saturation", "luminance"] as const).map((ch) => (
+                  <StudioSlider
+                    key={ch}
+                    label={`${hslBand.charAt(0).toUpperCase() + hslBand.slice(1)} ${ch.charAt(0).toUpperCase() + ch.slice(1)}`}
+                    value={photo.recipe.hsl[ch][hslBand]}
                     min={-100}
                     max={100}
                     step={1}
-                    value={photo.recipe.hsl[ch][hslBand]}
-                    onChange={(e) => handleHslChange(ch, Number(e.target.value))}
-                    onDoubleClick={() => handleHslChange(ch, 0)}
+                    defaultValue={0}
+                    compact
+                    accentColor={HSL_BANDS.find((b) => b.key === hslBand)?.hex}
+                    onChange={(v) => handleHslChange(ch, v)}
                   />
-                </div>
-              ))}
-            </div>
-          ) : toolGroup === "crop" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  className="btn"
-                  style={{ flex: 1 }}
-                  onClick={() =>
-                    updatePhotoRecipe(photo.id, (prev) => ({
-                      ...prev,
-                      crop: { ...prev.crop, rotate90: (((prev.crop.rotate90 || 0) + 90) % 360) as 0 | 90 | 180 | 270 },
-                    }))
-                  }
-                >
-                  <RotateCw size={14} /> Rotate 90°
-                </button>
-                <button
-                  className={`btn ${photo.recipe.crop.flipH ? "btn-primary" : ""}`}
-                  style={{ flex: 1 }}
-                  onClick={() =>
-                    updatePhotoRecipe(photo.id, (prev) => ({
-                      ...prev,
-                      crop: { ...prev.crop, flipH: !prev.crop.flipH },
-                    }))
-                  }
-                >
-                  <FlipHorizontal2 size={14} /> Flip H
-                </button>
-              </div>
-              <div className="slider-row">
-                <div className="slider-header">
-                  <span>Straighten</span>
-                  <strong>{(photo.recipe.crop.angleDeg || 0).toFixed(1)}°</strong>
-                </div>
-                <input
-                  type="range"
-                  className="studio-slider"
+                ))}
+              </Stack>
+            ) : toolGroup === "crop" ? (
+              <Stack spacing={1}>
+                <Stack direction="row" spacing={0.75}>
+                  <Button
+                    fullWidth
+                    variant="outlined"
+                    startIcon={<Rotate90DegreesCwRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={() =>
+                      updatePhotoRecipe(photo.id, (prev) => ({
+                        ...prev,
+                        crop: { ...prev.crop, rotate90: (((prev.crop.rotate90 || 0) + 90) % 360) as 0 | 90 | 180 | 270 },
+                      }))
+                    }
+                  >
+                    Rotate 90°
+                  </Button>
+                  <Button
+                    fullWidth
+                    variant={photo.recipe.crop.flipH ? "contained" : "outlined"}
+                    startIcon={<FlipRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={() =>
+                      updatePhotoRecipe(photo.id, (prev) => ({
+                        ...prev,
+                        crop: { ...prev.crop, flipH: !prev.crop.flipH },
+                      }))
+                    }
+                  >
+                    Flip H
+                  </Button>
+                </Stack>
+                <StudioSlider
+                  label="Straighten"
+                  value={photo.recipe.crop.angleDeg || 0}
                   min={-45}
                   max={45}
                   step={0.5}
-                  value={photo.recipe.crop.angleDeg || 0}
-                  onChange={(e) =>
+                  defaultValue={0}
+                  compact
+                  formatValue={(v) => `${v.toFixed(1)}°`}
+                  onChange={(v) =>
                     updatePhotoRecipe(photo.id, (prev) => ({
                       ...prev,
-                      crop: { ...prev.crop, angleDeg: Number(e.target.value) },
-                    }))
-                  }
-                  onDoubleClick={() =>
-                    updatePhotoRecipe(photo.id, (prev) => ({
-                      ...prev,
-                      crop: { ...prev.crop, angleDeg: 0 },
+                      crop: { ...prev.crop, angleDeg: v },
                     }))
                   }
                 />
-              </div>
-              <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
-                {ASPECT_RATIOS.map((ar) => (
-                  <button
-                    key={ar.id}
-                    className={`btn ${photo.recipe.crop.aspectRatio === ar.id ? "btn-primary" : ""}`}
-                    style={{ flexShrink: 0, padding: "5px 10px", fontSize: 11.5 }}
-                    onClick={() => handleAspectCrop(ar.id, ar.ratio)}
-                  >
-                    {ar.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : toolGroup === "fx" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div className="slider-row">
-                <div className="slider-header">
-                  <span>Vignette</span>
-                  <strong>{Math.round(photo.recipe.effects?.vignetteAmount ?? 0)}</strong>
-                </div>
-                <input
-                  type="range"
-                  className="studio-slider"
+                <Box sx={{ display: "flex", gap: 0.6, overflowX: "auto" }}>
+                  {ASPECT_RATIOS.map((ar) => (
+                    <Chip
+                      key={ar.id}
+                      label={ar.label}
+                      clickable
+                      color={photo.recipe.crop.aspectRatio === ar.id ? "primary" : "default"}
+                      variant={photo.recipe.crop.aspectRatio === ar.id ? "filled" : "outlined"}
+                      onClick={() => handleAspectCrop(ar.id, ar.ratio)}
+                      sx={{ flexShrink: 0, height: 26 }}
+                    />
+                  ))}
+                </Box>
+              </Stack>
+            ) : toolGroup === "fx" ? (
+              <Stack spacing={0.25}>
+                <StudioSlider
+                  label="Vignette"
+                  value={photo.recipe.effects?.vignetteAmount ?? 0}
                   min={-100}
                   max={100}
                   step={1}
-                  value={photo.recipe.effects?.vignetteAmount ?? 0}
-                  onChange={(e) =>
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
                     updatePhotoRecipe(photo.id, (prev) => ({
                       ...prev,
-                      effects: { ...prev.effects!, vignetteAmount: Number(e.target.value) },
+                      effects: { ...prev.effects!, vignetteAmount: v },
                     }))
                   }
                 />
-              </div>
-              <div className="slider-row">
-                <div className="slider-header">
-                  <span>Film Grain</span>
-                  <strong>{Math.round(photo.recipe.effects?.grainAmount ?? 0)}</strong>
-                </div>
-                <input
-                  type="range"
-                  className="studio-slider"
-                  min={0}
-                  max={100}
-                  step={1}
+                <StudioSlider
+                  label="Film Grain"
                   value={photo.recipe.effects?.grainAmount ?? 0}
-                  onChange={(e) =>
-                    updatePhotoRecipe(photo.id, (prev) => ({
-                      ...prev,
-                      effects: { ...prev.effects!, grainAmount: Number(e.target.value) },
-                    }))
-                  }
-                />
-              </div>
-              <div className="slider-row">
-                <div className="slider-header">
-                  <span>Optical Glow</span>
-                  <strong>{Math.round(photo.recipe.effects?.glowAmount ?? 0)}</strong>
-                </div>
-                <input
-                  type="range"
-                  className="studio-slider"
                   min={0}
                   max={100}
                   step={1}
-                  value={photo.recipe.effects?.glowAmount ?? 0}
-                  onChange={(e) =>
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
                     updatePhotoRecipe(photo.id, (prev) => ({
                       ...prev,
-                      effects: { ...prev.effects!, glowAmount: Number(e.target.value) },
+                      effects: { ...prev.effects!, grainAmount: v },
                     }))
                   }
                 />
-              </div>
-            </div>
-          ) : toolGroup === "ai" ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button className="btn btn-primary" disabled={aiBusy} onClick={handleAutoTone}>
-                <Wand2 size={14} /> Instant Auto Tone &amp; Bradford WB (Offline)
-              </button>
+                <StudioSlider
+                  label="Optical Glow"
+                  value={photo.recipe.effects?.glowAmount ?? 0}
+                  min={0}
+                  max={100}
+                  step={1}
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
+                    updatePhotoRecipe(photo.id, (prev) => ({
+                      ...prev,
+                      effects: { ...prev.effects!, glowAmount: v },
+                    }))
+                  }
+                />
+              </Stack>
+            ) : toolGroup === "ai" ? (
+              <Stack spacing={1}>
+                <Button
+                  variant="contained"
+                  startIcon={<AutoFixHighRoundedIcon fontSize="small" />}
+                  disabled={aiBusy}
+                  onClick={handleAutoTone}
+                >
+                  Instant Auto Tone &amp; Bradford WB (Offline)
+                </Button>
 
-              <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                Manual Touch Masks (Drag Pins on Photo)
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                <button className="btn" onClick={() => createManualMask("linear")}>
-                  + Linear Gradient
-                </button>
-                <button className="btn" onClick={() => createManualMask("radial")}>
-                  + Radial Gradient
-                </button>
-              </div>
+                <Typography variant="overline" color="text.secondary">
+                  Manual Touch Masks (Drag Pins on Photo)
+                </Typography>
+                <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 0.75 }}>
+                  <Button variant="outlined" onClick={() => createManualMask("linear")}>
+                    + Linear Gradient
+                  </Button>
+                  <Button variant="outlined" onClick={() => createManualMask("radial")}>
+                    + Radial Gradient
+                  </Button>
+                </Box>
 
-              <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                <Cpu size={11} style={{ verticalAlign: "middle" }} /> On-Device ONNX AI Masks
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                <button className="btn" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("modnet_portrait_matting", "AI Subject", false)}>
-                  Subject Mask
-                </button>
-                <button className="btn" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("modnet_portrait_matting", "AI Background", true)}>
-                  Background Mask
-                </button>
-                <button className="btn" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("skyseg_u2net", "AI Sky", false)}>
-                  Sky Mask
-                </button>
-                <button className="btn" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("bisenet_face_parse", "AI Face/Skin", false)}>
-                  Face / Skin Mask
-                </button>
-              </div>
+                <Stack direction="row" spacing={0.5} alignItems="center">
+                  <MemoryRoundedIcon sx={{ fontSize: 13, color: "text.secondary" }} />
+                  <Typography variant="overline" color="text.secondary">
+                    On-Device ONNX AI Masks
+                  </Typography>
+                </Stack>
+                <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 0.75 }}>
+                  <Button variant="outlined" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("modnet_portrait_matting", "AI Subject", false)}>
+                    Subject Mask
+                  </Button>
+                  <Button variant="outlined" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("modnet_portrait_matting", "AI Background", true)}>
+                    Background Mask
+                  </Button>
+                  <Button variant="outlined" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("skyseg_u2net", "AI Sky", false)}>
+                    Sky Mask
+                  </Button>
+                  <Button variant="outlined" disabled={aiBusy} onClick={() => void handleOnDeviceAiMask("bisenet_face_parse", "AI Face/Skin", false)}>
+                    Face / Skin Mask
+                  </Button>
+                </Box>
 
-              {activeMask && activeAiMaskLabel && (
-                <div className="card" style={{ padding: 8, gap: 6 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, fontWeight: 700, gap: 6 }}>
-                    <span style={{ color: "var(--accent)" }}>Active: {activeAiMaskLabel}</span>
-                    <div style={{ display: "flex", gap: 5 }}>
-                      <button
-                        className={`btn ${showMaskOverlay ? "btn-primary" : ""}`}
-                        style={{ fontSize: 10, padding: "2px 6px" }}
-                        onClick={() => setShowMaskOverlay((v) => !v)}
-                      >
-                        Overlay
-                      </button>
-                      {(activeMask.type === "linear" || activeMask.type === "radial") && (
-                        <button
-                          className={`btn ${activeMask.invert ? "btn-primary" : ""}`}
-                          style={{ fontSize: 10, padding: "2px 6px" }}
-                          onClick={() => applyManualMaskLayer({ ...activeMask, invert: !activeMask.invert })}
-                        >
-                          Invert
-                        </button>
-                      )}
-                      <button
-                        className="btn-ghost"
-                        style={{ fontSize: 11, padding: "0 4px", color: "var(--danger)" }}
-                        onClick={() => {
-                          engineRef.current?.clearMaskTextures();
-                          updatePhotoRecipe(photo.id, (prev) => ({ ...prev, masks: [] }));
-                          setActiveAiMaskLabel("");
-                        }}
-                      >
-                        Clear
-                      </button>
-                    </div>
-                  </div>
-                  <div className="slider-row">
-                    <div className="slider-header">
-                      <span>Mask Exposure</span>
-                      <strong>{activeMask.adjustments.exposure.toFixed(2)}</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="studio-slider"
-                      min={-2}
-                      max={2}
-                      step={0.05}
-                      value={activeMask.adjustments.exposure}
-                      onChange={(e) => updateActiveMaskAdj({ exposure: Number(e.target.value) })}
-                    />
-                  </div>
-                  <div className="slider-row">
-                    <div className="slider-header">
-                      <span>Mask Warmth</span>
-                      <strong>{Math.round(activeMask.adjustments.temperature)}</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="studio-slider"
-                      min={-100}
-                      max={100}
-                      step={1}
-                      value={activeMask.adjustments.temperature}
-                      onChange={(e) => updateActiveMaskAdj({ temperature: Number(e.target.value) })}
-                    />
-                  </div>
-                  <div className="slider-row">
-                    <div className="slider-header" onDoubleClick={() => updateActiveMaskAdj({ clarity: 0 })}>
-                      <span>Mask Clarity</span>
-                      <strong>{Math.round(activeMask.adjustments.clarity ?? 0)}</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="studio-slider"
-                      min={-100}
-                      max={100}
-                      step={1}
-                      value={activeMask.adjustments.clarity ?? 0}
-                      onChange={(e) => updateActiveMaskAdj({ clarity: Number(e.target.value) })}
-                    />
-                  </div>
-                  <div className="slider-row">
-                    <div className="slider-header" onDoubleClick={() => updateActiveMaskAdj({ highlights: 0 })}>
-                      <span>Mask Highlights</span>
-                      <strong>{Math.round(activeMask.adjustments.highlights ?? 0)}</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="studio-slider"
-                      min={-100}
-                      max={100}
-                      step={1}
-                      value={activeMask.adjustments.highlights ?? 0}
-                      onChange={(e) => updateActiveMaskAdj({ highlights: Number(e.target.value) })}
-                    />
-                  </div>
-                  <div className="slider-row">
-                    <div className="slider-header" onDoubleClick={() => updateActiveMaskAdj({ shadows: 0 })}>
-                      <span>Mask Shadows</span>
-                      <strong>{Math.round(activeMask.adjustments.shadows ?? 0)}</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="studio-slider"
-                      min={-100}
-                      max={100}
-                      step={1}
-                      value={activeMask.adjustments.shadows ?? 0}
-                      onChange={(e) => updateActiveMaskAdj({ shadows: Number(e.target.value) })}
-                    />
-                  </div>
-                </div>
-              )}
+                {activeMask && activeAiMaskLabel && (
+                  <Card variant="outlined">
+                    <CardContent sx={{ p: 1, "&:last-child": { pb: 1 } }}>
+                      <Stack spacing={0.5}>
+                        <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 0.5 }}>
+                          <Typography variant="caption" color="primary.main" fontWeight={700}>
+                            Active: {activeAiMaskLabel}
+                          </Typography>
+                          <Stack direction="row" spacing={0.5}>
+                            <Chip
+                              label="Overlay"
+                              clickable
+                              size="small"
+                              color={showMaskOverlay ? "primary" : "default"}
+                              variant={showMaskOverlay ? "filled" : "outlined"}
+                              onClick={() => setShowMaskOverlay((v) => !v)}
+                              sx={{ height: 22, fontSize: 10 }}
+                            />
+                            {(activeMask.type === "linear" || activeMask.type === "radial") && (
+                              <Chip
+                                label="Invert"
+                                clickable
+                                size="small"
+                                color={activeMask.invert ? "primary" : "default"}
+                                variant={activeMask.invert ? "filled" : "outlined"}
+                                onClick={() => applyManualMaskLayer({ ...activeMask, invert: !activeMask.invert })}
+                                sx={{ height: 22, fontSize: 10 }}
+                              />
+                            )}
+                            <Button
+                              size="small"
+                              color="error"
+                              sx={{ p: "1px 6px", fontSize: 10.5 }}
+                              onClick={() => {
+                                engineRef.current?.clearMaskTextures();
+                                updatePhotoRecipe(photo.id, (prev) => ({ ...prev, masks: [] }));
+                                setActiveAiMaskLabel("");
+                              }}
+                            >
+                              Clear
+                            </Button>
+                          </Stack>
+                        </Box>
+                        <StudioSlider
+                          label="Mask Exposure"
+                          value={activeMask.adjustments.exposure}
+                          min={-2}
+                          max={2}
+                          step={0.05}
+                          defaultValue={0}
+                          compact
+                          onChange={(v) => updateActiveMaskAdj({ exposure: v })}
+                        />
+                        <StudioSlider
+                          label="Mask Warmth"
+                          value={activeMask.adjustments.temperature}
+                          min={-100}
+                          max={100}
+                          step={1}
+                          defaultValue={0}
+                          compact
+                          onChange={(v) => updateActiveMaskAdj({ temperature: v })}
+                        />
+                        <StudioSlider
+                          label="Mask Clarity"
+                          value={activeMask.adjustments.clarity ?? 0}
+                          min={-100}
+                          max={100}
+                          step={1}
+                          defaultValue={0}
+                          compact
+                          onChange={(v) => updateActiveMaskAdj({ clarity: v })}
+                        />
+                        <StudioSlider
+                          label="Mask Highlights"
+                          value={activeMask.adjustments.highlights ?? 0}
+                          min={-100}
+                          max={100}
+                          step={1}
+                          defaultValue={0}
+                          compact
+                          onChange={(v) => updateActiveMaskAdj({ highlights: v })}
+                        />
+                        <StudioSlider
+                          label="Mask Shadows"
+                          value={activeMask.adjustments.shadows ?? 0}
+                          min={-100}
+                          max={100}
+                          step={1}
+                          defaultValue={0}
+                          compact
+                          onChange={(v) => updateActiveMaskAdj({ shadows: v })}
+                        />
+                      </Stack>
+                    </CardContent>
+                  </Card>
+                )}
 
-              <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                <Server size={11} style={{ verticalAlign: "middle" }} /> Hybrid PC Heavy AI Offload{" "}
-                {pcHybrid.connected ? "(Connected)" : "(Offline)"}
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
-                <button className="btn" style={{ fontSize: 11, padding: "7px 4px" }} disabled={aiBusy || !pcHybrid.connected} onClick={() => void handlePcAiOffload("portrait_retouch", "Portrait Retouch")}>
-                  Portrait AI
-                </button>
-                <button className="btn" style={{ fontSize: 11, padding: "7px 4px" }} disabled={aiBusy || !pcHybrid.connected} onClick={() => void handlePcAiOffload("ai_denoise", "AI Denoise")}>
-                  AI Denoise
-                </button>
-                <button className="btn" style={{ fontSize: 11, padding: "7px 4px" }} disabled={aiBusy || !pcHybrid.connected} onClick={() => void handlePcAiOffload("relight", "3D Relight")}>
-                  3D Relight
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {toolGroup === "color" && (
-                <div style={{ display: "flex", gap: 5, overflowX: "auto", paddingBottom: 4 }}>
-                  <button
-                    className={`btn ${wbPickerMode ? "btn-primary" : ""}`}
-                    style={{ padding: "4px 8px", fontSize: 11, flexShrink: 0 }}
-                    onClick={() => setWbPickerMode((v) => !v)}
-                    title="Tap a neutral point on the photo to set White Balance"
+                <Stack direction="row" spacing={0.5} alignItems="center">
+                  <DnsRoundedIcon sx={{ fontSize: 13, color: "text.secondary" }} />
+                  <Typography variant="overline" color="text.secondary">
+                    Hybrid PC Heavy AI Offload {pcHybrid.connected ? "(Connected)" : "(Offline)"}
+                  </Typography>
+                </Stack>
+                <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 0.75 }}>
+                  <Button
+                    variant="outlined"
+                    sx={{ fontSize: 11, px: 0.5 }}
+                    disabled={aiBusy || !pcHybrid.connected}
+                    onClick={() => void handlePcAiOffload("portrait_retouch", "Portrait Retouch")}
                   >
-                    <Pipette size={12} /> WB Dropper
-                  </button>
-                  {WB_PRESETS.map((wb) => (
-                    <button
-                      key={wb.label}
-                      className="btn"
-                      style={{ padding: "4px 8px", fontSize: 10.5, flexShrink: 0 }}
-                      onClick={() => {
-                        updatePhotoRecipe(photo.id, (prev) => ({
-                          ...prev,
-                          basic: { ...prev.basic, temperature: wb.temp, tint: wb.tint },
-                        }));
-                        triggerLightHaptic();
-                      }}
-                    >
-                      {wb.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {activeSliders.map((s) => {
-                const rawVal = Number(photo.recipe.basic[s.key] ?? 0);
-                return (
-                  <div key={s.key} className="slider-row">
-                    <div
-                      className="slider-header"
-                      onDoubleClick={() => {
-                        handleBasicChange(s.key, 0);
-                        triggerLightHaptic();
-                      }}
-                      title="Double-tap to reset to 0"
-                    >
-                      <span>{s.label}</span>
-                      <strong>{s.key === "exposure" ? rawVal.toFixed(2) : Math.round(rawVal)}</strong>
-                    </div>
-                    <input
-                      type="range"
-                      className="studio-slider"
+                    Portrait AI
+                  </Button>
+                  <Button
+                    variant="outlined"
+                    sx={{ fontSize: 11, px: 0.5 }}
+                    disabled={aiBusy || !pcHybrid.connected}
+                    onClick={() => void handlePcAiOffload("ai_denoise", "AI Denoise")}
+                  >
+                    AI Denoise
+                  </Button>
+                  <Button
+                    variant="outlined"
+                    sx={{ fontSize: 11, px: 0.5 }}
+                    disabled={aiBusy || !pcHybrid.connected}
+                    onClick={() => void handlePcAiOffload("relight", "3D Relight")}
+                  >
+                    3D Relight
+                  </Button>
+                </Box>
+              </Stack>
+            ) : (
+              <Stack spacing={0.25}>
+                {toolGroup === "color" && (
+                  <Box sx={{ display: "flex", gap: 0.6, overflowX: "auto", pb: 0.5 }}>
+                    <Chip
+                      icon={<ColorizeRoundedIcon sx={{ fontSize: 13 }} />}
+                      label="WB Dropper"
+                      clickable
+                      color={wbPickerMode ? "primary" : "default"}
+                      variant={wbPickerMode ? "filled" : "outlined"}
+                      onClick={() => setWbPickerMode((v) => !v)}
+                      sx={{ flexShrink: 0, height: 26 }}
+                    />
+                    {WB_PRESETS.map((wb) => (
+                      <Chip
+                        key={wb.label}
+                        label={wb.label}
+                        clickable
+                        variant="outlined"
+                        onClick={() => {
+                          updatePhotoRecipe(photo.id, (prev) => ({
+                            ...prev,
+                            basic: { ...prev.basic, temperature: wb.temp, tint: wb.tint },
+                          }));
+                          triggerLightHaptic();
+                        }}
+                        sx={{ flexShrink: 0, height: 26 }}
+                      />
+                    ))}
+                  </Box>
+                )}
+                {activeSliders.map((s) => {
+                  const rawVal = Number(photo.recipe.basic[s.key] ?? 0);
+                  return (
+                    <StudioSlider
+                      key={s.key}
+                      label={s.label}
+                      value={rawVal}
                       min={s.min}
                       max={s.max}
                       step={s.step}
-                      value={rawVal}
-                      onChange={(e) => handleBasicChange(s.key, Number(e.target.value))}
-                      onDoubleClick={() => handleBasicChange(s.key, 0)}
+                      defaultValue={0}
+                      compact
+                      onChange={(v) => handleBasicChange(s.key, v)}
                     />
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                  );
+                })}
+              </Stack>
+            )}
+          </Box>
         </div>
-      </div>
       </div>
       <ExportModal open={exportModalOpen} photos={[photo]} onClose={() => setExportModalOpen(false)} />
       <CopySettingsSheet
@@ -1700,6 +1685,6 @@ export const DevelopPage: React.FC = () => {
         onDeleteVersion={(verId) => deletePhotoVersion(photo.id, verId)}
         onClose={() => setVersionsSheetOpen(false)}
       />
-    </div>
+    </Box>
   );
 };

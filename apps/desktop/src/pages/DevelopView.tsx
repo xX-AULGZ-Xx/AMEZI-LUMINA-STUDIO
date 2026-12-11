@@ -720,6 +720,15 @@ export const DevelopView: React.FC = () => {
   const [detectedLens, setDetectedLens] = useState<string | null>(null);
   const [autoLensMatchId, setAutoLensMatchId] = useState<string | null>(null);
   const [resolvedLensName, setResolvedLensName] = useState<string | null>(null);
+  const [resolvedLensOptical, setResolvedLensOptical] = useState<{
+    source: string;
+    k1: number;
+    k2: number;
+    v1: number;
+  } | null>(null);
+  const [lensMakeFilter, setLensMakeFilter] = useState<string>("all");
+  const [lensSearch, setLensSearch] = useState<string>("");
+  const [syncingLensfun, setSyncingLensfun] = useState(false);
   const lcpInputRef = useRef<HTMLInputElement | null>(null);
   const [hoveredPreset, setHoveredPreset] = useState<PresetItem | null>(null);
   const [appliedPreset, setAppliedPreset] = useState<{
@@ -2071,6 +2080,7 @@ export const DevelopView: React.FC = () => {
     if (!lensTransform.profileEnabled) {
       engine.setLensProfileParams(0, 0, 0, 0);
       setResolvedLensName(null);
+      setResolvedLensOptical(null);
       if (canvasRef.current && canvasRef.current.width > 0) {
         renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
       }
@@ -2083,6 +2093,7 @@ export const DevelopView: React.FC = () => {
         if (cancelled || !engineRef.current) return;
         engineRef.current.setLensProfileParams(p.k1, p.k2, p.v1, p.v2);
         setResolvedLensName(p.name);
+        setResolvedLensOptical({ source: p.source, k1: p.k1, k2: p.k2, v1: p.v1 });
         if (canvasRef.current && canvasRef.current.width > 0) {
           renderViewport(getLatestRecipe(), effectiveCompare, split, cropMode, cropDraft);
         }
@@ -7505,50 +7516,94 @@ export const DevelopView: React.FC = () => {
               )
             }
             rightSlot={
-              <button
-                className="btn"
-                style={{ padding: "2px 6px", fontSize: 10 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  lcpInputRef.current?.click();
-                }}
-                title="Import custom Adobe .lcp Lens Correction Profile"
-              >
-                + .lcp
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 6px", fontSize: 10 }}
+                  disabled={syncingLensfun}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!activeItem) return;
+                    setSyncingLensfun(true);
+                    void studioApi
+                      .syncLensfunDatabase()
+                      .then(async (syncRes) => {
+                        const res = await studioApi.listLensProfiles(activeItem.id);
+                        setLensProfiles(res.profiles);
+                        setDetectedLens(res.detectedLens);
+                        setAutoLensMatchId(res.autoMatchId);
+                        setSyncNotice(
+                          `Synced Lensfun DB: ${syncRes.totalLensfunProfiles} lenses (${syncRes.filesDownloaded} packs)`
+                        );
+                        setTimeout(() => setSyncNotice(null), 3500);
+                      })
+                      .catch((err) => {
+                        setSyncNotice(
+                          `Lensfun sync failed: ${err instanceof Error ? err.message : String(err)}`
+                        );
+                        setTimeout(() => setSyncNotice(null), 3500);
+                      })
+                      .finally(() => setSyncingLensfun(false));
+                  }}
+                  title="Download official open-source Lensfun XML database (1,500+ calibrated lenses offline)"
+                >
+                  {syncingLensfun ? "Syncing..." : "Sync Lensfun"}
+                </button>
+                <button
+                  className="btn"
+                  style={{ padding: "2px 6px", fontSize: 10 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    lcpInputRef.current?.click();
+                  }}
+                  title="Import one or more Adobe .lcp or Lensfun .xml Lens Correction Profiles"
+                >
+                  + .lcp/.xml
+                </button>
+              </div>
             }
           >
             <input
               ref={lcpInputRef}
               type="file"
-              accept=".lcp"
+              accept=".lcp,.xml"
+              multiple
               style={{ display: "none" }}
               onChange={(e) => {
-                const f = e.target.files?.[0];
+                const fileList = e.target.files ? Array.from(e.target.files) : [];
                 e.target.value = "";
-                if (!f || !activeItem) return;
+                if (fileList.length === 0 || !activeItem) return;
                 void studioApi
-                  .importLcpProfile(f)
-                  .then(async (imported) => {
+                  .importLensProfileFiles(fileList)
+                  .then(async (imp) => {
                     const res = await studioApi.listLensProfiles(activeItem.id);
                     setLensProfiles(res.profiles);
                     setDetectedLens(res.detectedLens);
                     setAutoLensMatchId(res.autoMatchId);
-                    void updateActiveRecipe(
-                      {
-                        ...getLatestRecipe(),
-                        lensTransform: {
-                          ...lensTransform,
-                          profileEnabled: true,
-                          profileId: imported.id,
+                    const first = imp.imported[0];
+                    if (first) {
+                      void updateActiveRecipe(
+                        {
+                          ...getLatestRecipe(),
+                          lensTransform: {
+                            ...lensTransform,
+                            profileEnabled: true,
+                            profileId: first.id,
+                          },
                         },
-                      },
-                      true,
-                      `Lens Profile: ${imported.name}`
+                        true,
+                        `Lens Profile: ${first.name}`
+                      );
+                    }
+                    setSyncNotice(
+                      `Imported ${imp.count} lens profile${imp.count === 1 ? "" : "s"}${
+                        imp.skipped.length > 0 ? ` (${imp.skipped.length} skipped)` : ""
+                      }`
                     );
+                    setTimeout(() => setSyncNotice(null), 3500);
                   })
                   .catch((err) => {
-                    setSyncNotice(`LCP error: ${err instanceof Error ? err.message : String(err)}`);
+                    setSyncNotice(`Lens import error: ${err instanceof Error ? err.message : String(err)}`);
                     setTimeout(() => setSyncNotice(null), 3500);
                   });
               }}
@@ -7582,76 +7637,217 @@ export const DevelopView: React.FC = () => {
                 }
               />
               Enable Profile Corrections
+              <span style={{ marginLeft: "auto", fontSize: 10, color: "var(--text-2)", fontWeight: 500 }}>
+                {lensProfiles.length} profiles
+              </span>
             </label>
 
-            {lensTransform.profileEnabled && (
-              <div
-                style={{
-                  marginBottom: 10,
-                  padding: "7px 8px",
-                  borderRadius: 5,
-                  border: "1px solid var(--border)",
-                  background: "rgba(255,255,255,0.02)",
-                }}
-              >
-                <label className="label-sm">
-                  Lens Profile {detectedLens ? `(EXIF: ${detectedLens})` : ""}
-                </label>
-                <select
-                  className="select"
-                  style={{ marginBottom: 8 }}
-                  value={lensTransform.profileId ?? "auto"}
-                  onChange={(e) =>
-                    void updateActiveRecipe(
-                      {
-                        ...recipe,
-                        lensTransform: { ...lensTransform, profileId: e.target.value },
-                      },
-                      true,
-                      "Change Lens Profile"
-                    )
-                  }
+            {lensTransform.profileEnabled && (() => {
+              const makeCounts = new Map<string, number>();
+              for (const p of lensProfiles) {
+                makeCounts.set(p.make, (makeCounts.get(p.make) ?? 0) + 1);
+              }
+              const sortedMakes = Array.from(makeCounts.keys()).sort((a, b) => a.localeCompare(b));
+              const q = lensSearch.trim().toLowerCase();
+              const filteredProfiles = lensProfiles.filter((p) => {
+                if (lensMakeFilter !== "all" && p.make !== lensMakeFilter) return false;
+                if (q && !`${p.make} ${p.name}`.toLowerCase().includes(q)) return false;
+                return true;
+              });
+              const activeIdVal = lensTransform.profileId ?? "auto";
+              const activeNotInFiltered =
+                activeIdVal !== "auto" && !filteredProfiles.some((p) => p.id === activeIdVal);
+              const activeProfileObj = activeNotInFiltered
+                ? lensProfiles.find((p) => p.id === activeIdVal)
+                : null;
+
+              return (
+                <div
+                  style={{
+                    marginBottom: 10,
+                    padding: "8px 9px",
+                    borderRadius: 6,
+                    border: "1px solid var(--border)",
+                    background: "rgba(255,255,255,0.02)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
                 >
-                  <option value="auto">
-                    Auto Match {autoLensMatchId ? "✓" : "(None detected)"}
-                  </option>
-                  {Array.from(new Set(lensProfiles.map((p) => p.make))).map((mk) => (
-                    <optgroup key={mk} label={mk}>
-                      {lensProfiles
-                        .filter((p) => p.make === mk)
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} {p.source === "lcp" ? "[.lcp]" : ""}
+                  {detectedLens && (
+                    <div
+                      style={{
+                        fontSize: 10,
+                        color: "var(--text-2)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={`EXIF Lens: ${detectedLens}`}
+                    >
+                      EXIF: <span style={{ color: "var(--text-1)" }}>{detectedLens}</span>
+                    </div>
+                  )}
+
+                  {/* Quick Search */}
+                  <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                    <input
+                      className="input"
+                      style={{ width: "100%", fontSize: 11, padding: "4px 22px 4px 7px" }}
+                      placeholder="Search lens make or model..."
+                      value={lensSearch}
+                      onChange={(e) => setLensSearch(e.target.value)}
+                    />
+                    {lensSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setLensSearch("")}
+                        style={{
+                          position: "absolute",
+                          right: 4,
+                          background: "none",
+                          border: "none",
+                          color: "var(--text-2)",
+                          cursor: "pointer",
+                          fontSize: 12,
+                          lineHeight: 1,
+                          padding: 2,
+                        }}
+                        title="Clear search"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Lightroom-style Make + Model Dropdowns */}
+                  <div style={{ display: "grid", gridTemplateColumns: "0.95fr 1.55fr", gap: 6 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <span className="label-sm" style={{ marginBottom: 0 }}>
+                        Make
+                      </span>
+                      <select
+                        className="select"
+                        style={{ fontSize: 11, padding: "4px 6px" }}
+                        value={lensMakeFilter}
+                        onChange={(e) => setLensMakeFilter(e.target.value)}
+                      >
+                        <option value="all">All ({lensProfiles.length})</option>
+                        {sortedMakes.map((mk) => (
+                          <option key={mk} value={mk}>
+                            {mk} ({makeCounts.get(mk)})
                           </option>
                         ))}
-                    </optgroup>
-                  ))}
-                </select>
-                {resolvedLensName && (
-                  <div style={{ fontSize: 10, color: "var(--accent)", marginBottom: 6 }}>
-                    Active: {resolvedLensName}
+                      </select>
+                    </label>
+
+                    <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <span className="label-sm" style={{ marginBottom: 0 }}>
+                        Model ({filteredProfiles.length})
+                      </span>
+                      <select
+                        className="select"
+                        style={{ fontSize: 11, padding: "4px 6px" }}
+                        value={activeIdVal}
+                        onChange={(e) =>
+                          void updateActiveRecipe(
+                            {
+                              ...recipe,
+                              lensTransform: { ...lensTransform, profileId: e.target.value },
+                            },
+                            true,
+                            "Change Lens Profile"
+                          )
+                        }
+                      >
+                        <option value="auto">
+                          Auto Match {autoLensMatchId ? "✓" : "(None)"}
+                        </option>
+                        {activeProfileObj && (
+                          <option value={activeProfileObj.id}>
+                            {activeProfileObj.name}{" "}
+                            {activeProfileObj.source === "lcp"
+                              ? "[LCP]"
+                              : activeProfileObj.source === "lensfun"
+                              ? "[Lensfun]"
+                              : ""}
+                          </option>
+                        )}
+                        {filteredProfiles.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}{" "}
+                            {p.source === "lcp" ? "[LCP]" : p.source === "lensfun" ? "[Lensfun]" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
                   </div>
-                )}
-                <SliderControl
-                  label="Profile Distortion"
-                  value={lensTransform.profileDistortion ?? 100}
-                  min={0}
-                  max={200}
-                  defaultValue={100}
-                  onChange={(v) => patchLensTransform({ profileDistortion: v })}
-                  onCommit={commitRecipe}
-                />
-                <SliderControl
-                  label="Profile Vignetting"
-                  value={lensTransform.profileVignette ?? 100}
-                  min={0}
-                  max={200}
-                  defaultValue={100}
-                  onChange={(v) => patchLensTransform({ profileVignette: v })}
-                  onCommit={commitRecipe}
-                />
-              </div>
-            )}
+
+                  {/* Active Profile & Live Optical Readout */}
+                  {resolvedLensName && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        padding: "4px 7px",
+                        borderRadius: 4,
+                        background: "rgba(56, 189, 248, 0.08)",
+                        border: "1px solid rgba(56, 189, 248, 0.22)",
+                        fontSize: 10,
+                      }}
+                    >
+                      <span
+                        style={{
+                          color: "var(--accent)",
+                          fontWeight: 600,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={resolvedLensName}
+                      >
+                        {resolvedLensName}
+                      </span>
+                      {resolvedLensOptical && resolvedLensOptical.source !== "none" && (
+                        <span
+                          style={{
+                            color: "var(--text-2)",
+                            fontFamily: "monospace",
+                            fontSize: 9.5,
+                            whiteSpace: "nowrap",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          k1 {resolvedLensOptical.k1 >= 0 ? "+" : ""}
+                          {resolvedLensOptical.k1.toFixed(3)} · v1 {resolvedLensOptical.v1.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <SliderControl
+                    label="Profile Distortion"
+                    value={lensTransform.profileDistortion ?? 100}
+                    min={0}
+                    max={200}
+                    defaultValue={100}
+                    onChange={(v) => patchLensTransform({ profileDistortion: v })}
+                    onCommit={commitRecipe}
+                  />
+                  <SliderControl
+                    label="Profile Vignetting"
+                    value={lensTransform.profileVignette ?? 100}
+                    min={0}
+                    max={200}
+                    defaultValue={100}
+                    onChange={(v) => patchLensTransform({ profileVignette: v })}
+                    onCommit={commitRecipe}
+                  />
+                </div>
+              );
+            })()}
 
             <div style={{ fontSize: 10, fontWeight: 600, color: "var(--text-2)", letterSpacing: 0.4, marginBottom: 4 }}>
               MANUAL TRANSFORM &amp; OPTICS

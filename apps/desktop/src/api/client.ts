@@ -558,7 +558,21 @@ export const studioApi = {
       body: JSON.stringify(payload),
     }),
 
-  renderPrintPreview: async (payload: Record<string, unknown>, signal?: AbortSignal): Promise<Blob> => {
+  renderPrintPreview: async (
+    payload: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<{
+    blob: Blob;
+    totalPages: number;
+    totalSlides: number;
+    collageLayout: {
+      canvasW: number;
+      canvasH: number;
+      radius: number;
+      borderPx: number;
+      slots: { index: number; x: number; y: number; w: number; h: number }[];
+    } | null;
+  }> => {
     const res = await fetch(`${API_BASE}/api/print/preview`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -566,7 +580,25 @@ export const studioApi = {
       signal,
     });
     if (!res.ok) throw new Error(await res.text());
-    return res.blob();
+    const totalPages = Math.max(1, parseInt(res.headers.get("X-Print-Total-Pages") || "1", 10) || 1);
+    const totalSlides = Math.max(1, parseInt(res.headers.get("X-Print-Total-Slides") || "1", 10) || 1);
+    let collageLayout: {
+      canvasW: number;
+      canvasH: number;
+      radius: number;
+      borderPx: number;
+      slots: { index: number; x: number; y: number; w: number; h: number }[];
+    } | null = null;
+    const rawLayout = res.headers.get("X-Print-Collage-Layout");
+    if (rawLayout) {
+      try {
+        collageLayout = JSON.parse(rawLayout);
+      } catch {
+        collageLayout = null;
+      }
+    }
+    const blob = await res.blob();
+    return { blob, totalPages, totalSlides, collageLayout };
   },
 
   exportPrintStudio: (payload: Record<string, unknown>) =>
@@ -916,6 +948,8 @@ export const studioApi = {
     req<{
       detectedLens: string | null;
       autoMatchId: string | null;
+      totalCount?: number;
+      counts?: { builtin: number; lcp: number; lensfun: number };
       profiles: { id: string; make: string; name: string; source: string }[];
     }>(`/api/develop/${vcId}/lens-profiles`),
 
@@ -943,6 +977,33 @@ export const studioApi = {
     if (!res.ok) throw new Error(await res.text());
     return res.json();
   },
+
+  importLensProfileFiles: async (
+    files: File[]
+  ): Promise<{
+    imported: { id: string; name: string; make: string; source: string }[];
+    skipped: { file: string; reason: string }[];
+    count: number;
+  }> => {
+    const form = new FormData();
+    for (const f of files) {
+      form.append("files", f, f.name);
+    }
+    const res = await fetch(`${API_BASE}/api/lens-profiles/import`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  },
+
+  syncLensfunDatabase: () =>
+    req<{
+      ok: boolean;
+      filesDownloaded: number;
+      totalLensfunProfiles: number;
+      errors: string[];
+    }>("/api/lens-profiles/sync-lensfun", { method: "POST" }),
 
   openExportFolder: (path: string) =>
     req<{ ok: boolean; path: string }>("/api/export/open-folder", {

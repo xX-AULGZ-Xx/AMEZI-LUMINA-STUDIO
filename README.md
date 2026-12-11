@@ -1,10 +1,20 @@
-# AMEZI Lumina Studio (`v2.7.2`) & Mobile (`v1.6.0`)
+# AMEZI Lumina Studio (`v2.8.0`) & Mobile (`v1.7.0`)
 
-**AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
+**AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.7.2` · Mobile `v1.6.0`)
+## Key Highlights (Desktop `v2.8.0` · Mobile `v1.7.0`)
+
+### 3-Zone Pro Studio Topbar, Unified Settings Hub & Print/Social Studio v2 (`v2.8.0`)
+- **3-Zone Pro Studio Header:** Mathematically centered macOS / DaVinci Resolve-style dark inset **Segmented Pill** workspace tabs (`Library`, `Develop`, `Print & Social`, `Backdrop`) with crisp icons, compact non-truncating `AMEZI Lumina` brand lockup + Catalog switcher pill, and 3 grouped right-side clusters (`Mobile · Tether` | `Settings · Shortcuts` | `Import · Export (N)`). **Local AI Models (Zero-Credit ONNX)** are unified directly inside **Settings → Local AI Models** alongside GPU & Cache telemetry (with automatic GB display).
+- **Print & Social Studio v2 (`12 Frames` · `12 Collage Templates` · `60fps Interactive Slot Pan & Zoom`):**
+  - **12 Pro Frame Styles** (`Camera EXIF`, `Glass Blur`, `Ambient Color`, `Polaroid`, `Instax Wide`, `35mm Film`, `120 Medium Format`, `Cinema 2.39`, `Editorial Mag`, `Gallery Mat`, `Double Rule`, `Minimal Thin`) in a 2-column visual picker, with real Catalog EXIF extraction (`Leica Split` / `Minimal Center`, per-field toggles & custom overrides), custom color picker, PNG Studio Logo, drop shadow, corner radius, font scale, and Built-in + Custom Saved Presets.
+  - **12 Social Collage & Story Templates** (`4-Cut Strip`, `3-Cut Strip`, `2-Up Vertical/Side`, `Triptych`, `Editorial Trio`, `Hero + 2/3 Bot`, `Grid 2×2 / 2×3 / 3×3`, `Inset Overlap`, `4:6` & `6:4` Print Postcards, `Solid / Glass Blur / Ambient` backgrounds, `Top-Safe` face crop) with **60fps Real-Time Per-Slot Pan & Zoom** (click/drag any slot directly on the preview, scroll wheel to zoom `1.0×–2.5×`, or scrub sliders — 1:1 WYSIWYG with high-res export).
+  - Multi-page Contact Sheet PDF/JPEG preview (`Page 1/N`) & slide-by-slide IG Seamless Carousel preview, Photo Order Queue, and Native Windows `Browse...` + `Open Folder`.
+- **Pro Hybrid Lens Profiles Engine (`132 Built-in` + `Lensfun 1,500+` + `Auto-Crop Black Edges`):**
+  - **132 calibrated built-in studio lenses** offline (Canon RF/EF, Sony FE/E, Nikon Z/F, Fujifilm XF/GF, Sigma Art/C/S, Tamron Di III/SP, Viltrox, Samyang, Leica, Lumix, OM System), **Lensfun Open-Source XML (`.xml`)** parser + 1-click **`Sync Lensfun`** offline DB download (**1,500+ lenses**), uncapped Adobe `.lcp` discovery, multi-file `.lcp / .xml` import, and **mount/focal/brand-aware EXIF Auto-Match**.
+  - **Lightroom-Style Make + Model + Search Picker** with live optical `k1 / v1` readout and **1:1 Automatic Edge Auto-Scale/Crop** (eliminates black radial distortion borders automatically in both WebGL2 Live Preview and 16-bit Export).
 
 ### Electron Native Chromium Shell, Safe Studio UI + ANGLE OpenGL & Adaptive Workspace (`v2.7.2`)
 - **Electron Native Chromium Shell + Headless Python Sidecar (`amezi_worker.exe`):** Dedicated Electron desktop runtime (`apps/desktop/electron/main.cjs` + `preload.cjs`) paired with a lean headless FastAPI worker (zero WinForms/WebView2 overhead, Win32 parent-PID orphan watchdog, and safe WebGL2 context lifecycle). Defaults to **Safe Studio UI + ANGLE OpenGL (`--use-angle=gl`, `--disable-gpu-rasterization`, SkiaGraphite & DirectComposition overlays disabled)** so scrollable UI panels stay 100% solid while WebGL2 16-bit Develop stays 100% Hardware GPU-accelerated — with a **Display & GPU Renderer Mode** switcher (`ANGLE OpenGL` / `ANGLE D3D11` / `Software Compatibility`) + 1-click **Restart** in Settings → General.
@@ -82,7 +92,9 @@
 - 468-pt AI Face Reshape & Zero-Halo AI Body Reshape with **Hybrid LaMa / Telea Auto-Gen Background Fill**.
 - AI Backdrop Replace (Solid / Spotlight / Custom Image + Hair Spill Suppress), AI Sky Replacement, 3D Studio Relighting, AI Lens Blur, AI Virtual Makeup, AI Denoise, Magic Eraser, and AI Smart Culling / Batch Color Match.
 
-### AMEZI Lumina Mobile (Android APK `v1.6.0` — `apps/mobile/`)
+### AMEZI Lumina Mobile (Android APK `v1.7.0` — `apps/mobile/`)
+- **Full Material UI (MUI v6 + `@mui/icons-material` Rounded) Redesign (`v1.7.0`):**
+  - Complete migration of App Shell, all 4 pages (`Library`, `Develop`, `Tether`, `Settings`), and all 3 sheets/dialogs (`Export`, `Copy/Versions`, `QR Scanner`) to **MUI v6** with a custom **Pro Studio Dark Neutral Charcoal** theme (`#16171a` / `#1e2024` / `#38bdf8`, zero elevation washout), tree-shaken `@mui/icons-material` Rounded icons, responsive Portrait `BottomNavigation` + Landscape Left Navigation Rail, MUI Bottom `Drawer`s, `Dialog`, `Snackbar` + `Alert` toasts, and custom touch-ergonomic **`StudioSlider`** (bipolar zero-mark, double-tap reset, light haptic detent) while preserving 60fps WebGL2 Develop & all 6 custom touch-canvas widgets (`~20.9 MB` signed `arm64-v8a` APK).
 - **Full Lightroom Mobile (LrM) Pro Suite (`v1.6.0`):**
   - **Undo / Redo History (`↩` / `↪`, 30 steps)**, **3-State Floating HUD (`Live RGB Histogram → EXIF Info → Hidden`)** with **Highlight/Shadow Clipping Warning (`▲ Clip`, Red/Blue)**, **Draggable Split-View Before/After**, **Photo Versions (Snapshots)** persisted in IndexedDB, and **Double-Tap Slider Reset**.
   - **Interactive Touch Tone Curve (`RGB / R / G / B` + Quick Curves)** and **3-Way Color Grading Wheels (`Shadows / Midtones / Highlights` + Luminance / Blending / Balance)** running at 60fps in WebGL2 GLES3.
@@ -135,7 +147,7 @@
 ## Architecture
 
 - **`apps/desktop/`** — Electron Native Shell (`electron/main.cjs`, `preload.cjs`), React 18, TypeScript, Vite, Zustand, and custom 16-bit WebGL2 `RGBA16F` Develop renderer
-- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.6.0`, `arm64-v8a`), Mobile WebGL2 GLES3 Develop renderer (Tone Curve LUT, 3-Way Color Grading, Split/Clipping, Manual & ONNX AI Masks), Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, QR Scanner, Immich & PC Sync client, and IndexedDB library
+- **`apps/mobile/`** — Capacitor 6 Android APK (`v1.7.0`, `arm64-v8a`), **Material UI v6 + `@mui/icons-material`**, Mobile WebGL2 GLES3 Develop renderer (Tone Curve LUT, 3-Way Color Grading, Split/Clipping, Manual & ONNX AI Masks), Native Java Tether (Sony SDIO / Canon / Nikon PTP, FTP, CCAPI, Folder), Structured RAW Extractor, SAF Export Folder plugin, QR Scanner, Immich & PC Sync client, and IndexedDB library
 - **`backend/`** — Python 3.12 FastAPI local worker (`worker_entrypoint.py`), SQLite Multi-Catalog, `rawpy` 16-bit RAW pipeline, `onnxruntime-directml` / CUDA / OpenCV AI stages, Backdrop Studio, Tethering Engine, Auto-Updater, and parallel Batch Export queue
 - **`installer/`** — Headless PyInstaller worker (`amezi_worker.spec`), `@electron/packager` Chromium packager, and Inno Setup 6 Windows installer (`amezi_lumina_setup.iss` / `build_installer.ps1`)
 - **`shared/schemas/`** — Shared JSON schema for non-destructive `EditRecipe`
@@ -164,7 +176,7 @@ npm run electron:dev
 
 ### 3. Tests & Verification
 ```powershell
-# Backend test suite (96 unit & integration tests)
+# Backend test suite (107+ unit & integration tests)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 

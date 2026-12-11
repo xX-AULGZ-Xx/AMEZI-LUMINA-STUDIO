@@ -1,5 +1,20 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Cpu, Database, Download, FolderPlus, HelpCircle, Pause, Play, Radio, Settings, Smartphone, X } from "lucide-react";
+import {
+  Database,
+  Download,
+  FolderPlus,
+  HelpCircle,
+  LayoutGrid,
+  Pause,
+  Play,
+  Printer,
+  Radio,
+  Settings,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { studioApi, type MobileSyncStatus, type UpdateCheckResult } from "./api/client";
 import { CopySettingsModal } from "./components/CopySettingsModal";
 import { MobileSyncModal } from "./components/MobileSyncModal";
@@ -59,9 +74,6 @@ const BatchExportModal = lazy(() =>
 const ImportModal = lazy(() =>
   import("./components/ImportModal").then((m) => ({ default: m.ImportModal }))
 );
-const ModelsModal = lazy(() =>
-  import("./components/ModelsModal").then((m) => ({ default: m.ModelsModal }))
-);
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
@@ -76,7 +88,6 @@ export const App: React.FC = () => {
     );
   }
 
-  const [modelsOpen, setModelsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [tetherModalOpen, setTetherModalOpen] = useState(false);
@@ -141,7 +152,6 @@ export const App: React.FC = () => {
     mode,
     setMode,
     backendStatus,
-    accelerator,
     catalogs,
     activeCatalog,
     switchCatalog,
@@ -369,10 +379,6 @@ export const App: React.FC = () => {
           setSettingsOpen(false);
           return;
         }
-        if (modelsOpen) {
-          setModelsOpen(false);
-          return;
-        }
         if (tetherModalOpen) {
           setTetherModalOpen(false);
           return;
@@ -517,7 +523,6 @@ export const App: React.FC = () => {
     setExportModalOpen,
     shortcutsOpen,
     settingsOpen,
-    modelsOpen,
     tetherModalOpen,
     updateModalOpen,
   ]);
@@ -633,33 +638,40 @@ export const App: React.FC = () => {
     void studioApi.updateTetherConfig({ activeSourceId: activeId }).catch(() => {});
   }, [tetherStatus.active, tetherStatus.copyMode, activeId]);
 
+  const rawBrand = (studioSettings.studioName || "").trim();
+  const isDefaultBrand = !rawBrand || rawBrand.toLowerCase() === "amezi lumina studio";
+
   return (
     <div className="studio-shell">
       <header className="topbar">
-        <div className="brand">
-          <img
-            src="/logo.png"
-            alt={studioSettings.studioName || "AMEZI Lumina Studio"}
-            style={{ width: 22, height: 22, borderRadius: 5, display: "block", objectFit: "contain" }}
-          />
-          <span>{(studioSettings.studioName || "AMEZI Lumina Studio").toUpperCase()}</span>
+        {/* Zone 1 (Left): Compact Brand Lockup + Hairline Divider + Catalog Switcher */}
+        <div className="topbar-left">
+          <div className="brand" title={rawBrand || "AMEZI Lumina Studio"}>
+            <img
+              src="/logo.png"
+              alt={rawBrand || "AMEZI Lumina Studio"}
+              className="brand-logo"
+            />
+            {isDefaultBrand ? (
+              <span className="brand-title">
+                <strong>AMEZI</strong> <span className="brand-sub">Lumina</span>
+              </span>
+            ) : (
+              <span className="brand-title">
+                <strong>{rawBrand}</strong>
+              </span>
+            )}
+          </div>
+
+          <span className="topbar-divider" aria-hidden="true" />
+
           <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              marginLeft: 6,
-              padding: "2px 6px",
-              borderRadius: 5,
-              background: "rgba(255,255,255,0.05)",
-              border: "1px solid var(--border)",
-            }}
+            className="catalog-pill"
             title="Switch or create a separate Studio Catalog (.lumina_catalog.db)"
           >
-            <Database size={11} color="var(--accent)" />
+            <Database size={12} className="catalog-pill-icon" />
             <select
-              className="zoom-select"
-              style={{ border: "none", background: "transparent", padding: "1px 2px", fontSize: 11 }}
+              className="catalog-select"
               value={activeCatalog}
               onChange={(e) => {
                 const v = e.target.value;
@@ -674,44 +686,54 @@ export const App: React.FC = () => {
               }}
             >
               {catalogs.map((c) => (
-                <option key={c} value={c} style={{ background: "#1e1e1e", color: "#fff" }}>
+                <option key={c} value={c} style={{ background: "#1e2024", color: "#f0f2f5" }}>
                   {c}
                 </option>
               ))}
-              <option value="__new__" style={{ background: "#1e1e1e", color: "#60a5fa" }}>
+              <option value="__new__" style={{ background: "#1e2024", color: "#38bdf8" }}>
                 + New Catalog...
               </option>
             </select>
           </div>
         </div>
 
-        <nav className="mode-tabs">
+        {/* Zone 2 (Center): macOS / DaVinci Resolve Dark Inset Segmented Pill */}
+        <nav className="mode-tabs" aria-label="Studio Workspaces">
           <button
             className={`mode-tab ${mode === "library" ? "active" : ""}`}
             onClick={() => setMode("library")}
+            title="Library Grid & Culling (G)"
           >
-            Library
+            <LayoutGrid size={13} className="mode-tab-icon" />
+            <span>Library</span>
           </button>
           <button
             className={`mode-tab ${mode === "develop" ? "active" : ""}`}
             onClick={() => setMode("develop")}
+            title="16-bit WebGL2 Develop Studio (D)"
           >
-            Develop
+            <SlidersHorizontal size={13} className="mode-tab-icon" />
+            <span>Develop</span>
           </button>
           <button
             className={`mode-tab ${mode === "print" ? "active" : ""}`}
             onClick={() => setMode("print")}
+            title="Print, Frames, Collage & IG Carousel Studio"
           >
-            Print &amp; Social
+            <Printer size={13} className="mode-tab-icon" />
+            <span>Print &amp; Social</span>
           </button>
           <button
             className={`mode-tab ${mode === "backdrop" ? "active" : ""}`}
             onClick={() => setMode("backdrop")}
+            title="Event Backdrop, Auto-Print & Immich Booth"
           >
-            Backdrop
+            <Sparkles size={13} className="mode-tab-icon" />
+            <span>Backdrop</span>
           </button>
         </nav>
 
+        {/* Zone 3 (Right): 3 Clean Grouped Clusters */}
         <div className="topbar-actions">
           {previewQueue.status !== "idle" && previewQueue.total > 0 && (
             <div
@@ -739,8 +761,8 @@ export const App: React.FC = () => {
               />
               <span>
                 {previewQueue.reason === "export"
-                  ? `Previews Paused (${previewQueue.completed}/${previewQueue.total})`
-                  : `Previews ${previewQueue.completed}/${previewQueue.total}`}
+                  ? `Paused (${previewQueue.completed}/${previewQueue.total})`
+                  : `${previewQueue.completed}/${previewQueue.total}`}
               </span>
               {previewQueue.reason !== "export" && (
                 <button
@@ -790,81 +812,96 @@ export const App: React.FC = () => {
               />
             </div>
           )}
+
           {updateInfo?.status === "update_available" &&
             updateInfo.latestVersion !== skippedVersion && (
               <button
-                className="btn"
+                className="topbar-update-pill"
                 onClick={() => setUpdateModalOpen(true)}
                 title={`AMEZI Lumina Studio v${updateInfo.latestVersion} is available — click to view release notes & update`}
-                style={{
-                  padding: "4px 9px",
-                  fontSize: 11,
-                  fontWeight: 700,
-                  borderRadius: 999,
-                  background: "rgba(16, 185, 129, 0.16)",
-                  border: "1px solid rgba(52, 211, 153, 0.65)",
-                  color: "#6ee7b7",
-                  gap: 5,
-                }}
               >
-                <Download size={12} /> Update v{updateInfo.latestVersion}
+                <Download size={12} />
+                <span>v{updateInfo.latestVersion}</span>
               </button>
             )}
-          <button
-            className="btn"
-            style={{ padding: "5px 7px" }}
-            onClick={() => setSettingsOpen(true)}
-            title="Studio System Settings (Ctrl+,)"
-          >
-            <Settings size={14} />
-          </button>
-          <button
-            className="btn"
-            style={{ padding: "5px 7px" }}
-            onClick={() => setShortcutsOpen(true)}
-            title="Keyboard Shortcuts (?)"
-          >
-            <HelpCircle size={14} />
-          </button>
-          <button
-            className="status-pill"
-            style={{ cursor: "pointer" }}
-            onClick={() => setModelsOpen(true)}
-            title="Manage Local ONNX AI Models (DirectML GPU)"
-          >
-            <span className={`status-dot ${backendStatus === "ready" ? "" : "offline"}`} />
-            {backendStatus === "ready" ? accelerator : "Worker Offline"}
-            <Cpu size={12} style={{ marginLeft: 2 }} />
-          </button>
-          <button
-            className="btn"
-            onClick={() => setMobileSyncOpen(true)}
-            title="Receive Photos from AMEZI Lumina Mobile App (Wi-Fi LAN / Tailscale / USB)"
-          >
-            <Smartphone size={13} />
-            {mobileSyncStatus && mobileSyncStatus.receivedCount > 0
-              ? `Mobile (${mobileSyncStatus.receivedCount})`
-              : "Mobile Sync"}
-          </button>
-          <button
-            className={`btn ${tetherStatus.active ? "btn-primary" : ""}`}
-            onClick={() => setTetherModalOpen(true)}
-            title="Pro Live Tethering — Direct USB Camera, digiCamControl Remote, or Watched Folder"
-            style={
-              tetherStatus.active
-                ? { background: tetherStatus.paused ? "#b45309" : "#059669", borderColor: "transparent" }
-                : undefined
-            }
-          >
-            <Radio size={13} />
-            {tetherStatus.active ? `Tether (${tetherStatus.importedCount})` : "Tether"}
-          </button>
-          <button className="btn" onClick={() => setImportModalOpen(true)}>
-            <FolderPlus size={14} /> Import
-          </button>
-          <button className="btn btn-primary" onClick={() => setExportModalOpen(true)}>
-            <Download size={14} /> Batch Export {selectedIds.length > 0 ? `(${selectedIds.length})` : ""}
-          </button>
+
+          {/* Cluster 1: Studio Connections (Mobile · Tether) */}
+          <div className="topbar-conn-group">
+            <button
+              className={`topbar-conn-btn ${mobileSyncStatus && mobileSyncStatus.receivedCount > 0 ? "is-accent" : ""}`}
+              onClick={() => setMobileSyncOpen(true)}
+              title="Receive Photos from AMEZI Lumina Mobile App (Wi-Fi LAN / Tailscale / USB)"
+            >
+              <Smartphone size={13} />
+              <span className="topbar-conn-label">Mobile</span>
+              {mobileSyncStatus && mobileSyncStatus.receivedCount > 0 && (
+                <span className="topbar-mini-badge">{mobileSyncStatus.receivedCount}</span>
+              )}
+            </button>
+
+            <span className="topbar-conn-sep" aria-hidden="true" />
+
+            <button
+              className={`topbar-conn-btn ${
+                tetherStatus.active ? (tetherStatus.paused ? "is-warn" : "is-live") : ""
+              }`}
+              onClick={() => setTetherModalOpen(true)}
+              title="Pro Live Tethering — Direct USB Camera, digiCamControl Remote, or Watched Folder"
+            >
+              <Radio size={13} />
+              <span className="topbar-conn-label">Tether</span>
+              {tetherStatus.active && (
+                <span className="topbar-mini-badge live">{tetherStatus.importedCount}</span>
+              )}
+            </button>
+          </div>
+
+          <span className="topbar-divider" aria-hidden="true" />
+
+          {/* Cluster 2: System Utilities (Ghost Icons) */}
+          <div className="topbar-icon-group">
+            <button
+              className="topbar-ghost-btn"
+              onClick={() => setSettingsOpen(true)}
+              title="Studio System Settings (Ctrl+,)"
+              aria-label="Studio System Settings"
+            >
+              <Settings size={15} />
+            </button>
+            <button
+              className="topbar-ghost-btn"
+              onClick={() => setShortcutsOpen(true)}
+              title="Keyboard Shortcuts (?)"
+              aria-label="Keyboard Shortcuts"
+            >
+              <HelpCircle size={15} />
+            </button>
+          </div>
+
+          <span className="topbar-divider" aria-hidden="true" />
+
+          {/* Cluster 3: Primary Workflow Actions */}
+          <div className="topbar-cta-group">
+            <button
+              className="btn topbar-import-btn"
+              onClick={() => setImportModalOpen(true)}
+              title="Import Photos / Folders into Catalog"
+            >
+              <FolderPlus size={14} />
+              <span>Import</span>
+            </button>
+            <button
+              className="btn btn-primary topbar-export-btn"
+              onClick={() => setExportModalOpen(true)}
+              title="Open Batch Export Studio"
+            >
+              <Download size={14} />
+              <span>Export</span>
+              {selectedIds.length > 0 && (
+                <span className="topbar-count-badge">{selectedIds.length}</span>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -912,7 +949,6 @@ export const App: React.FC = () => {
           <PrintSocialView />
         )}
         <ImportModal />
-        <ModelsModal open={modelsOpen} onClose={() => setModelsOpen(false)} />
         <SettingsModal
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}

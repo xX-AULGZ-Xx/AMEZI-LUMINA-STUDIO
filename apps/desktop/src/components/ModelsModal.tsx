@@ -102,9 +102,19 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
   };
 
   return (
-    <div className="modal-backdrop">
-      <div className="modal-card" style={{ width: 580 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card"
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: "min(580px, 92vw)",
+          maxHeight: "88vh",
+          display: "flex",
+          flexDirection: "column",
+          overflow: "hidden",
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexShrink: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Cpu size={16} color="var(--accent)" />
             <h3 style={{ fontSize: 15 }}>Local AI Models (Zero-Credit ONNX)</h3>
@@ -124,6 +134,7 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
             color: "var(--text-1)",
             display: "flex",
             justifyContent: "space-between",
+            flexShrink: 0,
           }}
         >
           <span>
@@ -156,9 +167,10 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
               justifyContent: "space-between",
               gap: 8,
               flexWrap: "wrap",
+              flexShrink: 0,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <HardDrive size={13} color="var(--accent)" />
               <span>
                 <strong>RAM LRU:</strong> {cacheStats.ramItems}/{cacheStats.ramMaxItems} ({cacheStats.ramMb} MB ·{" "}
@@ -166,7 +178,11 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
               </span>
               <span style={{ color: "var(--text-2)" }}>|</span>
               <span>
-                <strong>Disk Cache:</strong> {cacheStats.diskFiles} files ({cacheStats.diskMb} MB)
+                <strong>Disk Cache:</strong> {cacheStats.diskFiles} files (
+                {cacheStats.diskMb >= 1024
+                  ? `${(cacheStats.diskMb / 1024).toFixed(2)} GB`
+                  : `${cacheStats.diskMb} MB`}
+                )
               </span>
             </div>
             <div style={{ display: "flex", gap: 5 }}>
@@ -204,6 +220,7 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
               display: "flex",
               flexDirection: "column",
               gap: 8,
+              flexShrink: 0,
             }}
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -342,7 +359,17 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
           <div style={{ color: "var(--reject)", fontSize: 11 }}>{errorMsg}</div>
         )}
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+            paddingRight: 4,
+          }}
+        >
           {models.map((m) => {
             const isDownloading = downloadingId === m.id;
             return (
@@ -397,7 +424,7 @@ export const ModelsModal: React.FC<ModelsModalProps> = ({ open, onClose }) => {
           })}
         </div>
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexShrink: 0 }}>
           <span style={{ fontSize: 11, color: "var(--text-2)" }}>
             Downloaded models activate immediately on {accelerator || "GPU"} without restarting.
           </span>

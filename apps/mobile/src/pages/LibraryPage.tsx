@@ -1,20 +1,37 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import AddPhotoAlternateRoundedIcon from "@mui/icons-material/AddPhotoAlternateRounded";
+import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
+import CheckBoxRoundedIcon from "@mui/icons-material/CheckBoxRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
+import ContentPasteRoundedIcon from "@mui/icons-material/ContentPasteRounded";
+import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import DnsRoundedIcon from "@mui/icons-material/DnsRounded";
+import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
+import StarRoundedIcon from "@mui/icons-material/StarRounded";
 import {
-  Check,
-  CheckCircle2,
-  CheckSquare,
-  Clipboard,
-  CloudUpload,
-  Download,
-  ImagePlus,
-  Loader2,
-  Search,
-  Server,
-  Sparkles,
-  Star,
-  Trash2,
-  X,
-} from "lucide-react";
+  AppBar,
+  Box,
+  Button,
+  Card,
+  CardContent,
+  Chip,
+  CircularProgress,
+  IconButton,
+  InputAdornment,
+  MenuItem,
+  Paper,
+  Select,
+  Stack,
+  TextField,
+  ToggleButton,
+  ToggleButtonGroup,
+  Toolbar,
+  Typography,
+} from "@mui/material";
 import { ExportModal } from "../components/ExportModal";
 import { useMobileStore } from "../stores/mobileStore";
 import type { MobilePhoto } from "../types/mobile";
@@ -69,24 +86,24 @@ const LibraryTile = React.memo<{
         )}
         {photo.pickFlag === "pick" && (
           <span className="badge ok" style={{ background: "rgba(0,0,0,0.75)" }}>
-            <Check size={9} />
+            <CheckRoundedIcon sx={{ fontSize: 10 }} />
           </span>
         )}
       </div>
       <div style={{ position: "absolute", top: 4, right: 4, display: "flex", gap: 4 }}>
         {(photo.rating ?? 0) > 0 && (
           <span className="badge" style={{ background: "rgba(0,0,0,0.78)", color: "#f59e0b" }}>
-            <Star size={9} fill="#f59e0b" /> {photo.rating}
+            <StarRoundedIcon sx={{ fontSize: 10, color: "#f59e0b" }} /> {photo.rating}
           </span>
         )}
         {photo.immichStatus === "uploading" && (
           <span className="badge accent">
-            <Loader2 size={10} />
+            <CircularProgress size={9} color="inherit" />
           </span>
         )}
         {photo.immichStatus === "uploaded" && (
           <span className="badge ok">
-            <CheckCircle2 size={10} />
+            <CheckCircleRoundedIcon sx={{ fontSize: 11 }} />
           </span>
         )}
         {photo.immichStatus === "error" && <span className="badge err">!</span>}
@@ -228,58 +245,72 @@ export const LibraryPage: React.FC = () => {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-      <header className="mobile-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Sparkles size={17} color="var(--accent)" />
-          <div>
-            <h1>AMEZI Lumina</h1>
-            <div style={{ fontSize: 10, color: "var(--text-2)" }}>
-              {photos.length} photos · {pcHybrid.connected ? "PC Hybrid ON" : "Offline 16-bit"}
-            </div>
-          </div>
-        </div>
-        <div style={{ display: "flex", gap: 6 }}>
-          {photos.length > 0 && (
-            <button
-              className={`btn ${selectMode ? "btn-primary" : ""}`}
-              style={{ padding: "7px 9px", fontSize: 11.5 }}
-              onClick={() => {
-                setSelectMode((v) => !v);
-                setSelectedIds([]);
-              }}
+    <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
+      <AppBar position="static">
+        <Toolbar variant="dense" sx={{ justifyContent: "space-between", gap: 1 }}>
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0 }}>
+            <AutoAwesomeRoundedIcon sx={{ fontSize: 19, color: "primary.main", flexShrink: 0 }} />
+            <Box sx={{ minWidth: 0 }}>
+              <Typography variant="h6" noWrap sx={{ lineHeight: 1.2 }}>
+                AMEZI Lumina
+              </Typography>
+              <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block", fontSize: 10 }}>
+                {photos.length} photos · {pcHybrid.connected ? "PC Hybrid ON" : "Offline 16-bit"}
+              </Typography>
+            </Box>
+          </Stack>
+
+          <Stack direction="row" spacing={0.75} alignItems="center" sx={{ flexShrink: 0 }}>
+            {photos.length > 0 && (
+              <Button
+                variant={selectMode ? "contained" : "outlined"}
+                startIcon={<CheckBoxRoundedIcon sx={{ fontSize: 15 }} />}
+                onClick={() => {
+                  setSelectMode((v) => !v);
+                  setSelectedIds([]);
+                }}
+                sx={{ px: 1.1, fontSize: 11.5 }}
+              >
+                {selectMode ? "Done" : "Select"}
+              </Button>
+            )}
+            <Button
+              variant="contained"
+              startIcon={<AddPhotoAlternateRoundedIcon sx={{ fontSize: 16 }} />}
+              onClick={() => fileRef.current?.click()}
+              sx={{ px: 1.25, fontSize: 11.5 }}
             >
-              <CheckSquare size={14} /> {selectMode ? "Done" : "Select"}
-            </button>
-          )}
-          <button className="btn btn-primary" onClick={() => fileRef.current?.click()}>
-            <ImagePlus size={14} /> Import
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*,.arw,.cr3,.cr2,.nef,.dng,.raf,.orf,.rw2"
-            multiple
-            style={{ display: "none" }}
-            onChange={(e) => void handleFiles(e.target.files)}
-          />
-        </div>
-      </header>
+              Import
+            </Button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*,.arw,.cr3,.cr2,.nef,.dng,.raf,.orf,.rw2"
+              multiple
+              style={{ display: "none" }}
+              onChange={(e) => void handleFiles(e.target.files)}
+            />
+          </Stack>
+        </Toolbar>
+      </AppBar>
 
       {/* Filter Strip */}
       {photos.length > 0 && (
-        <div
-          style={{
+        <Box
+          sx={{
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            padding: "6px 12px",
-            background: "var(--bg-0)",
-            borderBottom: "1px solid var(--border)",
-            gap: 6,
+            px: 1.5,
+            py: 0.75,
+            bgcolor: "background.default",
+            borderBottom: "1px solid",
+            borderColor: "divider",
+            gap: 0.75,
+            flexWrap: "wrap",
           }}
         >
-          <div style={{ display: "flex", gap: 5 }}>
+          <Stack direction="row" spacing={0.6} alignItems="center">
             {(
               [
                 ["all", `All (${photos.length})`],
@@ -287,137 +318,140 @@ export const LibraryPage: React.FC = () => {
                 ["pending_immich", "Pending"],
               ] as const
             ).map(([id, label]) => (
-              <button
+              <Chip
                 key={id}
-                className={`btn ${filter === id ? "btn-primary" : ""}`}
-                style={{ padding: "3px 9px", fontSize: 11 }}
+                label={label}
+                clickable
+                color={filter === id ? "primary" : "default"}
+                variant={filter === id ? "filled" : "outlined"}
                 onClick={() => setFilter(id)}
-              >
-                {label}
-              </button>
+                sx={{ height: 26, fontSize: 11 }}
+              />
             ))}
-          </div>
-          <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
-            <button
-              className="btn"
-              style={{ padding: "3px 8px", fontSize: 11 }}
-              title="Toggle Fit (Full Portrait) / Fill (Square Crop)"
-              onClick={() => updateDisplay({ libraryFit: display.libraryFit === "contain" ? "cover" : "contain" })}
-            >
-              {display.libraryFit === "contain" ? "Fit" : "Fill"}
-            </button>
+          </Stack>
+
+          <Stack direction="row" spacing={0.6} alignItems="center">
+            <Chip
+              label={display.libraryFit === "contain" ? "Fit" : "Fill"}
+              clickable
+              variant="outlined"
+              onClick={() =>
+                updateDisplay({ libraryFit: display.libraryFit === "contain" ? "cover" : "contain" })
+              }
+              sx={{ height: 26, fontSize: 11 }}
+            />
             {pcHybrid.serverUrl && pickedCount > 0 && (
-              <button
-                className="btn"
-                style={{ padding: "3px 8px", fontSize: 11 }}
+              <Chip
+                icon={<DnsRoundedIcon sx={{ fontSize: 13 }} />}
+                label="→ PC"
+                clickable
+                variant="outlined"
                 onClick={() => void sendPickedToPc()}
-                title="Send Picked photos + recipes to PC Studio"
-              >
-                <Server size={12} /> → PC
-              </button>
+                sx={{ height: 26, fontSize: 11 }}
+              />
             )}
             {immich.serverUrl && pickedCount > 0 && (
-              <button
-                className="btn"
-                style={{ padding: "3px 8px", fontSize: 11 }}
+              <Chip
+                icon={<CloudUploadRoundedIcon sx={{ fontSize: 13 }} />}
+                label="Send Picked"
+                clickable
+                variant="outlined"
                 onClick={() => void uploadPickedToImmich()}
-              >
-                <CloudUpload size={12} /> Send Picked
-              </button>
+                sx={{ height: 26, fontSize: 11 }}
+              />
             )}
-          </div>
-        </div>
+          </Stack>
+        </Box>
       )}
 
       {/* Search, Format & Sort Strip */}
       {photos.length > 0 && (
-        <div
-          style={{
+        <Box
+          sx={{
             display: "flex",
             alignItems: "center",
-            padding: "5px 12px",
-            background: "var(--bg-1)",
-            borderBottom: "1px solid var(--border)",
-            gap: 6,
+            px: 1.5,
+            py: 0.65,
+            bgcolor: "background.paper",
+            borderBottom: "1px solid",
+            borderColor: "divider",
+            gap: 0.75,
           }}
         >
-          <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
-            <Search
-              size={12}
-              color="var(--text-2)"
-              style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }}
-            />
-            <input
-              className="input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search filename..."
-              style={{ padding: "4px 22px 4px 24px", fontSize: 11.5 }}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => setSearchQuery("")}
-                style={{
-                  position: "absolute",
-                  right: 4,
-                  top: "50%",
-                  transform: "translateY(-50%)",
-                  background: "transparent",
-                  border: "none",
-                  color: "var(--text-2)",
-                  padding: 2,
-                  cursor: "pointer",
-                  display: "flex",
-                }}
-              >
-                <X size={12} />
-              </button>
-            )}
-          </div>
-          <div style={{ display: "flex", gap: 3, flexShrink: 0 }}>
-            {(
-              [
-                ["all", "All"],
-                ["raw", "RAW"],
-                ["jpg", "JPG"],
-              ] as const
-            ).map(([fmt, label]) => (
-              <button
-                key={fmt}
-                className={`btn ${formatFilter === fmt ? "btn-primary" : ""}`}
-                style={{ padding: "3px 7px", fontSize: 10.5 }}
-                onClick={() => setFormatFilter(fmt)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <select
-            className="select"
+          <TextField
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search filename..."
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              "& .MuiOutlinedInput-input": { py: 0.55, fontSize: 12 },
+            }}
+            InputProps={{
+              startAdornment: (
+                <InputAdornment position="start" sx={{ mr: 0.5 }}>
+                  <SearchRoundedIcon sx={{ fontSize: 15, color: "text.disabled" }} />
+                </InputAdornment>
+              ),
+              endAdornment: searchQuery ? (
+                <InputAdornment position="end">
+                  <IconButton size="small" onClick={() => setSearchQuery("")} edge="end">
+                    <CloseRoundedIcon sx={{ fontSize: 14 }} />
+                  </IconButton>
+                </InputAdornment>
+              ) : undefined,
+            }}
+          />
+
+          <ToggleButtonGroup
+            exclusive
+            value={formatFilter}
+            onChange={(_, val) => {
+              if (val) setFormatFilter(val);
+            }}
+            sx={{ flexShrink: 0 }}
+          >
+            <ToggleButton value="all" sx={{ px: 0.8, py: 0.35, fontSize: 10.5 }}>
+              All
+            </ToggleButton>
+            <ToggleButton value="raw" sx={{ px: 0.8, py: 0.35, fontSize: 10.5 }}>
+              RAW
+            </ToggleButton>
+            <ToggleButton value="jpg" sx={{ px: 0.8, py: 0.35, fontSize: 10.5 }}>
+              JPG
+            </ToggleButton>
+          </ToggleButtonGroup>
+
+          <Select
             value={minRating}
             onChange={(e) => setMinRating(Number(e.target.value))}
-            style={{ width: "auto", padding: "3px 5px", fontSize: 10.5, flexShrink: 0 }}
-            title="Filter by Star Rating"
+            sx={{
+              flexShrink: 0,
+              fontSize: 11,
+              "& .MuiSelect-select": { py: 0.5, pl: 1, pr: "24px !important" },
+            }}
           >
-            <option value={0}>★ All</option>
-            <option value={1}>1★+</option>
-            <option value={3}>3★+</option>
-            <option value={4}>4★+</option>
-            <option value={5}>5★</option>
-          </select>
-          <select
-            className="select"
+            <MenuItem value={0}>★ All</MenuItem>
+            <MenuItem value={1}>1★+</MenuItem>
+            <MenuItem value={3}>3★+</MenuItem>
+            <MenuItem value={4}>4★+</MenuItem>
+            <MenuItem value={5}>5★</MenuItem>
+          </Select>
+
+          <Select
             value={sortMode}
             onChange={(e) => setSortMode(e.target.value as SortMode)}
-            style={{ width: "auto", padding: "3px 6px", fontSize: 11, flexShrink: 0 }}
+            sx={{
+              flexShrink: 0,
+              fontSize: 11,
+              "& .MuiSelect-select": { py: 0.5, pl: 1, pr: "24px !important" },
+            }}
           >
-            <option value="newest">Newest</option>
-            <option value="oldest">Oldest</option>
-            <option value="name">Name A–Z</option>
-          </select>
-        </div>
+            <MenuItem value="newest">Newest</MenuItem>
+            <MenuItem value="oldest">Oldest</MenuItem>
+            <MenuItem value="name">Name A–Z</MenuItem>
+          </Select>
+        </Box>
       )}
 
       <div
@@ -426,32 +460,30 @@ export const LibraryPage: React.FC = () => {
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
       >
         {visiblePhotos.length === 0 ? (
-          <div
-            className="card"
-            style={{
-              marginTop: 28,
-              alignItems: "center",
-              textAlign: "center",
-              padding: "32px 18px",
-            }}
-          >
-            <ImagePlus size={40} color="var(--accent)" />
-            <div style={{ fontSize: 15, fontWeight: 700 }}>
-              {photos.length === 0 ? "Import Photos or Start Tethering" : "No Photos Match Filter"}
-            </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-2)", lineHeight: 1.5 }}>
-              Edit with the exact same 16-bit WebGL2 Bradford WB &amp; Capture One 4-Zone HDR engine as AMEZI Desktop,
-              with persistent local storage and auto-retry Immich upload.
-            </div>
-            <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
-              <button className="btn btn-primary" onClick={() => fileRef.current?.click()}>
-                <ImagePlus size={15} /> Pick from Gallery
-              </button>
-              <button className="btn" onClick={() => setActiveTab("tether")}>
-                Open Tether Studio
-              </button>
-            </div>
-          </div>
+          <Card sx={{ mt: 3 }}>
+            <CardContent sx={{ textAlign: "center", py: 4, px: 2.5 }}>
+              <AddPhotoAlternateRoundedIcon sx={{ fontSize: 44, color: "primary.main", mb: 1 }} />
+              <Typography variant="h6" sx={{ mb: 0.75 }}>
+                {photos.length === 0 ? "Import Photos or Start Tethering" : "No Photos Match Filter"}
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 2, lineHeight: 1.5 }}>
+                Edit with the exact same 16-bit WebGL2 Bradford WB &amp; Capture One 4-Zone HDR engine as AMEZI Desktop,
+                with persistent local storage and auto-retry Immich upload.
+              </Typography>
+              <Stack direction="row" spacing={1} justifyContent="center">
+                <Button
+                  variant="contained"
+                  startIcon={<AddPhotoAlternateRoundedIcon fontSize="small" />}
+                  onClick={() => fileRef.current?.click()}
+                >
+                  Pick from Gallery
+                </Button>
+                <Button variant="outlined" onClick={() => setActiveTab("tether")}>
+                  Open Tether Studio
+                </Button>
+              </Stack>
+            </CardContent>
+          </Card>
         ) : (
           <div style={{ paddingTop: topPad, paddingBottom: bottomPad }}>
             <div
@@ -481,76 +513,85 @@ export const LibraryPage: React.FC = () => {
 
       {/* Multi-Select Floating Batch Bar */}
       {selectMode && selectedIds.length > 0 && (
-        <div
-          style={{
+        <Paper
+          square
+          elevation={6}
+          sx={{
             display: "flex",
             alignItems: "center",
             justifyContent: "space-around",
-            padding: "8px 10px",
-            background: "var(--bg-2)",
-            borderTop: "1px solid var(--accent)",
-            gap: 6,
+            px: 1,
+            py: 0.9,
+            bgcolor: "#272a30",
+            borderTop: "1px solid",
+            borderColor: "primary.main",
+            gap: 0.6,
           }}
         >
-          <button
-            className="btn"
-            style={{ fontSize: 11.5, padding: "6px 8px" }}
+          <Button
+            variant="outlined"
+            startIcon={<CheckRoundedIcon sx={{ fontSize: 14 }} />}
             onClick={() => {
               for (const id of selectedIds) setPhotoFlag(id, "pick");
               setSelectMode(false);
               setSelectedIds([]);
             }}
+            sx={{ px: 1, fontSize: 11.5 }}
           >
-            <Check size={13} /> Pick ({selectedIds.length})
-          </button>
-          <button
-            className="btn"
-            style={{ fontSize: 11.5, padding: "6px 8px" }}
+            Pick ({selectedIds.length})
+          </Button>
+          <Button
+            variant="outlined"
+            startIcon={<ContentPasteRoundedIcon sx={{ fontSize: 14 }} />}
             disabled={!copiedRecipe}
             onClick={() => {
               pasteRecipeToPhotos(selectedIds);
               setSelectMode(false);
               setSelectedIds([]);
             }}
+            sx={{ px: 1, fontSize: 11.5 }}
           >
-            <Clipboard size={13} /> Paste
-          </button>
-          <button
-            className="btn btn-primary"
-            style={{ fontSize: 11.5, padding: "6px 8px" }}
+            Paste
+          </Button>
+          <Button
+            variant="contained"
+            startIcon={<DownloadRoundedIcon sx={{ fontSize: 14 }} />}
             onClick={() => setBatchExportOpen(true)}
+            sx={{ px: 1, fontSize: 11.5 }}
           >
-            <Download size={13} /> Export
-          </button>
+            Export
+          </Button>
           {pcHybrid.serverUrl && (
-            <button
-              className="btn"
-              style={{ fontSize: 11.5, padding: "6px 8px" }}
+            <Button
+              variant="outlined"
+              startIcon={<DnsRoundedIcon sx={{ fontSize: 14 }} />}
               onClick={() => void handleBatchSendPc()}
+              sx={{ px: 1, fontSize: 11.5 }}
             >
-              <Server size={13} /> PC
-            </button>
+              PC
+            </Button>
           )}
-          <button
-            className="btn"
-            style={{ fontSize: 11.5, padding: "6px 8px" }}
+          <Button
+            variant="outlined"
+            startIcon={<CloudUploadRoundedIcon sx={{ fontSize: 14 }} />}
             onClick={() => void handleBatchUpload()}
+            sx={{ px: 1, fontSize: 11.5 }}
           >
-            <CloudUpload size={13} /> Immich
-          </button>
-          <button
-            className="btn"
-            style={{ fontSize: 11.5, padding: "6px 8px", color: "var(--danger)" }}
+            Immich
+          </Button>
+          <IconButton
+            color="error"
             onClick={() => {
               deletePhotos(selectedIds);
               setSelectMode(false);
               setSelectedIds([]);
             }}
           >
-            <Trash2 size={13} />
-          </button>
-        </div>
+            <DeleteOutlineRoundedIcon fontSize="small" />
+          </IconButton>
+        </Paper>
       )}
+
       <ExportModal
         open={batchExportOpen}
         photos={photos.filter((p) => selectedIds.includes(p.id))}
@@ -560,6 +601,6 @@ export const LibraryPage: React.FC = () => {
           setSelectedIds([]);
         }}
       />
-    </div>
+    </Box>
   );
 };

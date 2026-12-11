@@ -37,12 +37,14 @@ from app.core.camera_profiles import (
 )
 from app.core.film_presets import get_builtin_film_presets
 from app.core.lens_profiles import (
+    clear_lens_profile_caches,
     get_user_lens_profiles_dir,
     list_lens_profiles_for_photo,
     parse_lcp_file,
+    parse_lensfun_xml,
     resolve_lens_correction_params,
-    scan_lcp_profiles,
     set_user_lens_profiles_dir,
+    sync_lensfun_database,
 )
 from app.core.backdrop_studio import (
     BackdropConfig,
@@ -98,10 +100,12 @@ from app.core.fs_browser import (
     scan_folder_media,
 )
 from app.core.print_studio import (
+    format_exif_stamp,
     render_contact_sheet_pages,
     render_framed_photo,
     render_graded_pil,
     render_instagram_carousel_slides,
+    render_social_collage,
 )
 from app.core.proofing_gallery import render_client_gallery_html
 from app.core.smart_cull import analyze_catalog_cull
@@ -219,10 +223,12 @@ class AiBatchMatchReq(BaseModel):
 
 
 class PrintStudioReq(BaseModel):
-    mode: str = "contact_sheet"  # "contact_sheet" | "frame" | "carousel"
+    mode: str = "contact_sheet"  # "contact_sheet" | "frame" | "collage" | "carousel"
     itemIds: list[str] = []
     outputDir: str | None = None
     outputName: str = "AMEZI_Print"
+    previewPage: int = 1
+    previewSlide: int = 0  # 0 = stitched full strip, 1..N = individual slide
     # Contact Sheet options
     paperSize: str = "a4_portrait"
     dpi: int = 200
@@ -238,11 +244,35 @@ class PrintStudioReq(BaseModel):
     fitMode: str = "contain"
     contactFormat: str = "pdf"  # "pdf" | "jpeg"
     # Frame options
-    frameStyle: str = "polaroid"  # "polaroid" | "film_35mm" | "gallery_mat"
+    frameStyle: str = "polaroid"  # "polaroid" | "film_35mm" | "gallery_mat" | "camera_exif"
     borderScale: float = 1.0
     caption: str = ""
-    aspectTarget: str = "original"  # "original" | "4:5" | "1:1"
+    aspectTarget: str = "original"  # "original" | "4:5" | "1:1" | "9:16"
     frameFormat: str = "jpeg"  # "jpeg" | "png"
+    # Social Collage & Story options
+    collageTemplate: str = "four_cut_strip"
+    collageAspect: str = "9:16"  # "4:5" | "9:16" | "1:1" | "16:9" | "4:6" | "6:4"
+    collageFormat: str = "jpeg"  # "jpeg" | "png"
+    collageFitMode: str = "cover_top"  # "cover_top" | "cover_center" | "contain"
+    collageBgMode: str = "solid"  # "solid" | "glass_blur" | "ambient"
+    collageHeader: str = ""
+    cellBorderPx: int = 0
+    collageSlotOffsets: dict[str, dict[str, float]] = Field(default_factory=dict)
+    # Shared Pro Styling options
+    dropShadow: bool = False
+    cornerRadius: int = 0
+    fontScale: float = 1.0
+    logoPath: str | None = None
+    accentColor: str = "#e11d48"
+    # EXIF Display & Custom Override options
+    exifLayout: str = "split"  # "split" | "center"
+    showCamera: bool = True
+    showLens: bool = True
+    showExposure: bool = True
+    showDate: bool = False
+    customCamera: str = ""
+    customLens: str = ""
+    customDate: str = ""
     # IG Carousel options
     slideCount: int = 3
     slideAspect: str = "4:5"  # "4:5" | "1:1"
@@ -463,6 +493,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "X-Lut-Size",
             "X-Domain-Min",
             "X-Domain-Max",
+            "X-Print-Total-Pages",
+            "X-Print-Total-Slides",
+            "X-Print-Collage-Layout",
         ],
     )
 
@@ -1787,13 +1820,55 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except Exception as exc:
             dest.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail=f"Invalid .lcp file: {exc}") from exc
-        scan_lcp_profiles.cache_clear()
+        clear_lens_profile_caches()
         return {
             "id": parsed["id"],
             "name": parsed["name"],
             "make": parsed["make"],
             "source": "lcp",
         }
+
+    @app.post("/api/lens-profiles/import")
+    async def import_lens_profile_files(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+        """Import one or more Adobe .lcp or Lensfun .xml lens correction profile files."""
+        imported: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        base_dir = get_user_lens_profiles_dir()
+
+        for file in files:
+            orig_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(file.filename or "custom.lcp").name)
+            low = orig_name.lower()
+            if not (low.endswith(".lcp") or low.endswith(".xml")):
+                skipped.append({"file": orig_name, "reason": "Must be .lcp or .xml"})
+                continue
+            dest = base_dir / orig_name
+            with dest.open("wb") as out_f:
+                shutil.copyfileobj(file.file, out_f)
+            try:
+                if low.endswith(".lcp"):
+                    parsed = parse_lcp_file(dest)
+                    imported.append(
+                        {"id": parsed["id"], "name": parsed["name"], "make": parsed["make"], "source": "lcp"}
+                    )
+                else:
+                    lf_items = parse_lensfun_xml(dest)
+                    if not lf_items:
+                        raise ValueError("No valid <lens> calibration entries found in XML")
+                    for it in lf_items:
+                        imported.append(
+                            {"id": it["id"], "name": it["name"], "make": it["make"], "source": "lensfun"}
+                        )
+            except Exception as exc:
+                dest.unlink(missing_ok=True)
+                skipped.append({"file": orig_name, "reason": str(exc)})
+
+        clear_lens_profile_caches()
+        return {"imported": imported, "skipped": skipped, "count": len(imported)}
+
+    @app.post("/api/lens-profiles/sync-lensfun")
+    async def sync_lensfun_profiles_route() -> dict[str, Any]:
+        """Download official open-source Lensfun XML database packs offline into user lens_profiles dir."""
+        return await asyncio.to_thread(sync_lensfun_database)
 
     # --- Develop Per-Photo Snapshots ---
     @app.get("/api/develop/{vc_id}/snapshots")
@@ -2934,7 +3009,18 @@ connect();
         if not items:
             raise HTTPException(status_code=400, detail="No photos selected for preview")
 
+        headers: dict[str, str] = {
+            "X-Print-Total-Pages": "1",
+            "X-Print-Total-Slides": "1",
+            "Access-Control-Expose-Headers": "X-Print-Total-Pages, X-Print-Total-Slides",
+        }
+
         if body.mode == "contact_sheet":
+            r_cnt = max(1, min(8, int(body.rows)))
+            c_cnt = max(1, min(8, int(body.cols)))
+            per_page = r_cnt * c_cnt
+            total_pages = max(1, (len(items) + per_page - 1) // per_page)
+            page_idx = max(0, min(total_pages - 1, int(body.previewPage) - 1))
             pages = render_contact_sheet_pages(
                 items,
                 paper_size=body.paperSize,
@@ -2950,8 +3036,10 @@ connect();
                 show_page_number=body.showPageNumber,
                 fit_mode=body.fitMode,
                 preview=True,
+                page_index=page_idx,
             )
             preview_img = pages[0]
+            headers["X-Print-Total-Pages"] = str(total_pages)
         elif body.mode == "frame":
             hero = render_graded_pil(items[0], max_edge=960, use_proxy=True)
             preview_img = render_framed_photo(
@@ -2964,11 +3052,64 @@ connect();
                 show_exif=body.showExif,
                 aspect_target=body.aspectTarget,
                 frame_index=1,
+                drop_shadow=body.dropShadow,
+                corner_radius=body.cornerRadius,
+                font_scale=body.fontScale,
+                logo_path=body.logoPath,
+                accent_color=body.accentColor,
+                exif_layout=body.exifLayout,
+                show_camera=body.showCamera,
+                show_lens=body.showLens,
+                show_exposure=body.showExposure,
+                show_date=body.showDate,
+                custom_camera=body.customCamera,
+                custom_lens=body.customLens,
+                custom_date=body.customDate,
             )
+        elif body.mode == "collage":
+            imgs = [render_graded_pil(it, max_edge=960, use_proxy=True) for it in items[:9]]
+            collage_exif = (
+                format_exif_stamp(
+                    items[0],
+                    show_camera=body.showCamera,
+                    show_lens=body.showLens,
+                    show_exposure=body.showExposure,
+                    show_date=body.showDate,
+                    custom_camera=body.customCamera,
+                    custom_lens=body.customLens,
+                    custom_date=body.customDate,
+                )
+                if body.showExif
+                else ""
+            )
+            collage_layout: dict[str, Any] = {}
+            preview_img = render_social_collage(
+                imgs,
+                template=body.collageTemplate,
+                aspect=body.collageAspect,
+                bg_color=body.bgColor,
+                bg_mode=body.collageBgMode,
+                fit_mode=body.collageFitMode,
+                margin_pct=body.marginPct,
+                gutter_pct=body.gutterPct,
+                corner_radius=body.cornerRadius,
+                drop_shadow=body.dropShadow,
+                cell_border_px=body.cellBorderPx,
+                header_title=body.collageHeader,
+                caption=body.caption,
+                font_scale=body.fontScale,
+                logo_path=body.logoPath,
+                exif_text=collage_exif,
+                slot_offsets=body.collageSlotOffsets,
+                layout_out=collage_layout,
+                preview=True,
+            )
+            if collage_layout:
+                headers["X-Print-Collage-Layout"] = json.dumps(collage_layout, separators=(",", ":"))
         else:
             src_items = items[:6] if body.carouselLayout == "multi_strip" else items[:1]
             imgs = [render_graded_pil(it, max_edge=1200, use_proxy=True) for it in src_items]
-            _, preview_img = render_instagram_carousel_slides(
+            slides, guide_img = render_instagram_carousel_slides(
                 imgs,
                 slide_count=body.slideCount,
                 slide_aspect=body.slideAspect,
@@ -2977,10 +3118,15 @@ connect();
                 padding_pct=body.paddingPct,
                 preview=True,
             )
+            headers["X-Print-Total-Slides"] = str(len(slides))
+            if body.previewSlide >= 1 and body.previewSlide <= len(slides):
+                preview_img = slides[body.previewSlide - 1]
+            else:
+                preview_img = guide_img
 
         buf = io.BytesIO()
         preview_img.save(buf, format="JPEG", quality=88)
-        return Response(content=buf.getvalue(), media_type="image/jpeg")
+        return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
 
     @app.post("/api/print/export")
     def print_studio_export(body: PrintStudioReq) -> dict[str, Any]:
@@ -3043,6 +3189,19 @@ connect();
                     show_exif=body.showExif,
                     aspect_target=body.aspectTarget,
                     frame_index=idx,
+                    drop_shadow=body.dropShadow,
+                    corner_radius=body.cornerRadius,
+                    font_scale=body.fontScale,
+                    logo_path=body.logoPath,
+                    accent_color=body.accentColor,
+                    exif_layout=body.exifLayout,
+                    show_camera=body.showCamera,
+                    show_lens=body.showLens,
+                    show_exposure=body.showExposure,
+                    show_date=body.showDate,
+                    custom_camera=body.customCamera,
+                    custom_lens=body.customLens,
+                    custom_date=body.customDate,
                 )
                 stem = Path(it.get("fileName") or f"photo_{idx:02d}").stem
                 dest = out_dir / f"{stem}_{body.frameStyle}.{ext}"
@@ -3051,6 +3210,56 @@ connect();
                 else:
                     framed.save(dest, format="PNG")
                 exported_files.append(str(dest))
+
+        elif body.mode == "collage":
+            c_stage = ColorToneStage()
+            g_stage = GeometryStage()
+            imgs = [
+                render_graded_pil(it, max_edge=2200, use_proxy=False, color_stage=c_stage, geo_stage=g_stage)
+                for it in items[:9]
+            ]
+            collage_exif = (
+                format_exif_stamp(
+                    items[0],
+                    show_camera=body.showCamera,
+                    show_lens=body.showLens,
+                    show_exposure=body.showExposure,
+                    show_date=body.showDate,
+                    custom_camera=body.customCamera,
+                    custom_lens=body.customLens,
+                    custom_date=body.customDate,
+                )
+                if body.showExif
+                else ""
+            )
+            collage_img = render_social_collage(
+                imgs,
+                template=body.collageTemplate,
+                aspect=body.collageAspect,
+                bg_color=body.bgColor,
+                bg_mode=body.collageBgMode,
+                fit_mode=body.collageFitMode,
+                margin_pct=body.marginPct,
+                gutter_pct=body.gutterPct,
+                corner_radius=body.cornerRadius,
+                drop_shadow=body.dropShadow,
+                cell_border_px=body.cellBorderPx,
+                header_title=body.collageHeader,
+                caption=body.caption,
+                font_scale=body.fontScale,
+                logo_path=body.logoPath,
+                exif_text=collage_exif,
+                slot_offsets=body.collageSlotOffsets,
+                preview=False,
+            )
+            ext = "png" if body.collageFormat == "png" else "jpg"
+            fmt = "PNG" if ext == "png" else "JPEG"
+            dest = out_dir / f"{safe_prefix}_{body.collageTemplate}.{ext}"
+            if fmt == "JPEG":
+                collage_img.save(dest, format="JPEG", quality=95)
+            else:
+                collage_img.save(dest, format="PNG")
+            exported_files.append(str(dest))
 
         else:
             src_items = items[:12] if body.carouselLayout == "multi_strip" else items[:1]
