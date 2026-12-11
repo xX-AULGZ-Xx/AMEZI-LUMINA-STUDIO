@@ -1,12 +1,14 @@
-# AMEZI Lumina Studio (`v2.8.1`) & Mobile (`v1.7.0`)
+# AMEZI Lumina Studio (`v2.8.2`) & Mobile (`v1.7.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.1` · Mobile `v1.7.0`)
+## Key Highlights (Desktop `v2.8.2` · Mobile `v1.7.0`)
 
-### Finger-Tracking Photo Switching, Post-Import 16-bit RAW Pipeline & Sticky Develop Inspector (`v2.8.1`)
+### Electron Native D3D11 Compositor Fix, Finger-Tracking Browsing & Post-Import 16-bit RAW Pipeline (`v2.8.2`)
+- **Rock-Solid Native D3D11 Electron Display Renderer (Zero Black Tile Glitches):**
+  - Switched Electron 45's default renderer to **Native D3D11 (Chrome/Edge Default)** by removing legacy ANGLE-OpenGL / partial-rasterization flags (`--use-angle=gl`, `--disable-gpu-rasterization`, `--disable-zero-copy`) that caused black compositor rectangles on Windows 11, with automatic `GPUCache / ShaderCache / DawnGraphiteCache` purge on version upgrade or mode switch — plus selectable `D3D11 Safe (No DirectComposition)` and `Software Compatibility (CPU)` fallbacks in **Settings → General**.
 - **Zero-Lag Finger-Tracking Photo Browsing & Jump-Select (2,000+ Photos):**
   - **Horizontally Virtualized Filmstrip:** Mounts only ~30 visible thumbnails instead of 2,000+ DOM nodes with `React.memo(FilmstripCard)`, O(1) `scrollLeft` centering, `WeakMap`-cached `getRecipeEditStatus`, O(1) `Set` selection lookup in Library Grid, and 250ms debounced session saves.
   - **Hover-Prefetch + 3-Stage Progressive Jump-Select:** Hovering any thumbnail in Filmstrip or Library Grid pre-warms its 2048px `proxy8` JPEG; cold jumps paint the already-cached 320px thumbnail in `0–2ms` (Stage 0) before upgrading to `proxy8` (Stage 1) and 16-bit Linear RAW (Stage 2), with full `AbortController` cancellation on rapid `←/→` flicking, 0ms synchronous RAM hits (`getCachedProxy16` / `getCachedProfileParams`), sequential abortable `±2` pre-cache, camera-model profile caching, and Library Loupe `±3` prefetch.

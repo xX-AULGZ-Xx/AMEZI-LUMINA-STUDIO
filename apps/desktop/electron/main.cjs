@@ -24,44 +24,65 @@ const APP_USER_MODEL_ID = "AMEZI.LuminaStudio.Desktop";
 const STATE_DIR = path.join(os.homedir(), ".amezi_lumina");
 const WINDOW_STATE_PATH = path.join(STATE_DIR, "window_state.json");
 const APP_VERSION = app.getVersion();
-const VALID_GPU_MODES = new Set(["opengl", "safe_d3d11", "compat"]);
+const VALID_GPU_MODES = new Set(["native_d3d11", "safe_d3d11", "compat"]);
 
 const isSmokeTest = process.argv.includes("--smoke-test");
 
-function readSavedGpuMode() {
+function readWindowStateRaw() {
   try {
     if (fs.existsSync(WINDOW_STATE_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(WINDOW_STATE_PATH, "utf-8"));
-      if (parsed && VALID_GPU_MODES.has(parsed.gpuMode)) {
-        return parsed.gpuMode;
-      }
+      if (parsed && typeof parsed === "object") return parsed;
     }
   } catch {
     // ignore corrupt state
   }
-  return "opengl";
+  return {};
 }
 
-const activeGpuMode = readSavedGpuMode();
+const _bootState = readWindowStateRaw();
+const activeGpuMode = VALID_GPU_MODES.has(_bootState.gpuMode) ? _bootState.gpuMode : "native_d3d11";
+
+// Auto-purge stale Electron GPU / Shader caches when upgrading version or switching GPU renderer mode
+// so broken ANGLE/OpenGL shader caches never carry over into Native D3D11!
+try {
+  if (_bootState.lastGpuMode !== activeGpuMode || _bootState.lastGpuVersion !== APP_VERSION) {
+    const userDataDir = app.getPath("userData");
+    for (const dirName of [
+      "GPUCache",
+      "GPUPersistentCache",
+      "GrShaderCache",
+      "ShaderCache",
+      "DawnGraphiteCache",
+      "DawnWebGPUCache",
+    ]) {
+      const p = path.join(userDataDir, dirName);
+      if (fs.existsSync(p)) {
+        fs.rmSync(p, { recursive: true, force: true });
+      }
+    }
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(
+      WINDOW_STATE_PATH,
+      JSON.stringify({ ..._bootState, gpuMode: activeGpuMode, lastGpuMode: activeGpuMode, lastGpuVersion: APP_VERSION }, null, 2),
+      "utf-8"
+    );
+  }
+} catch {
+  // non-fatal
+}
 
 app.setAppUserModelId(APP_USER_MODEL_ID);
 nativeTheme.themeSource = "dark";
 
-// Phase 95: Prevent Chromium Skia Graphite / OOP-R GPU tile eviction on scrollable UI panels
-// when running alongside a 16-bit WebGL2 RGBA16F canvas on Windows.
+// Display & GPU Renderer Mode:
+// - native_d3d11 (default): Pure Chromium/Edge Windows D3D11 pipeline (zero ANGLE-GL / partial-raster hacks).
+// - safe_d3d11: Hardware D3D11 SwapChain with DirectComposition disabled.
+// - compat: Full CPU software fallback.
 if (activeGpuMode === "compat") {
   app.disableHardwareAcceleration();
-  app.commandLine.appendSwitch("disable-features", "SkiaGraphite,CalculateNativeWinOcclusion");
-} else {
-  // Keep WebGL2 16-bit photo rendering 100% Hardware GPU-accelerated while rasterizing
-  // DOM/CSS scrollable panels via rock-solid CPU Skia (immune to D3D11 tile corruption).
-  app.commandLine.appendSwitch("disable-gpu-rasterization");
-  app.commandLine.appendSwitch("disable-zero-copy");
-  app.commandLine.appendSwitch("disable-direct-composition-video-overlays");
-  app.commandLine.appendSwitch("disable-features", "SkiaGraphite,CalculateNativeWinOcclusion");
-  if (activeGpuMode === "opengl") {
-    app.commandLine.appendSwitch("use-angle", "gl");
-  }
+} else if (activeGpuMode === "safe_d3d11") {
+  app.commandLine.appendSwitch("disable-direct-composition");
 }
 
 let mainWin = null;
@@ -508,7 +529,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle("native:set-gpu-mode", (_ev, mode) => {
-    const next = VALID_GPU_MODES.has(mode) ? mode : "opengl";
+    const next = VALID_GPU_MODES.has(mode) ? mode : "native_d3d11";
     saveWindowState({ gpuMode: next });
     return next;
   });

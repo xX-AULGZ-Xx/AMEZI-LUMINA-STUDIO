@@ -13,7 +13,7 @@ export interface NativeMonitorInfo {
   isPrimary: boolean;
 }
 
-export type NativeGpuMode = "opengl" | "safe_d3d11" | "compat";
+export type NativeGpuMode = "native_d3d11" | "safe_d3d11" | "compat";
 
 export interface NativeDesktopInfo {
   isNative: boolean;

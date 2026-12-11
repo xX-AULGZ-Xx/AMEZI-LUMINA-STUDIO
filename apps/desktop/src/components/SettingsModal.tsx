@@ -81,7 +81,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [nativeInfo, setNativeInfo] = useState<NativeDesktopInfo | null>(null);
-  const [selectedGpuMode, setSelectedGpuMode] = useState<NativeGpuMode>("opengl");
+  const [selectedGpuMode, setSelectedGpuMode] = useState<NativeGpuMode>("native_d3d11");
   const { uiScale, setUiScale, resetLayout } = useLayoutStore();
 
   const loadAll = async () => {
@@ -482,9 +482,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 window.setTimeout(() => setSavedNotice(null), 2600);
                               }}
                             >
-                              <option value="opengl">ANGLE OpenGL + Safe Studio UI (Default — Recommended)</option>
-                              <option value="safe_d3d11">ANGLE D3D11 + Safe Studio UI</option>
-                              <option value="compat">Software Compatibility Mode (No GPU Compositing)</option>
+                              <option value="native_d3d11">Native D3D11 (Chrome Default — Recommended)</option>
+                              <option value="safe_d3d11">D3D11 Safe (No DirectComposition)</option>
+                              <option value="compat">Software Compatibility Mode (CPU)</option>
                             </select>
                           </label>
                           {nativeInfo.gpuMode && selectedGpuMode !== nativeInfo.gpuMode && (
