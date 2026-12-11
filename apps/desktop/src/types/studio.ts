@@ -809,6 +809,8 @@ export interface ImportOptions {
   customName?: string;
   conflictMode?: "unique" | "skip" | "overwrite";
   backupDir?: string | null;
+  autoBuildRaw16?: boolean;
+  rawSettings?: RawSettings | null;
 }
 
 export interface ImportJobState {

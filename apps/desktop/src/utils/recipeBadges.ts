@@ -9,6 +9,14 @@ export interface RecipeEditStatus {
 }
 
 const EPS = 1e-3;
+const _EMPTY_STATUS: RecipeEditStatus = {
+  hasDevelop: false,
+  hasCrop: false,
+  hasMaskOrAi: false,
+  anyEdited: false,
+  summary: "",
+};
+const _RECIPE_BADGE_CACHE = new WeakMap<EditRecipe, RecipeEditStatus>();
 
 function isCurveEdited(pts: [number, number][] | undefined): boolean {
   if (!pts || pts.length === 0) return false;
@@ -35,8 +43,10 @@ function anyNonZero(obj: Record<string, unknown> | undefined | null): boolean {
  */
 export function getRecipeEditStatus(recipe: EditRecipe | undefined | null): RecipeEditStatus {
   if (!recipe) {
-    return { hasDevelop: false, hasCrop: false, hasMaskOrAi: false, anyEdited: false, summary: "" };
+    return _EMPTY_STATUS;
   }
+  const cached = _RECIPE_BADGE_CACHE.get(recipe);
+  if (cached) return cached;
 
   const parts: string[] = [];
 
@@ -204,11 +214,13 @@ export function getRecipeEditStatus(recipe: EditRecipe | undefined | null): Reci
   const hasMaskOrAi = maskCount > 0 || healCount > 0 || aiEnabled;
   const anyEdited = hasDevelop || hasCrop || hasMaskOrAi;
 
-  return {
+  const res: RecipeEditStatus = {
     hasDevelop,
     hasCrop,
     hasMaskOrAi,
     anyEdited,
     summary: anyEdited ? `Edited: ${parts.join(", ")}` : "",
   };
+  _RECIPE_BADGE_CACHE.set(recipe, res);
+  return res;
 }

@@ -176,7 +176,34 @@ export const ImportModal: React.FC = () => {
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [presetId, setPresetId] = useState<string>("");
   const [keywordsText, setKeywordsText] = useState("");
+  const [autoBuildRaw16, setAutoBuildRaw16] = useState<boolean>(
+    studioSettings.autoBuildRaw16AfterImport ?? true
+  );
+  const [rawHighlightMode, setRawHighlightMode] = useState<"blend" | "clip" | "rebuild">(
+    studioSettings.defaultRawHighlightMode ?? "blend"
+  );
+  const [rawAutoCa, setRawAutoCa] = useState<boolean>(studioSettings.defaultRawAutoCa ?? true);
+  const [rawHotPixelClean, setRawHotPixelClean] = useState<boolean>(
+    studioSettings.defaultRawHotPixelClean ?? false
+  );
+  const [rawCustomized, setRawCustomized] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Sync per-import RAW defaults from Studio Settings whenever the modal opens
+  useEffect(() => {
+    if (!importModalOpen) return;
+    setAutoBuildRaw16(studioSettings.autoBuildRaw16AfterImport ?? true);
+    setRawHighlightMode(studioSettings.defaultRawHighlightMode ?? "blend");
+    setRawAutoCa(studioSettings.defaultRawAutoCa ?? true);
+    setRawHotPixelClean(studioSettings.defaultRawHotPixelClean ?? false);
+    setRawCustomized(false);
+  }, [
+    importModalOpen,
+    studioSettings.autoBuildRaw16AfterImport,
+    studioSettings.defaultRawHighlightMode,
+    studioSettings.defaultRawAutoCa,
+    studioSettings.defaultRawHotPixelClean,
+  ]);
 
   useEffect(() => {
     saveImportSettings({
@@ -477,6 +504,17 @@ export const ImportModal: React.FC = () => {
     customName,
     conflictMode,
     backupDir: importMode !== "add" && backupEnabled && backupDir.trim() ? backupDir.trim() : null,
+    autoBuildRaw16,
+    rawSettings: rawCustomized
+      ? {
+          profile: "camera_match",
+          profileAmount: 1.0,
+          wbPreset: "as_shot",
+          highlightMode: rawHighlightMode,
+          chromaticAberration: rawAutoCa,
+          hotPixelClean: rawHotPixelClean,
+        }
+      : null,
   });
 
   const handleImportChecked = async () => {
@@ -1305,6 +1343,86 @@ export const ImportModal: React.FC = () => {
                 />
                 <span>Don&apos;t Import Suspected Duplicates</span>
               </label>
+
+              <div
+                style={{
+                  marginTop: 4,
+                  padding: "8px 9px",
+                  borderRadius: 6,
+                  background: "rgba(255, 255, 255, 0.025)",
+                  border: "1px solid var(--border)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    color: "var(--text-2)",
+                  }}
+                >
+                  <span>16-bit RAW Decode (Post-Import)</span>
+                  {rawCustomized && (
+                    <span style={{ color: "var(--accent)", fontSize: 9.5, textTransform: "none" }}>Custom</span>
+                  )}
+                </div>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 11.5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={autoBuildRaw16}
+                    onChange={(e) => setAutoBuildRaw16(e.target.checked)}
+                  />
+                  <span>Auto 16-bit RAW &amp; Camera Match</span>
+                </label>
+
+                <label style={{ fontSize: 11, color: "var(--text-1)", display: "flex", flexDirection: "column", gap: 3 }}>
+                  Highlight Reconstruction
+                  <select
+                    className="select"
+                    value={rawHighlightMode}
+                    onChange={(e) => {
+                      setRawHighlightMode(e.target.value as "blend" | "clip" | "rebuild");
+                      setRawCustomized(true);
+                    }}
+                  >
+                    <option value="blend">Blend (Natural Recovery)</option>
+                    <option value="clip">Clip (Fast Standard)</option>
+                    <option value="rebuild">Rebuild (Strong Recovery)</option>
+                  </select>
+                </label>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={rawAutoCa}
+                      onChange={(e) => {
+                        setRawAutoCa(e.target.checked);
+                        setRawCustomized(true);
+                      }}
+                    />
+                    <span>Auto CA</span>
+                  </label>
+                  <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={rawHotPixelClean}
+                      onChange={(e) => {
+                        setRawHotPixelClean(e.target.checked);
+                        setRawCustomized(true);
+                      }}
+                    />
+                    <span>Hot-Pixel Clean</span>
+                  </label>
+                </div>
+              </div>
             </div>
 
             {importJob && (

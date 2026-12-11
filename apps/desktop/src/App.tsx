@@ -362,6 +362,16 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [backendStatus, previewQueue.status]);
 
+  // Wake preview queue status pill immediately on Batch Re-decode, Folder Sync, or Drag & Drop import
+  useEffect(() => {
+    if (backendStatus !== "ready") return;
+    const onWake = () => {
+      studioApi.getPreviewQueueStatus().then(setPreviewQueue).catch(() => {});
+    };
+    window.addEventListener("amezi:preview-queue-wake", onWake);
+    return () => window.removeEventListener("amezi:preview-queue-wake", onWake);
+  }, [backendStatus]);
+
   // Phase 56: Global Lightroom Classic Keyboard Shortcuts (100% EN + TH layout via e.code)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -741,7 +751,7 @@ export const App: React.FC = () => {
               title={
                 previewQueue.reason === "export"
                   ? "Paused automatically during Batch Export"
-                  : `Generating 16-bit Develop Previews: ${previewQueue.currentFile || ""}`
+                  : `Decoding 16-bit RAW & Camera Match: ${previewQueue.currentFile || ""}`
               }
               style={{
                 position: "relative",

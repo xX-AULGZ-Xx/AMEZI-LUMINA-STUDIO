@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
   Camera,
@@ -270,6 +270,7 @@ export const LibraryView: React.FC = () => {
 
   const activeIndex = items.findIndex((i) => i.id === activeId);
   const activeItem = activeIndex >= 0 ? items[activeIndex] : null;
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   // Non-passive wheel listener for smooth cursor-anchored Loupe zoom
   useEffect(() => {
@@ -286,6 +287,18 @@ export const LibraryView: React.FC = () => {
     setLoupeFullSrc(null);
     setLoupeHdStatus("idle");
   }, [activeId, zoomPan.resetToFit]);
+
+  // Instant ±3 Neighbor Proxy Pre-Cache in Loupe mode so ←/→ culling follows your fingers at 0ms
+  useEffect(() => {
+    if (viewMode !== "loupe" || activeIndex < 0 || items.length < 2) return;
+    const timer = window.setTimeout(() => {
+      for (const offset of [1, -1, 2, -2, 3, -3]) {
+        const neighbor = items[activeIndex + offset];
+        if (neighbor) studioApi.prefetchImage(studioApi.proxyUrl(neighbor.id));
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [viewMode, activeIndex, items]);
 
   // Phase 64: Lightroom Classic 1:1 Progressive Zoom in Library Loupe
   const [loupeFullSrc, setLoupeFullSrc] = useState<string | null>(null);
@@ -592,6 +605,9 @@ export const LibraryView: React.FC = () => {
                           .syncFolder(f.path, false, false)
                           .then(async (res) => {
                             await refreshCatalog();
+                            if (res.added > 0) {
+                              window.dispatchEvent(new CustomEvent("amezi:preview-queue-wake"));
+                            }
                             const msg =
                               res.added > 0
                                 ? `Synced +${res.added} new photo${res.added > 1 ? "s" : ""} from ${f.name}`
@@ -1072,7 +1088,7 @@ export const LibraryView: React.FC = () => {
               </div>
             ) : (
               visibleItems.map((item) => {
-                const isSelected = selectedIds.includes(item.id);
+                const isSelected = selectedSet.has(item.id);
                 return (
                   <div
                     key={item.id}
@@ -1084,6 +1100,7 @@ export const LibraryView: React.FC = () => {
                       if (marqueeJustDraggedRef.current) return;
                       toggleSelectId(item.id, e.ctrlKey || e.metaKey, e.shiftKey);
                     }}
+                    onPointerEnter={() => studioApi.prefetchImage(studioApi.proxyUrl(item.id))}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();

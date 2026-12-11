@@ -23,7 +23,7 @@ const APP_TITLE = "AMEZI Lumina Studio";
 const APP_USER_MODEL_ID = "AMEZI.LuminaStudio.Desktop";
 const STATE_DIR = path.join(os.homedir(), ".amezi_lumina");
 const WINDOW_STATE_PATH = path.join(STATE_DIR, "window_state.json");
-const APP_VERSION = "2.7.2";
+const APP_VERSION = app.getVersion();
 const VALID_GPU_MODES = new Set(["opengl", "safe_d3d11", "compat"]);
 
 const isSmokeTest = process.argv.includes("--smoke-test");
@@ -647,6 +647,12 @@ app.whenReady().then(async () => {
   });
 
   const devUrl = process.env.AMEZI_ELECTRON_DEV_URL;
+  // Clear Chromium HTTP cache on startup so upgrades never serve stale cached index.html/JS bundles
+  try {
+    await mainWin.webContents.session.clearCache();
+  } catch {
+    // ignore cache clear failures
+  }
   void mainWin.loadURL(devUrl || baseUrl);
 });
 

@@ -50,11 +50,12 @@ type Proxy16Result = {
   cameraWbTint: number | null;
 };
 
-const _PROXY16_MAX_ENTRIES = 8;
-const _DECODED_IMG_MAX_ENTRIES = 16;
+const _PROXY16_MAX_ENTRIES = 10;
+const _DECODED_IMG_MAX_ENTRIES = 32;
 const _proxy16Cache = new Map<string, Proxy16Result>();
 const _proxy16Inflight = new Map<string, Promise<Proxy16Result>>();
 const _profileParamsCache = new Map<string, CameraProfileParams>();
+const _profileParamsInflight = new Map<string, Promise<CameraProfileParams>>();
 const _cameraProfilesCache = new Map<
   string,
   { cameraModel: string | null; detectedBrand: string | null; profiles: CameraProfileEntry[] }
@@ -79,6 +80,17 @@ export const studioApi = {
 
   hasCachedProxy16: (vcId: string, maxEdge = 1600, profile?: string, amount?: number): boolean =>
     _proxy16Cache.has(_proxy16Key(vcId, maxEdge, profile, amount)),
+
+  getCachedProxy16: (vcId: string, maxEdge = 1600, profile?: string, amount?: number): Proxy16Result | null => {
+    const key = _proxy16Key(vcId, maxEdge, profile, amount);
+    const hit = _proxy16Cache.get(key);
+    if (hit) {
+      _proxy16Cache.delete(key);
+      _proxy16Cache.set(key, hit);
+      return hit;
+    }
+    return null;
+  },
 
   fetchProxy16: async (
     vcId: string,
@@ -170,9 +182,17 @@ export const studioApi = {
       .catch(() => undefined);
   },
 
-  prefetchProxy16: (vcId: string, maxEdge = 1600, profile?: string, amount?: number): void => {
-    void studioApi.fetchProxy16(vcId, maxEdge, profile, amount).catch(() => {});
-  },
+  prefetchProxy16: (
+    vcId: string,
+    maxEdge = 1600,
+    profile?: string,
+    amount?: number,
+    signal?: AbortSignal
+  ): Promise<void> =>
+    studioApi
+      .fetchProxy16(vcId, maxEdge, profile, amount, signal)
+      .then(() => undefined)
+      .catch(() => undefined),
 
   getCachedImage: (url: string): HTMLImageElement | null => {
     const hit = _decodedImgCache.get(url);
@@ -228,15 +248,16 @@ export const studioApi = {
     void studioApi.loadCachedImage(url).catch(() => {});
   },
 
-  listCameraProfiles: async (vcId: string) => {
-    const hit = _cameraProfilesCache.get(vcId);
+  listCameraProfiles: async (vcId: string, cameraModel?: string | null) => {
+    const cacheKey = cameraModel ? `cam:${cameraModel.trim().toLowerCase()}` : `vc:${vcId}`;
+    const hit = _cameraProfilesCache.get(cacheKey);
     if (hit) return hit;
     const res = await req<{
       cameraModel: string | null;
       detectedBrand: string | null;
       profiles: CameraProfileEntry[];
     }>(`/api/develop/${vcId}/profiles`);
-    _cameraProfilesCache.set(vcId, res);
+    _cameraProfilesCache.set(cacheKey, res);
     if (_cameraProfilesCache.size > 64) {
       const oldest = _cameraProfilesCache.keys().next().value;
       if (oldest !== undefined) _cameraProfilesCache.delete(oldest);
@@ -255,19 +276,40 @@ export const studioApi = {
     return res.json() as Promise<{ id: string; name: string; path: string }>;
   },
 
-  fetchProfileParams: async (vcId: string, profile: string): Promise<CameraProfileParams> => {
+  getCachedProfileParams: (vcId: string, profile: string): CameraProfileParams | null => {
+    const key = `${vcId}:${profile}`;
+    return _profileParamsCache.get(key) ?? null;
+  },
+
+  fetchProfileParams: async (
+    vcId: string,
+    profile: string,
+    signal?: AbortSignal
+  ): Promise<CameraProfileParams> => {
     const key = `${vcId}:${profile}`;
     const hit = _profileParamsCache.get(key);
     if (hit) return hit;
-    const params = await req<CameraProfileParams>(
-      `/api/develop/${vcId}/profile-params?profile=${encodeURIComponent(profile)}`
-    );
-    _profileParamsCache.set(key, params);
-    if (_profileParamsCache.size > 48) {
-      const oldest = _profileParamsCache.keys().next().value;
-      if (oldest !== undefined) _profileParamsCache.delete(oldest);
+    if (!signal) {
+      const inflight = _profileParamsInflight.get(key);
+      if (inflight) return inflight;
     }
-    return params;
+    const p = req<CameraProfileParams>(
+      `/api/develop/${vcId}/profile-params?profile=${encodeURIComponent(profile)}`,
+      signal ? { signal } : undefined
+    )
+      .then((params) => {
+        _profileParamsCache.set(key, params);
+        if (_profileParamsCache.size > 64) {
+          const oldest = _profileParamsCache.keys().next().value;
+          if (oldest !== undefined) _profileParamsCache.delete(oldest);
+        }
+        return params;
+      })
+      .finally(() => {
+        if (!signal) _profileParamsInflight.delete(key);
+      });
+    if (!signal) _profileParamsInflight.set(key, p);
+    return p;
   },
 
   getDetectedPeople: (vcId: string) =>
@@ -324,6 +366,29 @@ export const studioApi = {
       body: JSON.stringify(rawSettings),
     }),
 
+  batchRedecodeRaw: (
+    itemIds: string[],
+    rawSettings?: RawSettings | null,
+    updateRecipe = true
+  ) =>
+    req<{
+      queued: number;
+      status: {
+        status: "idle" | "running" | "paused";
+        reason: string;
+        completed: number;
+        total: number;
+        currentFile: string;
+      };
+    }>("/api/develop/batch-redecode-raw", {
+      method: "POST",
+      body: JSON.stringify({
+        itemIds,
+        rawSettings: rawSettings ?? null,
+        updateRecipe,
+      }),
+    }),
+
   health: () =>
     req<{ status: string; app: string; accelerator: string; providers: string[] }>("/api/health"),
 
@@ -367,6 +432,8 @@ export const studioApi = {
         customName: options.customName ?? "Shoot",
         conflictMode: options.conflictMode ?? "unique",
         backupDir: options.backupDir ?? null,
+        autoBuildRaw16: options.autoBuildRaw16,
+        rawSettings: options.rawSettings ?? null,
       }),
     }),
 
@@ -716,6 +783,10 @@ export const studioApi = {
         defaultExportDir: string;
         defaultImportMode: "add" | "copy" | "move";
         defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
+        autoBuildRaw16AfterImport: boolean;
+        defaultRawHighlightMode: "blend" | "clip" | "rebuild";
+        defaultRawAutoCa: boolean;
+        defaultRawHotPixelClean: boolean;
         defaultExportFormat: "jpeg" | "webp" | "png" | "tiff8" | "tiff16";
         defaultExportQuality: number;
         defaultExportConcurrency: number;

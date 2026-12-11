@@ -1,7 +1,9 @@
 ; AMEZI Lumina Studio — Inno Setup 6 Windows Installer Script
 
 #define MyAppName "AMEZI Lumina Studio"
-#define MyAppVersion "2.8.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "2.8.1"
+#endif
 #define MyAppPublisher "AMEZI Studio"
 #define MyAppExeName "AMEZI_Lumina_Studio.exe"
 
@@ -31,6 +33,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "openwith"; Description: "Register 'Open With AMEZI Lumina Studio' for RAW & Photo files and Folders"; GroupDescription: "Windows Explorer Integration:"
+
+[InstallDelete]
+; Remove stale frontend bundles from previous versions so old hashed JS/CSS never linger
+Type: filesandordirs; Name: "{app}\resources\worker\_internal\frontend_dist"
 
 [Files]
 Source: "dist\AMEZI_Lumina_Studio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

@@ -10,6 +10,8 @@ export interface PersistedDevelopSession {
   refPhotoId: string | null;
   refLayout: PersistedRefLayout;
   refSyncZoom: boolean;
+  histogramCollapsed: boolean;
+  panelOpenMap: Record<string, boolean>;
 }
 
 export interface PersistedStudioSession {
@@ -56,6 +58,8 @@ export function defaultStudioSession(): PersistedStudioSession {
       refPhotoId: null,
       refLayout: "lr",
       refSyncZoom: true,
+      histogramCollapsed: false,
+      panelOpenMap: {},
     },
   };
 }
@@ -116,6 +120,18 @@ export function loadStudioSession(): PersistedStudioSession {
           ? (dev!.refLayout as PersistedRefLayout)
           : def.develop.refLayout,
         refSyncZoom: dev?.refSyncZoom === undefined ? true : Boolean(dev.refSyncZoom),
+        histogramCollapsed: Boolean(dev?.histogramCollapsed),
+        panelOpenMap: (() => {
+          const map: Record<string, boolean> = {};
+          if (dev?.panelOpenMap && typeof dev.panelOpenMap === "object") {
+            for (const [k, v] of Object.entries(dev.panelOpenMap)) {
+              if (typeof k === "string" && typeof v === "boolean") {
+                map[k] = v;
+              }
+            }
+          }
+          return map;
+        })(),
       },
     };
   } catch {
@@ -138,7 +154,15 @@ export function saveStudioSessionPatch(
       lastActiveByCatalog: patch.lastActiveByCatalog
         ? { ...cur.lastActiveByCatalog, ...patch.lastActiveByCatalog }
         : cur.lastActiveByCatalog,
-      develop: patch.develop ? { ...cur.develop, ...patch.develop } : cur.develop,
+      develop: patch.develop
+        ? {
+            ...cur.develop,
+            ...patch.develop,
+            panelOpenMap: patch.develop.panelOpenMap
+              ? { ...cur.develop.panelOpenMap, ...patch.develop.panelOpenMap }
+              : cur.develop.panelOpenMap,
+          }
+        : cur.develop,
     };
     window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(next));
   } catch {

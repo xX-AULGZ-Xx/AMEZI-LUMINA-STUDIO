@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Crop, Sparkles, Star } from "lucide-react";
 import { studioApi } from "../api/client";
 import type { CatalogItem } from "../types/studio";
@@ -13,6 +13,90 @@ interface FilmstripProps {
   onContextMenu?: (e: React.MouseEvent, item: CatalogItem) => void;
 }
 
+interface FilmstripCardProps {
+  item: CatalogItem;
+  isActive: boolean;
+  isSelected: boolean;
+  thumbSize: number;
+  leftPx: number;
+  onCardClick: (id: string, e: React.MouseEvent) => void;
+  onCardContextMenu: (item: CatalogItem, e: React.MouseEvent) => void;
+}
+
+const FilmstripCard = React.memo<FilmstripCardProps>(
+  ({ item, isActive, isSelected, thumbSize, leftPx, onCardClick, onCardContextMenu }) => {
+    const editBadge = getRecipeEditStatus(item.recipe);
+    return (
+      <div
+        className={`filmstrip-item ${isActive ? "active" : isSelected ? "selected" : ""} ${
+          item.pickFlag === "reject" ? "rejected" : ""
+        }`}
+        style={{
+          position: "absolute",
+          top: 0,
+          left: leftPx,
+          height: thumbSize,
+          width: thumbSize,
+        }}
+        onClick={(e) => onCardClick(item.id, e)}
+        onPointerEnter={() => studioApi.prefetchImage(studioApi.proxyUrl(item.id))}
+        onContextMenu={(e) => onCardContextMenu(item, e)}
+        title={`${item.fileName} (${item.copyName})${
+          editBadge.anyEdited ? ` • ${editBadge.summary}` : ""
+        } — Ctrl+Click toggle • Shift+Click range select`}
+      >
+        <img
+          src={studioApi.thumbUrl(item.id)}
+          alt={item.fileName}
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+        />
+        {item.pickFlag !== "unflagged" && (
+          <span className={`filmstrip-flag ${item.pickFlag}`}>
+            {item.pickFlag === "pick" ? "P" : "X"}
+          </span>
+        )}
+        {item.rating > 0 && (
+          <span className="filmstrip-stars">
+            <Star size={9} fill="currentColor" />
+            {item.rating}
+          </span>
+        )}
+        {editBadge.anyEdited && (
+          <span
+            title={editBadge.summary}
+            style={{
+              position: "absolute",
+              bottom: 3,
+              right: 3,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 2,
+              padding: "0px 3px",
+              borderRadius: 3,
+              background: "rgba(15, 23, 42, 0.82)",
+              border: "1px solid rgba(255,255,255,0.22)",
+              color: "#f8fafc",
+              fontSize: 9,
+              fontWeight: 800,
+              lineHeight: "13px",
+              pointerEvents: "none",
+            }}
+          >
+            {editBadge.hasDevelop && <span>±</span>}
+            {editBadge.hasCrop && <Crop size={8} color="#7dd3fc" />}
+            {editBadge.hasMaskOrAi && <Sparkles size={8} color="#fbbf24" />}
+          </span>
+        )}
+      </div>
+    );
+  }
+);
+
+const GAP_PX = 8;
+const OVERSCAN = 8;
+
 export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
   items,
   activeId,
@@ -22,7 +106,8 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
   onContextMenu,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [scrollLeft, setScrollLeft] = useState(0);
+  const [viewportWidth, setViewportWidth] = useState(1200);
   const dragRef = useRef<{
     down: boolean;
     dragging: boolean;
@@ -30,22 +115,59 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
     startScroll: number;
   }>({ down: false, dragging: false, startX: 0, startScroll: 0 });
 
-  // Auto-center active photo whenever activeId changes OR initial items finish loading on reload
+  const thumbSize = Math.max(54, height - 26);
+  const stride = thumbSize + GAP_PX;
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const activeIndex = useMemo(
+    () => (activeId ? items.findIndex((it) => it.id === activeId) : -1),
+    [items, activeId]
+  );
+
+  // Track filmstrip viewport width for horizontal virtualization
   useEffect(() => {
-    if (!activeId || items.length === 0) return;
-    const raf = window.requestAnimationFrame(() => {
-      const el = itemRefs.current[activeId];
-      if (el) {
-        el.scrollIntoView({ behavior: "auto", inline: "center", block: "nearest" });
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeId, items.length]);
+    const el = scrollRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = el.clientWidth;
+      if (w > 0) setViewportWidth(w);
+    };
+    updateWidth();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(updateWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", updateWidth);
+    return () => window.removeEventListener("resize", updateWidth);
+  }, []);
+
+  // Auto-center active photo directly via scrollLeft (O(1), zero scrollIntoView layout reflow!)
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || activeIndex < 0) return;
+    const viewW = el.clientWidth || viewportWidth;
+    const itemCenter = activeIndex * stride + thumbSize * 0.5;
+    const targetLeft = Math.max(0, Math.min(Math.max(0, items.length * stride - viewW), itemCenter - viewW * 0.5));
+    // Only scroll if active item is outside the comfortable inner 60% zone
+    const itemLeft = activeIndex * stride;
+    const itemRight = itemLeft + thumbSize;
+    const curLeft = el.scrollLeft;
+    const curRight = curLeft + viewW;
+    const margin = Math.min(viewW * 0.2, stride * 2);
+    if (itemLeft < curLeft + margin || itemRight > curRight - margin) {
+      el.scrollLeft = targetLeft;
+      setScrollLeft(targetLeft);
+    }
+  }, [activeIndex, items.length, stride, thumbSize, viewportWidth]);
+
+  const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    setScrollLeft(e.currentTarget.scrollLeft);
+  }, []);
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const el = scrollRef.current;
     if (!el) return;
-    // Convert vertical mouse wheel into smooth horizontal filmstrip scroll
     if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
       e.preventDefault();
       el.scrollLeft += e.deltaY * 1.4;
@@ -75,7 +197,6 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
 
   const handleMouseUp = () => {
     dragRef.current.down = false;
-    // Keep dragging flag briefly so onClick can ignore accidental click after drag
     window.setTimeout(() => {
       dragRef.current.dragging = false;
     }, 30);
@@ -85,7 +206,45 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
     scrollRef.current?.scrollBy({ left: deltaPx, behavior: "smooth" });
   };
 
-  const thumbSize = Math.max(54, height - 26);
+  const handleCardClick = useCallback(
+    (id: string, e: React.MouseEvent) => {
+      if (dragRef.current.dragging) return;
+      onSelect(id, e.ctrlKey || e.metaKey, e.shiftKey);
+    },
+    [onSelect]
+  );
+
+  const handleCardContextMenu = useCallback(
+    (item: CatalogItem, e: React.MouseEvent) => {
+      if (!onContextMenu) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onContextMenu(e, item);
+    },
+    [onContextMenu]
+  );
+
+  // Horizontal virtualization window: mount ONLY visible items (~25-35 instead of 2,000+!)
+  const totalWidth = Math.max(0, items.length * stride - (items.length > 0 ? GAP_PX : 0));
+  const startIdx = Math.max(0, Math.floor(scrollLeft / stride) - OVERSCAN);
+  const endIdx = Math.min(items.length - 1, Math.ceil((scrollLeft + viewportWidth) / stride) + OVERSCAN);
+
+  const visibleSlice: React.ReactNode[] = [];
+  for (let i = startIdx; i <= endIdx; i++) {
+    const item = items[i];
+    visibleSlice.push(
+      <FilmstripCard
+        key={item.id}
+        item={item}
+        isActive={item.id === activeId}
+        isSelected={selectedSet.has(item.id)}
+        thumbSize={thumbSize}
+        leftPx={i * stride}
+        onCardClick={handleCardClick}
+        onCardContextMenu={handleCardContextMenu}
+      />
+    );
+  }
 
   return (
     <div className="filmstrip-shell" style={{ height }}>
@@ -100,87 +259,23 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
       <div
         ref={scrollRef}
         className="filmstrip-track"
+        onScroll={handleScroll}
         onWheel={handleWheel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
       >
-        {items.map((item) => {
-          const isActive = item.id === activeId;
-          const isSel = selectedIds.includes(item.id);
-          const editBadge = getRecipeEditStatus(item.recipe);
-          return (
-            <div
-              key={item.id}
-              ref={(el) => {
-                itemRefs.current[item.id] = el;
-              }}
-              className={`filmstrip-item ${isActive ? "active" : isSel ? "selected" : ""} ${
-                item.pickFlag === "reject" ? "rejected" : ""
-              }`}
-              style={{ height: thumbSize, width: thumbSize }}
-              onClick={(e) => {
-                if (dragRef.current.dragging) return;
-                onSelect(item.id, e.ctrlKey || e.metaKey, e.shiftKey);
-              }}
-              onContextMenu={(e) => {
-                if (!onContextMenu) return;
-                e.preventDefault();
-                e.stopPropagation();
-                onContextMenu(e, item);
-              }}
-              title={`${item.fileName} (${item.copyName})${
-                editBadge.anyEdited ? ` • ${editBadge.summary}` : ""
-              } — Ctrl+Click toggle • Shift+Click range select`}
-            >
-              <img
-                src={studioApi.thumbUrl(item.id)}
-                alt={item.fileName}
-                loading="lazy"
-                decoding="async"
-                draggable={false}
-              />
-              {item.pickFlag !== "unflagged" && (
-                <span className={`filmstrip-flag ${item.pickFlag}`}>
-                  {item.pickFlag === "pick" ? "P" : "X"}
-                </span>
-              )}
-              {item.rating > 0 && (
-                <span className="filmstrip-stars">
-                  <Star size={9} fill="currentColor" />
-                  {item.rating}
-                </span>
-              )}
-              {editBadge.anyEdited && (
-                <span
-                  title={editBadge.summary}
-                  style={{
-                    position: "absolute",
-                    bottom: 3,
-                    right: 3,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 2,
-                    padding: "0px 3px",
-                    borderRadius: 3,
-                    background: "rgba(15, 23, 42, 0.82)",
-                    border: "1px solid rgba(255,255,255,0.22)",
-                    color: "#f8fafc",
-                    fontSize: 9,
-                    fontWeight: 800,
-                    lineHeight: "13px",
-                    pointerEvents: "none",
-                  }}
-                >
-                  {editBadge.hasDevelop && <span>±</span>}
-                  {editBadge.hasCrop && <Crop size={8} color="#7dd3fc" />}
-                  {editBadge.hasMaskOrAi && <Sparkles size={8} color="#fbbf24" />}
-                </span>
-              )}
-            </div>
-          );
-        })}
+        <div
+          style={{
+            position: "relative",
+            width: totalWidth,
+            height: thumbSize,
+            flexShrink: 0,
+          }}
+        >
+          {visibleSlice}
+        </div>
       </div>
 
       <button

@@ -229,12 +229,14 @@ class BackgroundPreviewQueue:
         catalog: CatalogDB,
         export_active_fn: Callable[[], bool] | None = None,
         max_edge: int = 2048,
+        max_edge_fn: Callable[[], int] | None = None,
     ) -> None:
         self.catalog = catalog
         self._export_active_fn = export_active_fn or (lambda: False)
         self.max_edge = int(max_edge)
+        self._max_edge_fn = max_edge_fn
         self._lock = threading.Lock()
-        self._queue: deque[tuple[Path, str, RawSettings | None]] = deque()
+        self._queue: deque[tuple[Path, str, RawSettings | None, bool]] = deque()
         self._seen_hashes: set[str] = set()
         self._executor = ThreadPoolExecutor(max_workers=2)
         self._task: asyncio.Task[None] | None = None
@@ -290,21 +292,30 @@ class BackgroundPreviewQueue:
             )
             return dict(self._state)
 
-    def enqueue(self, items: list[tuple[Path, str, RawSettings | None]]) -> int:
-        """Enqueue RAW items for background 2048px 16-bit preview generation. Returns count added."""
+    def enqueue(
+        self,
+        items: list[tuple[Path, str, RawSettings | None]] | list[tuple[Path, str, RawSettings | None, bool]],
+        *,
+        force_redecode: bool = False,
+    ) -> int:
+        """Enqueue RAW items for background 16-bit Linear RAW + Camera Match generation. Returns count added."""
         added = 0
         with self._lock:
             if self._state["status"] == "idle":
                 self._state["completed"] = 0
                 self._state["total"] = 0
                 self._cancelled = False
-            for path, fhash, rs in items:
+            for entry in items:
+                if len(entry) >= 4:
+                    path, fhash, rs, item_force = entry[0], entry[1], entry[2], bool(entry[3])
+                else:
+                    path, fhash, rs, item_force = entry[0], entry[1], entry[2], bool(force_redecode)
                 if not is_raw_file(path):
                     continue
-                if fhash in self._seen_hashes:
+                if not item_force and fhash in self._seen_hashes:
                     continue
                 self._seen_hashes.add(fhash)
-                self._queue.append((path, fhash, rs))
+                self._queue.append((path, fhash, rs, item_force))
                 added += 1
             if added > 0:
                 self._state["total"] += added
@@ -362,7 +373,7 @@ class BackgroundPreviewQueue:
 
                 # Pick 1 or 2 items based on real free RAM (never compete with active UI)
                 workers = 1 if get_available_ram_gb() < 6.0 else 2
-                batch: list[tuple[Path, str, RawSettings | None]] = []
+                batch: list[tuple[Path, str, RawSettings | None, bool]] = []
                 with self._lock:
                     self._state["status"] = "running"
                     self._state["reason"] = ""
@@ -371,16 +382,26 @@ class BackgroundPreviewQueue:
                     if batch:
                         self._state["currentFile"] = batch[0][0].name
 
-                async def _build_one(p: Path, fh: str, rs: RawSettings | None) -> None:
+                effective_max_edge = self.max_edge
+                if self._max_edge_fn is not None:
+                    try:
+                        effective_max_edge = max(1280, int(self._max_edge_fn()))
+                    except Exception:
+                        effective_max_edge = self.max_edge
+
+                async def _build_one(p: Path, fh: str, rs: RawSettings | None, force: bool) -> None:
                     try:
                         await loop.run_in_executor(
                             self._executor,
-                            ensure_develop_preview_16bit,
-                            p,
-                            self.catalog.cache_dir,
-                            fh,
-                            rs,
-                            self.max_edge,
+                            lambda: ensure_develop_preview_16bit(
+                                p,
+                                self.catalog.cache_dir,
+                                fh,
+                                rs,
+                                effective_max_edge,
+                                force_redecode=force,
+                                precompute_camera_match=True,
+                            ),
                         )
                     except Exception:
                         pass
@@ -391,7 +412,7 @@ class BackgroundPreviewQueue:
                                     self._state["total"], self._state["completed"] + 1
                                 )
 
-                await asyncio.gather(*(_build_one(p, fh, rs) for p, fh, rs in batch))
+                await asyncio.gather(*(_build_one(p, fh, rs, force) for p, fh, rs, force in batch))
                 processed_since_gc += len(batch)
                 if processed_since_gc >= 6:
                     gc.collect()
@@ -459,6 +480,9 @@ class ImportJobManager:
         custom_name: str = "Shoot",
         conflict_mode: str = "unique",
         backup_dir: str | None = None,
+        default_raw_settings: RawSettings | None = None,
+        raw_override: RawSettings | None = None,
+        auto_build_raw16: bool = True,
     ) -> None:
         state = self.jobs[job_id]
         state["status"] = "running"
@@ -470,13 +494,44 @@ class ImportJobManager:
             if preset:
                 preset_recipe = EditRecipe.model_validate(preset["recipe"])
 
+        # Precedence rule:
+        # 1) Explicit user raw_override in Import Modal wins over Preset & Studio Defaults
+        # 2) Selected Import Preset's recipe.raw
+        # 3) Studio Settings default RAW decode settings
+        if raw_override is not None:
+            if preset_recipe is not None:
+                effective_raw = preset_recipe.raw.model_copy(
+                    update={
+                        "highlightMode": raw_override.highlightMode,
+                        "chromaticAberration": raw_override.chromaticAberration,
+                        "hotPixelClean": raw_override.hotPixelClean,
+                    }
+                )
+            else:
+                effective_raw = raw_override
+        elif preset_recipe is not None:
+            effective_raw = preset_recipe.raw
+        else:
+            effective_raw = default_raw_settings
+
+        raw_import_recipe: EditRecipe | None
+        if preset_recipe is not None:
+            raw_import_recipe = (
+                preset_recipe.model_copy(update={"raw": effective_raw})
+                if effective_raw is not None
+                else preset_recipe
+            )
+        elif effective_raw is not None:
+            raw_import_recipe = EditRecipe(raw=effective_raw)
+        else:
+            raw_import_recipe = None
+
         loop = asyncio.get_running_loop()
-        # Phase 50 Instant Add Import:
+        # Phase 50 + Phase 105 Instant Add Import:
         # Use a sliding asyncio.Semaphore (zero chunk barrier!) for fast Stage-1 catalog + embedded JPEG import,
-        # then enqueue newly imported RAWs into BackgroundPreviewQueue for 2048px 16-bit preview generation.
+        # then enqueue newly imported RAWs into BackgroundPreviewQueue for 16-bit Linear RAW + Camera Match generation.
         sem = asyncio.Semaphore(self._max_workers)
         raw_preview_targets: list[tuple[Path, str, RawSettings | None]] = []
-        raw_rs = preset_recipe.raw if preset_recipe is not None else None
 
         async def _process_one(idx: int, fpath: Path) -> None:
             async with sem:
@@ -495,10 +550,11 @@ class ImportJobManager:
                             conflict_mode=conflict_mode,
                             backup_dir=backup_dir,
                         )
+                        chosen_recipe = raw_import_recipe if is_raw_file(effective_path) else preset_recipe
                         return self.catalog.import_single_file(
                             effective_path,
                             skip_duplicates=skip_duplicates,
-                            preset_recipe=preset_recipe,
+                            preset_recipe=chosen_recipe,
                             keywords=keywords,
                             build_develop_preview=False,
                         )
@@ -511,7 +567,7 @@ class ImportJobManager:
                         state["importedCount"] += 1
                         item_path = Path(item["filePath"])
                         if is_raw_file(item_path):
-                            raw_preview_targets.append((item_path, item["fileHash"], raw_rs))
+                            raw_preview_targets.append((item_path, item["fileHash"], effective_raw))
                 except Exception as exc:
                     state["errors"].append({"file": fpath.name, "error": str(exc)})
                 finally:
@@ -524,6 +580,6 @@ class ImportJobManager:
         state["currentFile"] = ""
         await self._broadcast(dict(state))
 
-        # Kick off Capture One / Lightroom-style Background 16-bit Preview Generation right after Add finishes!
-        if self.preview_queue is not None and raw_preview_targets:
+        # Kick off Capture One / Lightroom-style Background 16-bit RAW + Camera Match Generation right after Add finishes!
+        if auto_build_raw16 and self.preview_queue is not None and raw_preview_targets:
             self.preview_queue.enqueue(raw_preview_targets)

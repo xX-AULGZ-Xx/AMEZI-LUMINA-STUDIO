@@ -67,6 +67,7 @@ from app.core.job_queue import (
 )
 from app.core.raw_loader import (
     clear_proxy_cache,
+    ensure_develop_preview_16bit,
     ensure_proxy_and_thumbnail,
     extract_camera_as_shot_wb,
     get_proxy_cache_stats,
@@ -157,6 +158,14 @@ class AsyncImportRequest(BaseModel):
     customName: str = "Shoot"
     conflictMode: str = "unique"  # "unique" | "skip" | "overwrite"
     backupDir: str | None = None
+    autoBuildRaw16: bool | None = None
+    rawSettings: RawSettings | None = None
+
+
+class BatchRedecodeRawReq(BaseModel):
+    itemIds: list[str]
+    rawSettings: RawSettings | None = None
+    updateRecipe: bool = True
 
 
 class FolderSyncReq(BaseModel):
@@ -453,8 +462,21 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             category="B&W",
         )
 
+    def _default_raw_settings_from_studio() -> RawSettings:
+        st = load_studio_settings(settings_file)
+        return RawSettings(
+            highlightMode=st.defaultRawHighlightMode,
+            chromaticAberration=bool(st.defaultRawAutoCa),
+            hotPixelClean=bool(st.defaultRawHotPixelClean),
+        )
+
     job_manager = BatchJobManager(catalog, stage_registry)
-    preview_queue = BackgroundPreviewQueue(catalog, export_active_fn=job_manager.has_active_jobs, max_edge=2048)
+    preview_queue = BackgroundPreviewQueue(
+        catalog,
+        export_active_fn=job_manager.has_active_jobs,
+        max_edge=2048,
+        max_edge_fn=lambda: int(load_studio_settings(settings_file).rawPreviewMaxEdge),
+    )
     import_manager = ImportJobManager(catalog, max_workers=6, preview_queue=preview_queue)
     tether_manager = TetherManager(catalog)
     mobile_sync_manager = MobileSyncManager(catalog)
@@ -557,11 +579,33 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     # --- Catalog & Library ---
     @app.post("/api/catalog/import")
     def import_assets(req: ImportRequest) -> dict[str, Any]:
-        items = catalog.import_paths([Path(p) for p in req.paths])
+        st = load_studio_settings(settings_file)
+        default_rs = _default_raw_settings_from_studio()
+        raw_recipe = EditRecipe(raw=default_rs)
+        files = collect_supported_files([Path(p) for p in req.paths])
+        items: list[dict[str, Any]] = []
+        raw_targets: list[tuple[Path, str, RawSettings | None]] = []
+        for fpath in files:
+            item, was_skipped = catalog.import_single_file(
+                fpath,
+                skip_duplicates=True,
+                preset_recipe=raw_recipe if is_raw_file(fpath) else None,
+                build_develop_preview=False,
+            )
+            if not was_skipped and item is not None:
+                items.append(item)
+                p = Path(item["filePath"])
+                if is_raw_file(p):
+                    raw_targets.append((p, item["fileHash"], default_rs))
+        if st.autoBuildRaw16AfterImport and raw_targets:
+            preview_queue.enqueue(raw_targets)
         return {"imported": len(items), "items": items}
 
     @app.post("/api/catalog/import/async")
     async def import_assets_async(req: AsyncImportRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+        st = load_studio_settings(settings_file)
+        default_rs = _default_raw_settings_from_studio()
+        auto_build = st.autoBuildRaw16AfterImport if req.autoBuildRaw16 is None else bool(req.autoBuildRaw16)
         files = collect_supported_files([Path(p) for p in req.paths])
         state = import_manager.create_job(len(files))
         background_tasks.add_task(
@@ -580,6 +624,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             custom_name=req.customName,
             conflict_mode=req.conflictMode,
             backup_dir=req.backupDir,
+            default_raw_settings=default_rs,
+            raw_override=req.rawSettings,
+            auto_build_raw16=auto_build,
         )
         return state
 
@@ -649,6 +696,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             existing_paths=existing_paths,
         )
 
+        st = load_studio_settings(settings_file)
+        default_rs = _default_raw_settings_from_studio()
+        raw_recipe = EditRecipe(raw=default_rs)
         added = 0
         skipped = 0
         sync_raw_targets: list[tuple[Path, str, Any]] = []
@@ -656,17 +706,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if entry["alreadyImported"]:
                 skipped += 1
                 continue
+            entry_path = Path(entry["path"])
             item, was_skipped = catalog.import_single_file(
-                Path(entry["path"]),
+                entry_path,
                 skip_duplicates=True,
+                preset_recipe=raw_recipe if is_raw_file(entry_path) else None,
                 build_develop_preview=False,
             )
             if was_skipped:
                 skipped += 1
             elif item is not None:
                 added += 1
-                sync_raw_targets.append((Path(item["filePath"]), item["fileHash"], None))
-        if sync_raw_targets:
+                if is_raw_file(Path(item["filePath"])):
+                    sync_raw_targets.append((Path(item["filePath"]), item["fileHash"], default_rs))
+        if st.autoBuildRaw16AfterImport and sync_raw_targets:
             preview_queue.enqueue(sync_raw_targets)
 
         removed_missing = 0
@@ -717,6 +770,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 shutil.copyfileobj(uf.file, out_f)
             saved_paths.append(dest)
 
+        st = load_studio_settings(settings_file)
+        default_rs = _default_raw_settings_from_studio()
         kw_list = [k.strip() for k in keywords.split(",") if k.strip()]
         state = import_manager.create_job(len(saved_paths))
         background_tasks.add_task(
@@ -726,6 +781,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             skip_duplicates=skipDuplicates,
             preset_id=presetId or None,
             keywords=kw_list,
+            default_raw_settings=default_rs,
+            auto_build_raw16=bool(st.autoBuildRaw16AfterImport),
         )
         return state
 
@@ -1556,18 +1613,57 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             item = catalog.get_virtual_copy(vc_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048).unlink(missing_ok=True)
-        (catalog.cache_dir / f"{item['fileHash']}_linear16.npy").unlink(missing_ok=True)
-        cam_curve_cache = catalog.cache_dir / f"{item['fileHash']}_cam_curve256.npy"
-        cam_curve_cache.unlink(missing_ok=True)
+        src_path = Path(item["filePath"])
+        st = load_studio_settings(settings_file)
+        ensure_develop_preview_16bit(
+            src_path,
+            catalog.cache_dir,
+            item["fileHash"],
+            raw_settings=raw_settings,
+            max_edge=int(st.rawPreviewMaxEdge),
+            force_redecode=True,
+            precompute_camera_match=True,
+        )
         proxy16_path, _, w, h = ensure_proxy_and_thumbnail(
-            Path(item["filePath"]),
+            src_path,
             catalog.cache_dir,
             item["fileHash"],
             raw_settings=raw_settings,
             force_redecode=True,
         )
         return {"ok": True, "proxyPath": str(proxy16_path), "width": w, "height": h}
+
+    @app.post("/api/develop/batch-redecode-raw")
+    def batch_redecode_raw(body: BatchRedecodeRawReq) -> dict[str, Any]:
+        """Enqueue selected RAW photos into the background 16-bit Linear RAW + Camera Match queue."""
+        targets: list[tuple[Path, str, RawSettings | None, bool]] = []
+        for vc_id in body.itemIds:
+            try:
+                item = catalog.get_virtual_copy(vc_id)
+            except KeyError:
+                continue
+            src_path = Path(item["filePath"])
+            if not is_raw_file(src_path) or not src_path.exists():
+                continue
+            recipe_obj = EditRecipe.model_validate(item["recipe"])
+            if body.rawSettings is not None:
+                merged_raw = recipe_obj.raw.model_copy(
+                    update={
+                        "highlightMode": body.rawSettings.highlightMode,
+                        "chromaticAberration": body.rawSettings.chromaticAberration,
+                        "hotPixelClean": body.rawSettings.hotPixelClean,
+                    }
+                )
+                if body.updateRecipe:
+                    updated_recipe = recipe_obj.model_copy(update={"raw": merged_raw})
+                    catalog.update_recipe(vc_id, updated_recipe)
+                effective_rs = merged_raw
+            else:
+                effective_rs = recipe_obj.raw
+            targets.append((src_path, item["fileHash"], effective_rs, True))
+
+        queued = preview_queue.enqueue(targets, force_redecode=True) if targets else 0
+        return {"queued": queued, "status": preview_queue.get_status()}
 
     @app.post("/api/develop/{vc_id}/render-ai")
     def render_ai_preview(vc_id: str, body: RenderPreviewReq) -> Response:
@@ -3695,10 +3791,15 @@ connect();
     )
     assets_dir = dist_dir / "assets"
 
+    no_cache_headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+    }
+
     @app.get("/backdrop-display", include_in_schema=False)
     def serve_backdrop_display() -> Response:
         if dist_dir.exists() and (dist_dir / "index.html").exists():
-            return FileResponse(str(dist_dir / "index.html"))
+            return FileResponse(str(dist_dir / "index.html"), headers=no_cache_headers)
         return HTMLResponse(
             "<!doctype html><html><head><meta charset='utf-8'><title>AMEZI Live Backdrop Display</title></head>"
             "<body style='margin:0;background:#000;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'>"
@@ -3713,8 +3814,10 @@ connect();
         def serve_spa(full_path: str) -> FileResponse:
             candidate = dist_dir / full_path
             if full_path and candidate.is_file():
+                if candidate.name == "index.html":
+                    return FileResponse(str(candidate), headers=no_cache_headers)
                 return FileResponse(str(candidate))
-            return FileResponse(str(dist_dir / "index.html"))
+            return FileResponse(str(dist_dir / "index.html"), headers=no_cache_headers)
 
     return app
 

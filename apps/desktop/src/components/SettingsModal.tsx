@@ -944,6 +944,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChange={(e) => void patchSettings({ defaultExportQuality: Number(e.target.value) })}
                       />
                     </label>
+
+                    <div
+                      style={{
+                        marginTop: 4,
+                        padding: 12,
+                        borderRadius: 8,
+                        background: "var(--bg-0)",
+                        border: "1px solid var(--border)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-0)" }}>
+                        Post-Import 16-bit RAW Decode &amp; Camera Match
+                      </div>
+                      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={settings.autoBuildRaw16AfterImport ?? true}
+                          onChange={(e) => void patchSettings({ autoBuildRaw16AfterImport: e.target.checked })}
+                        />
+                        <span>
+                          Auto-decode 16-bit Linear RAW &amp; Camera Match Curve in background after import
+                        </span>
+                      </label>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "end" }}>
+                        <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
+                          Default Highlight Reconstruction (rawpy)
+                          <select
+                            className="select"
+                            value={settings.defaultRawHighlightMode ?? "blend"}
+                            onChange={(e) => void patchSettings({ defaultRawHighlightMode: e.target.value })}
+                          >
+                            <option value="blend">Blend (Natural Recovery)</option>
+                            <option value="clip">Clip (Fast Standard)</option>
+                            <option value="rebuild">Rebuild (Strong Recovery)</option>
+                          </select>
+                        </label>
+                        <div style={{ display: "flex", alignItems: "center", gap: 14, paddingBottom: 6 }}>
+                          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={settings.defaultRawAutoCa ?? true}
+                              onChange={(e) => void patchSettings({ defaultRawAutoCa: e.target.checked })}
+                            />
+                            <span>Auto CA</span>
+                          </label>
+                          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
+                            <input
+                              type="checkbox"
+                              checked={settings.defaultRawHotPixelClean ?? false}
+                              onChange={(e) => void patchSettings({ defaultRawHotPixelClean: e.target.checked })}
+                            />
+                            <span>Hot-Pixel Clean</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
 

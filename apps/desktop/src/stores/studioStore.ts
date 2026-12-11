@@ -81,6 +81,10 @@ export interface StudioSettingsState {
   defaultExportDir: string;
   defaultImportMode: "add" | "copy" | "move";
   defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
+  autoBuildRaw16AfterImport: boolean;
+  defaultRawHighlightMode: "blend" | "clip" | "rebuild";
+  defaultRawAutoCa: boolean;
+  defaultRawHotPixelClean: boolean;
   defaultExportFormat: "jpeg" | "webp" | "png" | "tiff8" | "tiff16";
   defaultExportQuality: number;
   defaultExportConcurrency: number;
@@ -102,6 +106,10 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettingsState = {
   defaultExportDir: "",
   defaultImportMode: "add",
   defaultOrganizeBy: "date_ymd",
+  autoBuildRaw16AfterImport: true,
+  defaultRawHighlightMode: "blend",
+  defaultRawAutoCa: true,
+  defaultRawHotPixelClean: false,
   defaultExportFormat: "jpeg",
   defaultExportQuality: 92,
   defaultExportConcurrency: 3,
@@ -241,6 +249,17 @@ function loadAutoSyncPref(): boolean {
 // Captures the primary photo's recipe at the start of a continuous slider drag (persist=false)
 // so releasing the slider (persist=true) diffs cleanly from baseline -> finalRecipe.
 let _autoSyncBaseline: { activeId: string; recipe: EditRecipe } | null = null;
+let _lastActiveSaveTimer: number | null = null;
+function scheduleSaveLastActive(catalogName: string, photoId: string): void {
+  if (typeof window === "undefined") return;
+  if (_lastActiveSaveTimer !== null) {
+    window.clearTimeout(_lastActiveSaveTimer);
+  }
+  _lastActiveSaveTimer = window.setTimeout(() => {
+    _lastActiveSaveTimer = null;
+    saveStudioSessionPatch({ lastActiveByCatalog: { [catalogName]: photoId } });
+  }, 250);
+}
 
 async function persistRecipesInBatches(entries: [string, EditRecipe][], batchSize = 8): Promise<void> {
   for (let i = 0; i < entries.length; i += batchSize) {
@@ -478,7 +497,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       _autoSyncBaseline = null;
     }
     if (id) {
-      saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: id } });
+      scheduleSaveLastActive(s.activeCatalog, id);
     }
     // Lightroom Classic / Capture One behavior:
     // If multiple photos are selected and we navigate to a photo already in the selection,
@@ -491,7 +510,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   toggleSelectId: (id, multi, range = false) =>
     set((s) => {
-      saveStudioSessionPatch({ lastActiveByCatalog: { [s.activeCatalog]: id } });
+      scheduleSaveLastActive(s.activeCatalog, id);
       if (range && s.items.length > 0) {
         const anchor = s.selectionAnchorId ?? s.activeId ?? id;
         const idxA = s.items.findIndex((it) => it.id === anchor);
@@ -797,6 +816,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   importPaths: async (paths) => {
     await studioApi.importPaths(paths);
     await get().refreshCatalog();
+    window.dispatchEvent(new CustomEvent("amezi:preview-queue-wake"));
   },
 
   updateCulling: async (vcId, patch) => {

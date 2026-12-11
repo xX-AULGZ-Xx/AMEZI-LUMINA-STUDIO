@@ -1,4 +1,5 @@
 param(
+    [switch]$SkipFrontend,
     [switch]$SkipWorker
 )
 $ErrorActionPreference = "Stop"
@@ -7,11 +8,24 @@ $Py = Join-Path $RepoRoot "backend\.venv\Scripts\python.exe"
 $DesktopDir = Join-Path $RepoRoot "apps\desktop"
 $IconPath = Join-Path $PSScriptRoot "amezi_lumina.ico"
 
+# Read APP_VERSION directly from backend/app/version.py (single source of truth)
+$VersionPy = Get-Content -Raw (Join-Path $RepoRoot "backend\app\version.py")
+if ($VersionPy -match 'APP_VERSION\s*=\s*"([^"]+)"') {
+    $AppVersion = $Matches[1]
+} else {
+    throw "Could not parse APP_VERSION from backend/app/version.py"
+}
+Write-Host "Building AMEZI Lumina Studio v$AppVersion ..." -ForegroundColor Magenta
+
 Write-Host "=== [1/5] Building Production React/WebGL2 Frontend ===" -ForegroundColor Cyan
-Push-Location $DesktopDir
-npm run build
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Frontend build failed" }
-Pop-Location
+if ($SkipFrontend -and (Test-Path (Join-Path $DesktopDir "dist\index.html"))) {
+    Write-Host "Reusing existing frontend dist (-SkipFrontend)" -ForegroundColor Yellow
+} else {
+    Push-Location $DesktopDir
+    npm run build
+    if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Frontend build failed" }
+    Pop-Location
+}
 
 Write-Host "=== [2/5] Generating Studio App Icon (.ico) ===" -ForegroundColor Cyan
 & $Py (Join-Path $PSScriptRoot "make_icon.py")
@@ -51,7 +65,7 @@ Write-Host "Using Electron runtime v$ElectronVersion" -ForegroundColor DarkGray
 
 $StagePkg = @{
     name = "amezi-lumina-studio"
-    version = "2.8.0"
+    version = $AppVersion
     description = "AMEZI Lumina Studio - Pro RAW Photo Management & 16-bit WebGL2 Develop"
     author = "AMEZI Studio"
     main = "electron/main.cjs"
@@ -71,7 +85,7 @@ if (-not (Test-Path $PackagerBin)) {
     --out=$ElectronOut `
     --overwrite `
     --asar `
-    --app-version="2.8.0" `
+    --app-version="$AppVersion" `
     --extra-resource=$IconPath
 if ($LASTEXITCODE -ne 0) { throw "electron-packager failed" }
 
@@ -103,7 +117,7 @@ if (-not $Iscc) {
     throw "Inno Setup 6 ISCC.exe not found! Install via: winget install JRSoftware.InnoSetup"
 }
 
-& $Iscc (Join-Path $PSScriptRoot "amezi_lumina_setup.iss")
+& $Iscc "/DMyAppVersion=$AppVersion" (Join-Path $PSScriptRoot "amezi_lumina_setup.iss")
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed" }
 
 $SetupExe = Join-Path $PSScriptRoot "output\AMEZI_Lumina_Studio_Setup.exe"

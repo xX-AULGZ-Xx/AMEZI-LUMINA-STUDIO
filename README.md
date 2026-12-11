@@ -1,10 +1,24 @@
-# AMEZI Lumina Studio (`v2.8.0`) & Mobile (`v1.7.0`)
+# AMEZI Lumina Studio (`v2.8.1`) & Mobile (`v1.7.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.0` · Mobile `v1.7.0`)
+## Key Highlights (Desktop `v2.8.1` · Mobile `v1.7.0`)
+
+### Finger-Tracking Photo Switching, Post-Import 16-bit RAW Pipeline & Sticky Develop Inspector (`v2.8.1`)
+- **Zero-Lag Finger-Tracking Photo Browsing & Jump-Select (2,000+ Photos):**
+  - **Horizontally Virtualized Filmstrip:** Mounts only ~30 visible thumbnails instead of 2,000+ DOM nodes with `React.memo(FilmstripCard)`, O(1) `scrollLeft` centering, `WeakMap`-cached `getRecipeEditStatus`, O(1) `Set` selection lookup in Library Grid, and 250ms debounced session saves.
+  - **Hover-Prefetch + 3-Stage Progressive Jump-Select:** Hovering any thumbnail in Filmstrip or Library Grid pre-warms its 2048px `proxy8` JPEG; cold jumps paint the already-cached 320px thumbnail in `0–2ms` (Stage 0) before upgrading to `proxy8` (Stage 1) and 16-bit Linear RAW (Stage 2), with full `AbortController` cancellation on rapid `←/→` flicking, 0ms synchronous RAM hits (`getCachedProxy16` / `getCachedProfileParams`), sequential abortable `±2` pre-cache, camera-model profile caching, and Library Loupe `±3` prefetch.
+  - **Zero Overexposure Flash on RAW Switch:** Prevented linear-RAW `Camera Match` LUT from double-applying onto temporary 8-bit `proxy8` embedded JPEGs and cleared stale previous-photo LUTs immediately on switch.
+- **Unified Post-Import 16-bit RAW Decode & Camera Match Pipeline:**
+  - Automatically pre-decodes **2048px 16-bit Linear RAW + Camera Match Tone Curve (`_cam_curve256_v2.npy`)** in the background across all import channels (`Import Modal`, `Folder Sync`, `Drag & Drop`, `Upload`) and saves resolved `recipe.raw` settings per photo (`Import Modal Override > Import Preset > Studio Defaults`).
+  - Configurable defaults in **Settings → Import & Export** + per-session overrides in **Import Modal** (`Highlight Reconstruction: Blend/Clip/Rebuild`, `Auto CA`, `Hot-Pixel Clean`, and auto-decode toggle), plus right-click **Re-decode 16-bit RAW (N)** batch action in Library, Filmstrip, and Develop.
+- **Sticky Develop Inspector Header & Persistent Accordion Panels:**
+  - 3-zone Develop right sidebar pins **Collapsible Histogram + Tool Strip (`Crop / Heal / Mask / WB`) + Category Tabs (`All / Color / AI / FX`)** at the top with a dedicated middle scrollbar, auto-scroll-to-top on tab switch, and bottom-pinned `Reset / Auto Sync / Sync...` footer.
+  - Every Develop `CollapsiblePanel` (including `RAW & Profile` across camera brands) now remembers its collapsed/expanded state across tab switches and app restarts.
+- **Clean Upgrade Installer Reliability:**
+  - `build_installer.ps1` reads `APP_VERSION` directly from `backend/app/version.py`; Electron clears Chromium HTTP cache on startup + reads `app.getVersion()`; FastAPI serves `index.html` with `Cache-Control: no-store`; and Inno Setup `[InstallDelete]` purges stale `frontend_dist` assets on upgrade.
 
 ### 3-Zone Pro Studio Topbar, Unified Settings Hub & Print/Social Studio v2 (`v2.8.0`)
 - **3-Zone Pro Studio Header:** Mathematically centered macOS / DaVinci Resolve-style dark inset **Segmented Pill** workspace tabs (`Library`, `Develop`, `Print & Social`, `Backdrop`) with crisp icons, compact non-truncating `AMEZI Lumina` brand lockup + Catalog switcher pill, and 3 grouped right-side clusters (`Mobile · Tether` | `Settings · Shortcuts` | `Import · Export (N)`). **Local AI Models (Zero-Credit ONNX)** are unified directly inside **Settings → Local AI Models** alongside GPU & Cache telemetry (with automatic GB display).

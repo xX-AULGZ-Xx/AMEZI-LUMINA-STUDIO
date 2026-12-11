@@ -30,6 +30,10 @@ class StudioSettings(BaseModel):
     defaultExportDir: str = ""
     defaultImportMode: Literal["add", "copy", "move"] = "add"
     defaultOrganizeBy: Literal["flat", "date_ymd", "date_flat"] = "date_ymd"
+    autoBuildRaw16AfterImport: bool = True
+    defaultRawHighlightMode: Literal["blend", "clip", "rebuild"] = "blend"
+    defaultRawAutoCa: bool = True
+    defaultRawHotPixelClean: bool = False
     defaultExportFormat: Literal["jpeg", "webp", "png", "tiff8", "tiff16"] = "jpeg"
     defaultExportQuality: int = Field(default=92, ge=60, le=100)
     defaultExportConcurrency: int = Field(default=3, ge=1, le=4)

@@ -436,6 +436,64 @@ html, body, #root {
   flex-shrink: 0;
 }
 
+.sidebar-right-develop {
+  overflow-y: hidden;
+}
+
+.dev-sticky-header {
+  flex-shrink: 0;
+  z-index: 15;
+  background: var(--bg-1);
+  transition: box-shadow 0.16s ease;
+}
+
+.dev-sticky-header.scrolled {
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.42);
+}
+
+.dev-histogram-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+}
+
+.dev-histogram-toggle:hover .panel-title {
+  color: var(--text-0);
+}
+
+.dev-sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.dev-sidebar-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.dev-sidebar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dev-sidebar-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+
+.dev-sidebar-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.44);
+}
+
 .center-stage {
   flex: 1;
   display: flex;

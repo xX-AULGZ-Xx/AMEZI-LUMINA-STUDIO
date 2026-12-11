@@ -176,6 +176,7 @@ const SliderControl: React.FC<SliderProps> = ({
 };
 
 interface CollapsiblePanelProps {
+  panelId?: string;
   title: string;
   defaultOpen?: boolean;
   modified?: boolean;
@@ -185,6 +186,7 @@ interface CollapsiblePanelProps {
 }
 
 const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
+  panelId,
   title,
   defaultOpen = true,
   modified = false,
@@ -192,11 +194,22 @@ const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
   onReset,
   children,
 }) => {
-  const [open, setOpen] = useState(defaultOpen);
+  const storageKey = panelId ?? title.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  const [open, setOpen] = useState<boolean>(() => {
+    const saved = loadStudioSession().develop.panelOpenMap[storageKey];
+    return typeof saved === "boolean" ? saved : defaultOpen;
+  });
+  const toggleOpen = () => {
+    setOpen((prev) => {
+      const next = !prev;
+      saveStudioSessionPatch({ develop: { panelOpenMap: { [storageKey]: next } } });
+      return next;
+    });
+  };
   return (
     <div className="panel-section">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-        <button className="accordion-header" onClick={() => setOpen((o) => !o)}>
+        <button className="accordion-header" onClick={toggleOpen}>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             {title}
@@ -652,6 +665,9 @@ export const DevelopView: React.FC = () => {
   const [showFlarePin, setShowFlarePin] = useState(true);
   const _initDevSession = useMemo(() => loadStudioSession().develop, []);
   const [devTab, setDevTab] = useState<"all" | "color" | "ai" | "fx">(_initDevSession.devTab);
+  const [histogramCollapsed, setHistogramCollapsed] = useState<boolean>(_initDevSession.histogramCollapsed);
+  const rightBodyRef = useRef<HTMLDivElement | null>(null);
+  const [rightBodyScrolled, setRightBodyScrolled] = useState(false);
   const infoOverlayMode = useLayoutStore((s) => s.infoOverlayMode);
   const cycleInfoOverlay = useLayoutStore((s) => s.cycleInfoOverlay);
   const [clipShadow, setClipShadow] = useState(false);
@@ -673,12 +689,12 @@ export const DevelopView: React.FC = () => {
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
   const [ctxMenu, setCtxMenu] = useState<(PhotoContextMenuState & { surface: "develop" | "filmstrip" }) | null>(null);
 
-  // Persist Develop inspector tab & Pro Reference View state across refreshes/reopens
+  // Persist Develop inspector tab, Histogram collapse & Pro Reference View state across refreshes/reopens
   useEffect(() => {
     saveStudioSessionPatch({
-      develop: { devTab, refCompareMode, refPhotoId, refLayout, refSyncZoom },
+      develop: { devTab, refCompareMode, refPhotoId, refLayout, refSyncZoom, histogramCollapsed },
     });
-  }, [devTab, refCompareMode, refPhotoId, refLayout, refSyncZoom]);
+  }, [devTab, refCompareMode, refPhotoId, refLayout, refSyncZoom, histogramCollapsed]);
 
   // Apply right-click "Set as Reference Photo" trigger from Library or Filmstrip
   useEffect(() => {
@@ -1385,7 +1401,7 @@ export const DevelopView: React.FC = () => {
     if (!activeItem) return;
     let cancelled = false;
     studioApi
-      .listCameraProfiles(activeItem.id)
+      .listCameraProfiles(activeItem.id, activeItem.cameraModel)
       .then((res) => {
         if (!cancelled) {
           setCameraProfiles(res.profiles);
@@ -1492,11 +1508,15 @@ export const DevelopView: React.FC = () => {
     }
 
     let cancelled = false;
-    let loaded16Bit = false;
+    // Stage progression guard: 0 = instant thumb, 1 = 2048px proxy8, 2 = 16-bit Linear RAW
+    let loadedStage = -1;
+    const controller = new AbortController();
+    let rawFetchTimer: number | null = null;
 
-    const applyDecodedImg = (img: HTMLImageElement, isProgressiveStage1 = false) => {
+    const applyDecodedImg = (img: HTMLImageElement, stage: 0 | 1) => {
       if (cancelled || !canvasRef.current || !engineRef.current) return;
-      if (isProgressiveStage1 && loaded16Bit) return;
+      if (stage <= loadedStage) return;
+      loadedStage = stage;
       sourceSizeRef.current = { width: img.naturalWidth, height: img.naturalHeight };
       canvasRef.current.width = img.naturalWidth;
       canvasRef.current.height = img.naturalHeight;
@@ -1506,100 +1526,163 @@ export const DevelopView: React.FC = () => {
       renderViewport(getLatestRecipe());
     };
 
-    const loadOrigImg = (src: string, isProgressiveStage1 = false) => {
+    const loadOrigImg = (src: string, stage: 0 | 1 = 1) => {
       // 0ms Synchronous RAM Hit: if already decoded in JS LRU cache, upload on the exact same frame!
       const cached = studioApi.getCachedImage(src);
       if (cached) {
-        applyDecodedImg(cached, isProgressiveStage1);
-        return;
+        applyDecodedImg(cached, stage);
+        return true;
       }
       studioApi
         .loadCachedImage(src)
-        .then((img) => applyDecodedImg(img, isProgressiveStage1))
+        .then((img) => applyDecodedImg(img, stage))
         .catch(() => {});
+      return false;
+    };
+
+    const loadProgressiveProxy = () => {
+      const hitProxy = loadOrigImg(studioApi.proxyUrl(activeItem.id), 1);
+      // Cold jump-select: paint already-cached 320px Filmstrip thumbnail immediately (0-2ms)
+      // so the previous photo NEVER stays frozen on canvas while proxy8 downloads!
+      if (!hitProxy) {
+        loadOrigImg(studioApi.thumbUrl(activeItem.id), 0);
+      }
     };
 
     const isRaw = RAW_EXT_RE.test(activeItem.fileName);
-    setCameraWb(null);
     if (!isRaw) {
+      setCameraWb(null);
       setRawLoading(false);
       setHdrFallbackReason(null);
       engineRef.current.setBeforeCameraMatchLut(null);
-      loadOrigImg(studioApi.proxyUrl(activeItem.id));
+      loadProgressiveProxy();
       return () => {
         cancelled = true;
+        controller.abort();
       };
     }
 
-    // Fetch Camera Match (As Shot) LUT for RAW Before baseline so Before matches back-of-camera color
-    studioApi
-      .fetchProfileParams(activeItem.id, "camera_match")
-      .then((params) => {
-        if (cancelled || !engineRef.current) return;
-        engineRef.current.setBeforeCameraMatchLut(params.lut256 ?? null);
-        if (canvasRef.current && canvasRef.current.width > 0) {
-          renderViewport(getLatestRecipe());
-        }
-      })
-      .catch(() => {
-        if (!cancelled && engineRef.current) {
-          engineRef.current.setBeforeCameraMatchLut(null);
-        }
-      });
-
-    // Phase 31 & 34: Progressive 2-Stage RAW Display (default 2048px crisp Fit preview)
-    hdZoomLoadedRef.current = null;
-    setHdZoomStatus("idle");
-    setLoadedFitKey(null);
-    sourceSizeRef.current = { width: 0, height: 0 };
-    const fitKey = `${activeItem.id}:${rawDecodeRev}`;
-    const targetEdge = previewMaxEdge || 2048;
-    const alreadyInRam = studioApi.hasCachedProxy16(
-      activeItem.id,
-      targetEdge,
-      rawSettings.profile,
-      rawSettings.profileAmount ?? 1.0
-    );
-    if (!alreadyInRam) {
-      loadOrigImg(studioApi.proxyUrl(activeItem.id), true);
+    // Apply cached Camera Match LUT synchronously if already in RAM (0ms, zero double-render!)
+    // Otherwise clear previous photo's LUT immediately so Photo A's curve never overexposes Photo B!
+    const cachedCamMatch = studioApi.getCachedProfileParams(activeItem.id, "camera_match");
+    if (cachedCamMatch) {
+      engineRef.current.setBeforeCameraMatchLut(cachedCamMatch.lut256 ?? null);
+      if (rawSettings.profile === "camera_match") {
+        engineRef.current.setProfileParams(cachedCamMatch);
+      }
+    } else {
+      engineRef.current.setBeforeCameraMatchLut(null);
+      if (rawSettings.profile === "camera_match") {
+        engineRef.current.setProfileParams(null);
+      }
+      studioApi
+        .fetchProfileParams(activeItem.id, "camera_match", controller.signal)
+        .then((params) => {
+          if (cancelled || !engineRef.current) return;
+          engineRef.current.setBeforeCameraMatchLut(params.lut256 ?? null);
+          if (rawSettings.profile === "camera_match") {
+            engineRef.current.setProfileParams(params);
+          }
+          if (canvasRef.current && canvasRef.current.width > 0) {
+            renderViewport(getLatestRecipe());
+          }
+        })
+        .catch(() => {
+          if (!cancelled && engineRef.current) {
+            engineRef.current.setBeforeCameraMatchLut(null);
+          }
+        });
     }
 
-    setRawLoading(!alreadyInRam);
-    studioApi
-      .fetchProxy16(activeItem.id, targetEdge, rawSettings.profile, rawSettings.profileAmount ?? 1.0)
-      .then(({ width, height, data, isLinear, channels, cameraWbKelvin, cameraWbTint }) => {
-        if (cancelled || !canvasRef.current || !engineRef.current) return;
-        loaded16Bit = true;
-        setCameraWb(
-          cameraWbKelvin !== null
-            ? { kelvin: cameraWbKelvin, tint: cameraWbTint ?? 0 }
-            : null
-        );
-        sourceSizeRef.current = { width, height };
-        canvasRef.current.width = width;
-        canvasRef.current.height = height;
-        setContentSize({ width, height });
-        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
-        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true, channels);
-        setIs16BitActive(true);
-        setHdrFallbackReason(null);
-        setLoadedFitKey(fitKey);
-        renderViewport(getLatestRecipe());
-      })
-      .catch((err) => {
-        if (!cancelled) {
+    // Phase 31 & 34: Instant 0ms RAM Hit OR Progressive 2-Stage RAW Display with AbortController
+    hdZoomLoadedRef.current = null;
+    setHdZoomStatus("idle");
+    const fitKey = `${activeItem.id}:${rawDecodeRev}`;
+    const targetEdge = previewMaxEdge || 2048;
+
+    const apply16BitResult = (res: {
+      width: number;
+      height: number;
+      data: Uint16Array;
+      isLinear: boolean;
+      channels: 3 | 4;
+      cameraWbKelvin: number | null;
+      cameraWbTint: number | null;
+    }) => {
+      if (cancelled || !canvasRef.current || !engineRef.current) return;
+      loadedStage = 2;
+      setCameraWb(
+        res.cameraWbKelvin !== null
+          ? { kelvin: res.cameraWbKelvin, tint: res.cameraWbTint ?? 0 }
+          : null
+      );
+      sourceSizeRef.current = { width: res.width, height: res.height };
+      canvasRef.current.width = res.width;
+      canvasRef.current.height = res.height;
+      setContentSize({ width: res.width, height: res.height });
+      engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+      engineRef.current.uploadFloat16Buffer(res.data, res.width, res.height, res.isLinear, true, res.channels);
+      setIs16BitActive(true);
+      setHdrFallbackReason(null);
+      setLoadedFitKey(fitKey);
+      setRawLoading(false);
+      renderViewport(getLatestRecipe());
+    };
+
+    const cached16 =
+      rawDecodeRev === 0
+        ? studioApi.getCachedProxy16(
+            activeItem.id,
+            targetEdge,
+            rawSettings.profile,
+            rawSettings.profileAmount ?? 1.0
+          )
+        : null;
+
+    if (cached16) {
+      // 0ms Synchronous RAM Hit: render 16-bit RAW on the exact same frame!
+      apply16BitResult(cached16);
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+
+    // Not in JS RAM yet: show instant thumbnail (0ms) + 8-bit proxy immediately so jump-select follows your fingers,
+    // then debounce the heavy 16-bit RAW transfer by 55ms (aborted instantly if user keeps flicking!)
+    setCameraWb(null);
+    setLoadedFitKey(null);
+    sourceSizeRef.current = { width: 0, height: 0 };
+    loadProgressiveProxy();
+    setRawLoading(true);
+
+    rawFetchTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      studioApi
+        .fetchProxy16(
+          activeItem.id,
+          targetEdge,
+          rawSettings.profile,
+          rawSettings.profileAmount ?? 1.0,
+          controller.signal
+        )
+        .then(apply16BitResult)
+        .catch((err) => {
+          if (cancelled || (err instanceof DOMException && err.name === "AbortError")) return;
           const msg = err instanceof Error ? err.message : String(err);
           console.warn("[AMEZI 16-bit HDR fallback]", msg);
           setHdrFallbackReason(msg);
-          loadOrigImg(studioApi.proxyUrl(activeItem.id));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setRawLoading(false);
-      });
+          loadOrigImg(studioApi.proxyUrl(activeItem.id), 1);
+        })
+        .finally(() => {
+          if (!cancelled) setRawLoading(false);
+        });
+    }, 55);
 
     return () => {
       cancelled = true;
+      if (rawFetchTimer !== null) window.clearTimeout(rawFetchTimer);
+      controller.abort();
     };
   }, [activeItem?.id, rawDecodeRev, previewMaxEdge]);
 
@@ -1706,27 +1789,48 @@ export const DevelopView: React.FC = () => {
     autoRawCaptureSharpening,
   ]);
 
-  // Phase 31: Smart ±2 Filmstrip Pre-Cache (warms JS RAM LRU & browser cache for instant ←/→ browsing)
+  // Phase 31 + Phase 105: Abortable Sequential ±2 Filmstrip Pre-Cache (never clogs HTTP sockets!)
   useEffect(() => {
     if (!activeItem || items.length < 2 || precacheRadius <= 0) return;
     const idx = items.findIndex((it) => it.id === activeItem.id);
     if (idx < 0) return;
     const offsets = precacheRadius === 1 ? [1, -1] : [1, -1, 2, -2];
     const targetEdge = previewMaxEdge || 2048;
+    const controller = new AbortController();
+    let cancelled = false;
+
     const timer = window.setTimeout(() => {
+      // 1. Warm lightweight 8-bit proxy JPEGs first for instant finger-tracking flicking
       for (const offset of offsets) {
         const neighbor = items[idx + offset];
-        if (!neighbor) continue;
-        studioApi.prefetchImage(studioApi.proxyUrl(neighbor.id));
-        if (RAW_EXT_RE.test(neighbor.fileName)) {
+        if (neighbor) studioApi.prefetchImage(studioApi.proxyUrl(neighbor.id));
+      }
+      // 2. Warm heavy 16-bit RAW buffers + profile params SEQUENTIALLY (1 at a time, abortable!)
+      void (async () => {
+        for (const offset of offsets) {
+          if (cancelled || controller.signal.aborted) break;
+          const neighbor = items[idx + offset];
+          if (!neighbor || !RAW_EXT_RE.test(neighbor.fileName)) continue;
           const nRaw = neighbor.recipe?.raw;
           const prof = !nRaw?.profile || nRaw.profile === "standard" ? "camera_match" : nRaw.profile;
-          studioApi.prefetchProxy16(neighbor.id, targetEdge, prof, nRaw?.profileAmount ?? 1.0);
-          void studioApi.fetchProfileParams(neighbor.id, prof).catch(() => {});
+          await studioApi.prefetchProxy16(
+            neighbor.id,
+            targetEdge,
+            prof,
+            nRaw?.profileAmount ?? 1.0,
+            controller.signal
+          );
+          if (cancelled || controller.signal.aborted) break;
+          await studioApi.fetchProfileParams(neighbor.id, prof, controller.signal).catch(() => {});
         }
-      }
-    }, 180);
-    return () => window.clearTimeout(timer);
+      })();
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [activeItem?.id, items, previewMaxEdge, precacheRadius]);
 
   // Effect B: Overlay AI-processed texture onto active texture while keeping origTexture 100% untouched!
@@ -1786,9 +1890,19 @@ export const DevelopView: React.FC = () => {
   // so WebGL2 Develop Preview matches Python Batch Export 100% WYSIWYG!
   useEffect(() => {
     if (!activeItem) return;
+    // Synchronous RAM hit (zero flicker / zero network wait)
+    const cached = studioApi.getCachedProfileParams(activeItem.id, rawSettings.profile);
+    if (cached && engineRef.current) {
+      engineRef.current.setProfileParams(cached);
+      if (canvasRef.current && canvasRef.current.width > 0) {
+        renderViewport(getLatestRecipe());
+      }
+      return;
+    }
     let cancelled = false;
+    const controller = new AbortController();
     studioApi
-      .fetchProfileParams(activeItem.id, rawSettings.profile)
+      .fetchProfileParams(activeItem.id, rawSettings.profile, controller.signal)
       .then((params) => {
         if (cancelled || !engineRef.current) return;
         engineRef.current.setProfileParams(params);
@@ -1803,6 +1917,7 @@ export const DevelopView: React.FC = () => {
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [activeItem?.id, rawSettings.profile, rawDecodeRev]);
 
@@ -4441,20 +4556,39 @@ export const DevelopView: React.FC = () => {
           onResetSize={() => setRightWidth(300)}
         />
 
-        {/* Right Sidebar: Live Histogram + Pro RAW + Basic + Tone Curve + HSL + Color Grading + AI Retouch */}
+        {/* Right Sidebar: Sticky Header (Histogram + Tool Strip + Category Tabs) + Scrollable Develop Panels + Fixed Footer */}
         {rightOpen && (
-          <aside className="sidebar-right" style={{ width: effectiveRight }}>
-          <div className="panel-section">
-            <div className="panel-title">Histogram</div>
-            <Histogram
-              sourceCanvas={canvasRef.current}
-              revision={histRev}
-              clipShadow={clipShadow}
-              clipHighlight={clipHighlight}
-              onToggleClipShadow={() => setClipShadow((s) => !s)}
-              onToggleClipHighlight={() => setClipHighlight((h) => !h)}
-            />
-          </div>
+          <aside className="sidebar-right sidebar-right-develop" style={{ width: effectiveRight }}>
+          <div className={`dev-sticky-header ${rightBodyScrolled ? "scrolled" : ""}`}>
+            <div
+              className="panel-section"
+              style={histogramCollapsed ? { padding: "7px 12px" } : undefined}
+            >
+              <button
+                type="button"
+                className="dev-histogram-toggle"
+                onClick={() => setHistogramCollapsed((c) => !c)}
+                title={histogramCollapsed ? "Expand Histogram" : "Collapse Histogram"}
+                aria-expanded={!histogramCollapsed}
+              >
+                <span className="panel-title" style={{ marginBottom: histogramCollapsed ? 0 : undefined }}>
+                  Histogram
+                </span>
+                <span style={{ color: "var(--text-2)", display: "inline-flex", alignItems: "center" }}>
+                  {histogramCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                </span>
+              </button>
+              {!histogramCollapsed && (
+                <Histogram
+                  sourceCanvas={canvasRef.current}
+                  revision={histRev}
+                  clipShadow={clipShadow}
+                  clipHighlight={clipHighlight}
+                  onToggleClipShadow={() => setClipShadow((s) => !s)}
+                  onToggleClipHighlight={() => setClipHighlight((h) => !h)}
+                />
+              )}
+            </div>
 
           {/* Lightroom Classic Tool Strip directly under Histogram */}
           <div className="tool-strip">
@@ -4555,14 +4689,31 @@ export const DevelopView: React.FC = () => {
               <button
                 key={id}
                 className={`dev-cat-tab ${devTab === id ? "active" : ""}`}
-                onClick={() => setDevTab(id)}
+                onClick={() => {
+                  setDevTab(id);
+                  if (rightBodyRef.current) {
+                    rightBodyRef.current.scrollTop = 0;
+                    setRightBodyScrolled(false);
+                  }
+                }}
               >
                 <span>{label}</span>
                 {mod && <span className="panel-modified-dot" />}
               </button>
             ))}
           </div>
+          </div>
 
+          <div
+            ref={rightBodyRef}
+            className="dev-sidebar-scroll"
+            onScroll={(e) => {
+              const nextScrolled = e.currentTarget.scrollTop > 4;
+              if (nextScrolled !== rightBodyScrolled) {
+                setRightBodyScrolled(nextScrolled);
+              }
+            }}
+          >
           {healMode && (
             <SpotHealPanel
               spots={recipeHealSpots}
@@ -4663,6 +4814,7 @@ export const DevelopView: React.FC = () => {
           {showColor && (
           <>
           <CollapsiblePanel
+            panelId="raw_profile"
             title={`RAW & Profile${detectedBrand ? ` (${detectedBrand})` : ""}`}
             defaultOpen={true}
             onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), raw: defaultRawSettings() }, true)}
@@ -7991,14 +8143,13 @@ export const DevelopView: React.FC = () => {
           </CollapsiblePanel>
           </>
           )}
+          </div>
 
-          {/* Phase 58: Lightroom Classic Bottom Right-Panel Sticky Footer (Reset | Auto Sync Switch + Sync...) */}
+          {/* Phase 58: Lightroom Classic Bottom Right-Panel Fixed Footer (Reset | Auto Sync Switch + Sync...) */}
           <div
             style={{
-              position: "sticky",
-              bottom: 0,
+              flexShrink: 0,
               zIndex: 20,
-              marginTop: "auto",
               padding: "8px 10px",
               borderTop: "1px solid var(--border)",
               background: "var(--bg-1)",

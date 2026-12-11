@@ -8,6 +8,7 @@ import {
   Flag,
   FolderOpen,
   Layers,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
@@ -109,6 +110,12 @@ export const PhotoContextMenu: React.FC<PhotoContextMenuProps> = ({
   const targetIds =
     selectedIds.length > 1 && selectedIds.includes(item.id) ? selectedIds : [item.id];
   const isMulti = targetIds.length > 1;
+  const allItems = useStudioStore.getState().allFetchedItems;
+  const rawExtRe = /\.(cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|srw|rwl|iiq|3fr)$/i;
+  const rawTargetIds = targetIds.filter((id) => {
+    const found = id === item.id ? item : allItems.find((x) => x.id === id);
+    return found ? rawExtRe.test(found.fileName || found.filePath || "") : false;
+  });
 
   const runAndClose = (fn: () => void | Promise<unknown>) => {
     onClose();
@@ -310,6 +317,25 @@ export const PhotoContextMenu: React.FC<PhotoContextMenuProps> = ({
           Create Virtual Copy
         </span>
       </button>
+
+      {rawTargetIds.length > 0 && (
+        <button
+          className="ctx-menu-item"
+          style={itemBtnStyle}
+          onClick={() =>
+            runAndClose(async () => {
+              await studioApi.batchRedecodeRaw(rawTargetIds, null, false);
+              window.dispatchEvent(new CustomEvent("amezi:preview-queue-wake"));
+            })
+          }
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <RefreshCw size={13} color="#38bdf8" />
+            Re-decode 16-bit RAW{rawTargetIds.length > 1 ? ` (${rawTargetIds.length})` : ""}
+          </span>
+          <span style={{ fontSize: 10, color: "var(--text-3)" }}>16-bit</span>
+        </button>
+      )}
 
       <div style={dividerStyle} />
 

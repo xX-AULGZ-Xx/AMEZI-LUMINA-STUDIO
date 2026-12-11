@@ -2074,10 +2074,12 @@ export class WebGLDevelopEngine {
     gl.uniform4fv(u("u_maskRangeA"), this.maskRangeABuf);
     gl.uniform4fv(u("u_maskRangeB"), this.maskRangeBBuf);
     gl.uniformMatrix3fv(u("u_maskWbMat"), false, this.maskWbMatBuf);
-    gl.uniform1i(u("u_isLinear"), (this.hasAiTexture ? this.isLinear : this.origIsLinear) ? 1 : 0);
+    const isLinearActive = this.hasAiTexture ? this.isLinear : this.origIsLinear;
+    gl.uniform1i(u("u_isLinear"), isLinearActive ? 1 : 0);
     gl.uniform1i(u("u_origIsLinear"), this.origIsLinear ? 1 : 0);
-    gl.uniform1i(u("u_hasProfileLut"), this.hasProfileLut ? 1 : 0);
-    gl.uniform1i(u("u_hasBeforeMatchLut"), this.hasBeforeMatchLut ? 1 : 0);
+    // Camera Match 256-entry LUT maps dark Linear RAW -> Camera JPEG tone; never double-apply onto 8-bit sRGB proxy8!
+    gl.uniform1i(u("u_hasProfileLut"), isLinearActive && this.hasProfileLut ? 1 : 0);
+    gl.uniform1i(u("u_hasBeforeMatchLut"), this.origIsLinear && this.hasBeforeMatchLut ? 1 : 0);
     gl.uniformMatrix3fv(u("u_profileMat"), false, this.profileMat);
     gl.uniform1f(u("u_profileGamma"), this.profileGamma);
     gl.uniform1f(u("u_profileContrast"), this.profileContrast);

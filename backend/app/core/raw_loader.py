@@ -818,38 +818,80 @@ def linear16_cache_path(cache_dir: Path, file_hash: str, max_edge: int = 2048) -
     return cache_dir / f"{file_hash}_linear16_{LINEAR16_CACHE_VER}.npy"
 
 
+def evict_proxy16_ram_cache(file_hash: str) -> int:
+    """Evict all cached RAM LRU entries for a specific file_hash (used on force RAW re-decode)."""
+    removed = 0
+    with _PROXY16_CACHE_LOCK:
+        for cache in (_PROXY16_RAM_CACHE, _FULL16_RAM_CACHE):
+            for k in [key for key in cache.keys() if key[0] == file_hash]:
+                cache.pop(k, None)
+                removed += 1
+    return removed
+
+
 def ensure_develop_preview_16bit(
     src_path: Path,
     cache_dir: Path,
     file_hash: str,
     raw_settings: RawSettings | None = None,
     max_edge: int = 2048,
+    force_redecode: bool = False,
+    precompute_camera_match: bool = True,
 ) -> Path | None:
     """
-    Phase 49 (Capture One / Lightroom-style Import Preview Gen):
+    Phase 49 + Phase 105 (Capture One / Lightroom-style Import Preview & RAW Re-decode):
     Pre-generate the 2048px 16-bit Scene-Referred Linear RAW Develop cache ({file_hash}_linear16_v3.npy)
-    on disk during import so opening any RAW in Develop is instant (zero decode wait!).
+    and Camera Match tone curve ({file_hash}_cam_curve256_v2.npy) on disk so opening any RAW in Develop
+    is 0ms instant! Supports force_redecode=True to purge stale disk + RAM LRU caches and re-decode.
     Does NOT push into _PROXY16_RAM_CACHE so importing 100+ RAW files stays flat in RAM.
     """
     if not is_raw_file(src_path):
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
     lin_cache = linear16_cache_path(cache_dir, file_hash, max_edge)
-    if lin_cache.exists():
+
+    if force_redecode:
+        evict_proxy16_ram_cache(file_hash)
+        for stale in (
+            lin_cache,
+            cache_dir / f"{file_hash}_linear16.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v2.npy",
+            cache_dir / f"{file_hash}_cam_curve256.npy",
+        ):
+            stale.unlink(missing_ok=True)
+
+    need_linear_decode = True
+    if not force_redecode and lin_cache.exists():
         try:
             arr_meta = np.load(lin_cache, mmap_mode="r")
             if max(arr_meta.shape[:2]) >= int(max_edge) - 8:
-                del arr_meta
-                return lin_cache
+                need_linear_decode = False
             del arr_meta
         except Exception:
             pass
 
-    img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
-    try:
-        np.save(lin_cache, img_f32.astype(np.float16))
-    finally:
-        del img_f32
+    if need_linear_decode:
+        img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
+        try:
+            np.save(lin_cache, img_f32.astype(np.float16))
+        finally:
+            del img_f32
+
+    if precompute_camera_match:
+        cam_curve_v2 = cache_dir / f"{file_hash}_cam_curve256_v2.npy"
+        if force_redecode or not cam_curve_v2.exists():
+            try:
+                from app.core.camera_profiles import get_camera_profile_params
+
+                get_camera_profile_params(
+                    "camera_match",
+                    src_path=src_path,
+                    cache_dir=cache_dir,
+                    file_hash=file_hash,
+                )
+            except Exception:
+                pass
+
     return lin_cache
 
 
