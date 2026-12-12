@@ -196,6 +196,10 @@ public class UsbOtgTetherManager {
         if (sony != null) {
             return sony.triggerShutter();
         }
+        NikonUsbPtpSession nikon = activeNikon;
+        if (nikon != null) {
+            return nikon.triggerShutter();
+        }
         return false;
     }
 
@@ -345,11 +349,24 @@ public class UsbOtgTetherManager {
                 return;
             }
             String diag = sonySession.getLastDiagnostic();
+            if (!sonySession.isOperationNotSupported()) {
+                // Camera IS in PC Remote mode (not MTP) -> do NOT open a conflicting MtpDevice session
+                // that locks -PC- orange; surface the exact diagnostic so the user can tap Reconnect.
+                try {
+                    conn.close();
+                } catch (Exception ignored) {
+                }
+                callback.onStatusChanged(
+                    "error",
+                    "Sony PC Remote handshake failed (" + (diag != null && !diag.isEmpty() ? diag : "retry") + ") — tap Reconnect USB"
+                );
+                return;
+            }
             if (diag != null && !diag.isEmpty()) {
                 sonyFallbackDiag = diag;
-                callback.onStatusChanged("waiting", "Sony SDIO fallback (" + diag + ") -> MTP...");
+                callback.onStatusChanged("waiting", "Sony MTP mode detected -> MtpDevice...");
             }
-            // Camera is in MTP mode instead of PC Remote -> fall through cleanly to MtpDevice below
+            // Camera is genuinely in MTP mode -> fall through cleanly to MtpDevice below
         }
 
         MtpDevice mtp = new MtpDevice(device);

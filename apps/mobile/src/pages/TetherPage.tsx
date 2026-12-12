@@ -120,6 +120,38 @@ export const TetherPage: React.FC = () => {
     }
   };
 
+  const handleReconnectUsb = async () => {
+    setBusy(true);
+    try {
+      await MobileTether.stopTether();
+      updateTether({ active: false, statusDetail: "Reconnecting USB-C OTG..." });
+      await new Promise((r) => window.setTimeout(r, 350));
+      const res = await MobileTether.startTether({
+        channel: "usb_otg",
+        fileFilter: tether.fileFilter,
+        rawDecodeMode: rawEngine.decodeMode,
+        rawMaxPreviewEdge: tether.fastTetherMode ? 1600 : rawEngine.previewMaxEdge,
+        rawMinEmbeddedEdge: rawEngine.minEmbeddedEdge,
+        autoRotateExif: rawEngine.autoRotateExif,
+        ftpPort: tether.ftpPort,
+        ftpUser: tether.ftpUser,
+        ftpPass: tether.ftpPass,
+        ccapiHost: tether.ccapiHost,
+        watchedFolder: tether.watchedFolder,
+      });
+      updateTether({
+        active: res.active,
+        statusDetail: "Reconnecting USB-C OTG...",
+      });
+      showToast("Reconnecting USB-C OTG camera...", "info");
+      void refreshHardware();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "USB reconnect failed", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const tetherPhotos = photos.filter((p) => p.source !== "gallery");
 
   const channels: Array<{ id: TetherChannel; label: string; desc: string; icon: React.ReactElement }> = [
@@ -365,32 +397,84 @@ export const TetherPage: React.FC = () => {
                     </Stack>
                   )}
 
+                  {/* Live USB / Sony / Nikon PTP Diagnostic Status */}
+                  {tether.statusDetail && tether.statusDetail !== "Idle" && (
+                    <Box
+                      sx={{
+                        px: 1.15,
+                        py: 0.75,
+                        borderRadius: 1.5,
+                        border: "1px solid",
+                        borderColor: /failed|error|ended|denied/i.test(tether.statusDetail)
+                          ? "error.main"
+                          : /-PC- White|Nikon PTP Ready|connected/i.test(tether.statusDetail)
+                            ? "success.main"
+                            : "warning.main",
+                        bgcolor: /failed|error|ended|denied/i.test(tether.statusDetail)
+                          ? "rgba(239,68,68,0.12)"
+                          : /-PC- White|Nikon PTP Ready|connected/i.test(tether.statusDetail)
+                            ? "rgba(34,197,94,0.12)"
+                            : "rgba(245,158,11,0.12)",
+                      }}
+                    >
+                      <Typography
+                        variant="caption"
+                        sx={{
+                          fontFamily: "monospace",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: /failed|error|ended|denied/i.test(tether.statusDetail)
+                            ? "error.light"
+                            : /-PC- White|Nikon PTP Ready|connected/i.test(tether.statusDetail)
+                              ? "success.light"
+                              : "warning.light",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        PTP Status: {tether.statusDetail}
+                      </Typography>
+                    </Box>
+                  )}
+
                   {tether.active && (
-                    <Stack direction="row" spacing={1}>
+                    <Stack spacing={0.75}>
+                      <Stack direction="row" spacing={1}>
+                        <Button
+                          fullWidth
+                          variant="contained"
+                          startIcon={<CameraAltRoundedIcon sx={{ fontSize: 15 }} />}
+                          onClick={async () => {
+                            const ok = await MobileTether.triggerShutter();
+                            showToast(
+                              ok ? "Remote Shutter triggered!" : "Remote Shutter requires Sony PC Remote or Nikon PTP",
+                              ok ? "success" : "info"
+                            );
+                          }}
+                        >
+                          Remote Shutter
+                        </Button>
+                        <Button
+                          fullWidth
+                          variant="outlined"
+                          startIcon={<RefreshRoundedIcon sx={{ fontSize: 15 }} />}
+                          onClick={async () => {
+                            const n = await MobileTether.pullUsbNow();
+                            showToast(n > 0 ? `Pulled ${n} new shot${n > 1 ? "s" : ""}` : "No new shots found", "info");
+                          }}
+                        >
+                          Pull Now
+                        </Button>
+                      </Stack>
                       <Button
                         fullWidth
-                        variant="contained"
-                        startIcon={<CameraAltRoundedIcon sx={{ fontSize: 15 }} />}
-                        onClick={async () => {
-                          const ok = await MobileTether.triggerShutter();
-                          showToast(
-                            ok ? "Remote Shutter triggered!" : "Remote Shutter requires Sony PC Remote mode",
-                            ok ? "success" : "info"
-                          );
-                        }}
-                      >
-                        Remote Shutter
-                      </Button>
-                      <Button
-                        fullWidth
+                        size="small"
                         variant="outlined"
-                        startIcon={<RefreshRoundedIcon sx={{ fontSize: 15 }} />}
-                        onClick={async () => {
-                          const n = await MobileTether.pullUsbNow();
-                          showToast(n > 0 ? `Pulled ${n} new shot${n > 1 ? "s" : ""}` : "No new shots found", "info");
-                        }}
+                        color="warning"
+                        disabled={busy}
+                        startIcon={<UsbRoundedIcon sx={{ fontSize: 15 }} />}
+                        onClick={() => void handleReconnectUsb()}
                       >
-                        Pull Now
+                        Reconnect USB (Reset Sony / Nikon PTP)
                       </Button>
                     </Stack>
                   )}

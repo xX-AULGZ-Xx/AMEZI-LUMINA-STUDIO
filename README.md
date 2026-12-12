@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.8.4`) & Mobile (`v1.8.1`)
+# AMEZI Lumina Studio (`v2.8.4`) & Mobile (`v1.8.2`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.4` · Mobile `v1.8.1`)
+## Key Highlights (Desktop `v2.8.4` · Mobile `v1.8.2`)
+
+### Sony `-PC-` Orange Fix (BIONZ XR `v300` & BIONZ X `v200`) & Nikon D750 USB-C OTG Hardening (`mobile-v1.8.2`)
+- **Sony Alpha / ZV / FX USB-C OTG `-PC-` Orange → White Fix:** Switched Android USB Bulk transfers to kernel-safe **16KB (`16384B`) chunks**, fixed USB **ZLP (`n == 0`)** & **`0xFFFFFFFF` streaming container** handling, added `CLEAR_FEATURE(ENDPOINT_HALT)` + stale MTP pipe drain, auto-probed both **`v300 (0x012C)`** (A7 IV, A7C II, A7R V, A6700, FX3, ZV-E1) and **`v200 (0x00C8)`** (A7 III, A7C, A6400, ZV-E10) with immediate post-connect `0x9209` property sync (`[0]` / `[]` / `[0,0]`) so `-PC-` reliably turns **WHITE**, and added USB **Interrupt-IN (`0xC202`)** event listening.
+- **Nikon D750 (EXPEED 4 DSLR) & Z-Series USB-C OTG Pro Hardening:** Strict Class 6 (`USB_CLASS_STILL_IMAGE`) claim + `ENDPOINT_HALT` reset, 16KB ZLP-safe `totalLen`-clamped `.NEF` / `.JPG` streaming, dual **Interrupt-IN + `0x90C7 GetEvent`** capture detection, automatic **`DeviceBusy (0x2019)` retry** while D750 flushes to SD card, and **Nikon Remote Shutter** (`0x9207` + `0x100E` fallback + `0x90C8 DeviceReady`).
+- **Tether Live PTP Diagnostics & 1-Tap Reconnect USB:** Color-coded live USB/PTP diagnostic status bar (`-PC- White` / `Nikon PTP Ready` / pairing / error hex) and a 1-tap **Reconnect USB** button without unplugging the cable.
 
 ### Mobile Pro Crop, True Aspect Ratio Display & Customizable Tool Deck (`mobile-v1.8.1`)
 - **True Cropped Aspect Ratio Everywhere (Zero Stretching):** Renders the full uncropped photo behind the darkened crop frame while editing in `Crop` mode (`ignoreCrop`), then snaps the WebGL2 `<canvas>`, Export JPEG/PNG/WebP (`computeExportDimensions`), and Print & Social Studio to exact cropped pixel proportions (`round(rotW × crop.w)` × `round(rotH × crop.h)`) — plus `object-fit: contain` on Filmstrip & Library default so portrait/landscape/cropped photos always display true framing.
