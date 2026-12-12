@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import FilterFramesRoundedIcon from "@mui/icons-material/FilterFramesRounded";
 import FolderOpenRoundedIcon from "@mui/icons-material/FolderOpenRounded";
 import ImageRoundedIcon from "@mui/icons-material/ImageRounded";
 import TitleRoundedIcon from "@mui/icons-material/TitleRounded";
@@ -52,7 +53,7 @@ const POS_GRID: WatermarkPosition[] = [
 ];
 
 export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose }) => {
-  const { exportSettings, updateExportSettings, showToast } = useMobileStore();
+  const { exportSettings, updateExportSettings, showToast, openSocialStudio } = useMobileStore();
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
   const [progressPct, setProgressPct] = useState(0);
@@ -454,6 +455,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
           sx={{ py: 1.1, fontSize: 13.5 }}
         >
           {busy ? progress || "Exporting..." : `Export ${photos.length} Photo${photos.length > 1 ? "s" : ""}`}
+        </Button>
+        <Button
+          fullWidth
+          variant="outlined"
+          size="small"
+          startIcon={<FilterFramesRoundedIcon />}
+          disabled={busy || photos.length === 0}
+          onClick={() => {
+            onClose();
+            openSocialStudio(photos, photos.length >= 2 ? "collage" : "frames");
+          }}
+          sx={{ mt: 0.75, py: 0.75, fontSize: 12, textTransform: "none" }}
+        >
+          Open in Print &amp; Social Studio (Frames / Collage)
         </Button>
       </Box>
     </Drawer>

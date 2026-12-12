@@ -271,6 +271,7 @@ export const LibraryView: React.FC = () => {
   const activeIndex = items.findIndex((i) => i.id === activeId);
   const activeItem = activeIndex >= 0 ? items[activeIndex] : null;
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const editedThumbById = useStudioStore((s) => s.editedThumbById);
 
   // Non-passive wheel listener for smooth cursor-anchored Loupe zoom
   useEffect(() => {
@@ -1116,7 +1117,7 @@ export const LibraryView: React.FC = () => {
                   >
                     <div className="photo-card-thumb">
                       <img
-                        src={studioApi.thumbUrl(item.id, thumbBust)}
+                        src={editedThumbById[item.id] || studioApi.thumbUrl(item.id, thumbBust)}
                         alt={item.fileName}
                         loading="lazy"
                         decoding="async"

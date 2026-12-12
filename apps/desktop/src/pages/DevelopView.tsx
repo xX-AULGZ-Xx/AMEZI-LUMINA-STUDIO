@@ -42,6 +42,7 @@ import { PhotoContextMenu, type PhotoContextMenuState } from "../components/Phot
 import { ResizeHandle } from "../components/ResizeHandle";
 import { loadStudioSession, saveStudioSessionPatch } from "../utils/sessionStorage";
 import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
+import { getRecipeEditStatus } from "../utils/recipeBadges";
 import { SpotHealOverlay } from "../components/SpotHealOverlay";
 import { SpotHealPanel } from "../components/SpotHealPanel";
 import { ToneCurveEditor } from "../components/ToneCurveEditor";
@@ -1362,6 +1363,8 @@ export const DevelopView: React.FC = () => {
   // Live Tethering WS Auto-Jump is now managed globally in App.tsx (Phase 44)
 
   const histTimerRef = useRef<number | null>(null);
+  const thumbCaptureTimerRef = useRef<number | null>(null);
+  const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const hadMasksRef = useRef<boolean>(false);
 
   // Reset AI preview, pickers, crop overlay & zoom when switching image; auto-load AI if saved on photo
@@ -1480,6 +1483,50 @@ export const DevelopView: React.FC = () => {
       histTimerRef.current = null;
       setHistRev((r) => r + 1);
     }, 80);
+
+    // Live WYSIWYG Filmstrip & Library Thumbnail Capture:
+    // After Develop settles (not hovering a preset/snapshot, not comparing before/after, not cropping),
+    // snapshot the WebGL2 canvas into a compact 240px JPEG so Filmstrip & Library match Develop 1:1!
+    const curId = activeItem?.id;
+    if (curId && mode === "off" && !editingCrop && !hoveredPreset && !hoveredSnap) {
+      const editStatus = getRecipeEditStatus(effectiveRec);
+      if (thumbCaptureTimerRef.current !== null) {
+        window.clearTimeout(thumbCaptureTimerRef.current);
+      }
+      thumbCaptureTimerRef.current = window.setTimeout(() => {
+        thumbCaptureTimerRef.current = null;
+        const srcCanvas = canvasRef.current;
+        if (!srcCanvas || srcCanvas.width < 16 || srcCanvas.height < 16) return;
+        if (useStudioStore.getState().activeId !== curId) return;
+        if (!editStatus.anyEdited) return;
+        try {
+          if (!thumbCanvasRef.current) {
+            thumbCanvasRef.current = document.createElement("canvas");
+          }
+          const tc = thumbCanvasRef.current;
+          const maxDim = 240;
+          const scale = Math.min(1, maxDim / Math.max(srcCanvas.width, srcCanvas.height));
+          tc.width = Math.max(1, Math.round(srcCanvas.width * scale));
+          tc.height = Math.max(1, Math.round(srcCanvas.height * scale));
+          const ctx = tc.getContext("2d");
+          if (!ctx) return;
+          ctx.drawImage(srcCanvas, 0, 0, tc.width, tc.height);
+          const dataUrl = tc.toDataURL("image/jpeg", 0.82);
+          useStudioStore.getState().setEditedThumb(curId, dataUrl);
+          tc.toBlob(
+            (blob) => {
+              if (blob && blob.size > 0) {
+                void studioApi.uploadEditedThumb(curId, blob).catch(() => {});
+              }
+            },
+            "image/jpeg",
+            0.82
+          );
+        } catch {
+          // ignore transient WebGL readback errors
+        }
+      }, 240);
+    }
   };
 
   // Phase 75: Dispose WebGL2 textures, FBOs & context immediately when leaving DevelopView
@@ -1695,9 +1742,9 @@ export const DevelopView: React.FC = () => {
     if (!activeItem || !is16BitActive || aiBuffer16 || loadedFitKey !== expectedFitKey) return;
     const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
     const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
-    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 6144;
-    const target1to1 = Math.min(origLong > 0 ? origLong : 6144, gpuCap, 6144);
-    if (curLong >= target1to1 - 32 || target1to1 <= 3200) return;
+    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 4096;
+    const target1to1 = Math.min(origLong > 0 ? origLong : 4096, gpuCap, 4096);
+    if (curLong >= target1to1 - 32 || target1to1 <= 2600) return;
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -1725,8 +1772,8 @@ export const DevelopView: React.FC = () => {
     if (!wants1to1) return;
     const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
     const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
-    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 6144;
-    const target1to1 = Math.min(origLong > 0 ? origLong : 6144, gpuCap, 6144);
+    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 4096;
+    const target1to1 = Math.min(origLong > 0 ? origLong : 4096, gpuCap, 4096);
     if (curLong >= target1to1 - 32) {
       if (hdZoomStatus !== "ready") setHdZoomStatus("ready");
       return;
@@ -1788,6 +1835,39 @@ export const DevelopView: React.FC = () => {
     rawDecodeRev,
     autoRawCaptureSharpening,
   ]);
+
+  // Phase 105: Instant 0ms VRAM Release when zooming back out from 1:1 HD to Fit —
+  // Keeps the WebGL2 <canvas> backing store compact (2048px) at Fit zoom so Chromium's
+  // Viz compositor never exceeds its GPU tile memory budget or blacks out UI panels!
+  useEffect(() => {
+    if (zoomPan.zoom !== "fit" || !activeItem || !is16BitActive || aiBuffer16) return;
+    const targetEdge = previewMaxEdge || 2048;
+    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
+    if (curLong <= targetEdge + 64) return;
+    const raw = getLatestRecipe().raw ?? defaultRecipe().raw!;
+    const cachedFit = studioApi.getCachedProxy16(
+      activeItem.id,
+      targetEdge,
+      raw.profile,
+      raw.profileAmount ?? 1.0
+    );
+    if (!cachedFit || !canvasRef.current || !engineRef.current) return;
+    sourceSizeRef.current = { width: cachedFit.width, height: cachedFit.height };
+    canvasRef.current.width = cachedFit.width;
+    canvasRef.current.height = cachedFit.height;
+    setContentSize({ width: cachedFit.width, height: cachedFit.height });
+    engineRef.current.uploadFloat16Buffer(
+      cachedFit.data,
+      cachedFit.width,
+      cachedFit.height,
+      cachedFit.isLinear,
+      true,
+      cachedFit.channels
+    );
+    renderViewport(getLatestRecipe());
+    hdZoomLoadedRef.current = null;
+    setHdZoomStatus("idle");
+  }, [zoomPan.zoom, activeItem?.id, is16BitActive, aiBuffer16, previewMaxEdge]);
 
   // Phase 31 + Phase 105: Abortable Sequential ±2 Filmstrip Pre-Cache (never clogs HTTP sockets!)
   useEffect(() => {
@@ -2707,6 +2787,10 @@ export const DevelopView: React.FC = () => {
 
   // Phase 41: Complete Reset All — resets Color, ALL AI stages, Masks, Spot Heal, 3D LUT & AI viewport texture
   const handleResetAll = () => {
+    if (activeItem) {
+      useStudioStore.getState().setEditedThumb(activeItem.id, null);
+      void studioApi.clearEditedThumb(activeItem.id).catch(() => {});
+    }
     if (aiTimerRef.current !== null) {
       window.clearTimeout(aiTimerRef.current);
       aiTimerRef.current = null;

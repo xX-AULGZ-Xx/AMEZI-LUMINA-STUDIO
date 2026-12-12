@@ -8,6 +8,7 @@ import type { EditRecipe } from "@studio-types/studio";
 import { ExportFolder } from "../plugins/exportFolder";
 import type { ExportFormat, ExportSettings, WatermarkSettings } from "../types/mobile";
 import { MobileDevelopRenderer } from "./mobileDevelopRenderer";
+import { loadCubeLutById } from "./cubeLutService";
 import { applyWatermarkToCanvas } from "./watermarkService";
 
 export function loadHtmlImage(src: string): Promise<HTMLImageElement> {
@@ -75,6 +76,10 @@ export async function renderRecipeToJpegBlob(
   const renderer = new MobileDevelopRenderer(renderCanvas);
   let outputCanvas: HTMLCanvasElement = renderCanvas;
   try {
+    if (recipe.lut?.path && (recipe.lut.intensity ?? 1) > 0.001) {
+      const parsedLut = await loadCubeLutById(recipe.lut.path).catch(() => null);
+      if (parsedLut) renderer.setLut3D(parsedLut);
+    }
     renderer.uploadImage(img, true);
     renderer.render(recipe, "off", w / h);
 

@@ -70,6 +70,19 @@ function _proxy16Key(vcId: string, maxEdge: number, profile?: string, amount?: n
 export const studioApi = {
   thumbUrl: (vcId: string, bust?: number) =>
     `${API_BASE}/api/media/${vcId}/thumb${bust ? `?v=${bust}` : ""}`,
+  uploadEditedThumb: async (vcId: string, blob: Blob): Promise<void> => {
+    const form = new FormData();
+    form.append("file", blob, "thumb.jpg");
+    await fetch(`${API_BASE}/api/media/${vcId}/thumb-preview`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  clearEditedThumb: async (vcId: string): Promise<void> => {
+    await fetch(`${API_BASE}/api/media/${vcId}/thumb-preview`, {
+      method: "DELETE",
+    });
+  },
   proxyUrl: (vcId: string) => `${API_BASE}/api/media/${vcId}/proxy`,
   fullPreviewUrl: (vcId: string, maxEdge = 6144) =>
     `${API_BASE}/api/media/${vcId}/full-preview?maxEdge=${maxEdge}`,

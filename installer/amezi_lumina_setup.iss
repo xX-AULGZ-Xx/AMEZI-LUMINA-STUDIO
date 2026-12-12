@@ -2,7 +2,7 @@
 
 #define MyAppName "AMEZI Lumina Studio"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.8.3"
+  #define MyAppVersion "2.8.4"
 #endif
 #define MyAppPublisher "AMEZI Studio"
 #define MyAppExeName "AMEZI_Lumina_Studio.exe"

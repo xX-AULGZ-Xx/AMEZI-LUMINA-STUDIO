@@ -160,6 +160,8 @@ interface StudioState {
   syncModalOpen: boolean;
   autoSyncEnabled: boolean;
   studioSettings: StudioSettingsState;
+  editedThumbById: Record<string, string>;
+  setEditedThumb: (vcId: string, dataUrl: string | null) => void;
   copiedSettings: {
     sourceName: string;
     recipe: EditRecipe;
@@ -302,6 +304,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   syncModalOpen: false,
   autoSyncEnabled: loadAutoSyncPref(),
   studioSettings: DEFAULT_STUDIO_SETTINGS,
+  editedThumbById: {},
+  setEditedThumb: (vcId, dataUrl) =>
+    set((s) => {
+      const next = { ...s.editedThumbById };
+      if (dataUrl === null) {
+        delete next[vcId];
+      } else {
+        next[vcId] = dataUrl;
+        const keys = Object.keys(next);
+        if (keys.length > 200) {
+          delete next[keys[0]];
+        }
+      }
+      return { editedThumbById: next };
+    }),
   copiedSettings: null,
   pendingRefPhotoId: null,
 
@@ -351,7 +368,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   resetItemsRecipe: async (ids) => {
     const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
     if (uniqueIds.length === 0) return;
-    const { items, activeId } = get();
+    const { items, activeId, setEditedThumb } = get();
+    for (const id of uniqueIds) {
+      setEditedThumb(id, null);
+      void studioApi.clearEditedThumb(id).catch(() => {});
+    }
     const updatedMap = new Map<string, EditRecipe>();
     for (const id of uniqueIds) {
       if (!items.some((it) => it.id === id)) continue;

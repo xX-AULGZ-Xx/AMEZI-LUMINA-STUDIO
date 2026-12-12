@@ -1,10 +1,19 @@
-# AMEZI Lumina Studio (`v2.8.3`) & Mobile (`v1.7.0`)
+# AMEZI Lumina Studio (`v2.8.4`) & Mobile (`v1.8.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.3` · Mobile `v1.7.0`)
+## Key Highlights (Desktop `v2.8.4` · Mobile `v1.8.0`)
+
+### Live WYSIWYG Edited Thumbnails, Zero-Stall 1:1 Zoom VRAM Release & Mobile Social Studio (`v2.8.4` · `mobile-v1.8.0`)
+- **Desktop Live WYSIWYG Filmstrip & Library Thumbnails (`v2.8.4`):** Edits in Develop (Exposure, Color, Presets, 3D LUTs, Crop, Lens, AI Retouch) automatically snapshot from the live WebGL2 canvas (~240ms debounce) into a compact 240px JPEG, updating Filmstrip & Library Grid cards in real time, persisting per Virtual Copy (`{vc_id}_edited_thumb.jpg`), and cleanly reverting on Reset.
+- **Desktop Instant 0ms 1:1 Zoom-Out VRAM Release (`v2.8.4`):** Caps 1:1 WebGL2 `<canvas>` at 4K UHD (`4096px`) and immediately steps back down to the RAM-cached `2048px` Fit buffer when zooming back out to Fit — releasing ~80% VRAM instantly so Chromium's Viz compositor never evicts surrounding UI tiles.
+- **AMEZI Lumina Mobile `v1.8.0` — Print & Social Studio + Pro Develop Parity:**
+  - **Offline Print & Social Studio (Full-Screen MUI Sheet):** Accessible from Library, Develop, and Export Drawer — **12 Pro Frame Styles** + `Leica Split / Minimal Center` EXIF + **12 Social Collage & Story Templates** × 5 aspect ratios with **60fps 1-finger drag pan & 2-finger pinch zoom** per slot, `2048px / 4096px` Android Gallery Save, Batch Frames Export, and Native Android Share Sheet (IG / LINE / Messenger).
+  - **Mobile Live WYSIWYG Edited Thumbnails:** Library Grid & Develop Filmstrip update automatically after edits and persist in IndexedDB.
+  - **Mobile Pro Lens Corrections & Auto-Crop:** New `Lens` tool group (Distortion with automatic black-edge Auto-Crop, Lens Vignetting, Upright Vertical/Horizontal, and Quick Lens Presets) synced 1:1 with Desktop `EditRecipe`.
+  - **Mobile 3D `.cube` LUT Support:** Native `.cube` parser + IndexedDB storage + hardware WebGL2 `TEXTURE_3D` trilinear LUT grading + Intensity slider in Develop, Export, and Social Studio.
 
 ### Self-Healing Thumbnail/Proxy Cache, Native D3D11 Fix & Finger-Tracking Browsing (`v2.8.3`)
 - **Automatic Self-Healing Thumbnail & Proxy Recovery:** `/api/media/{id}/thumb` and `/api/media/{id}/proxy` automatically detect missing, moved, or 0-byte cache files and regenerate them on the fly (~8–15ms/RAW from embedded JPEG) without showing broken image icons.

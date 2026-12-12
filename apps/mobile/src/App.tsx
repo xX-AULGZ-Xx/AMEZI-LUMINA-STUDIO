@@ -24,6 +24,7 @@ import { DevelopPage } from "./pages/DevelopPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TetherPage } from "./pages/TetherPage";
+import { SocialStudioModal } from "./components/SocialStudioModal";
 import { MobileTether } from "./plugins/mobileTether";
 import { checkForMobileUpdate, type MobileUpdateInfo } from "./services/mobileUpdater";
 import { useMobileStore } from "./stores/mobileStore";
@@ -37,7 +38,17 @@ const NAV_ITEMS: Array<{ id: MobileTab; label: string; icon: React.ReactElement 
 ];
 
 export const App: React.FC = () => {
-  const { activeTab, setActiveTab, toast, addPhotoFromNativeTether, updateTether, hydrateLibrary } = useMobileStore();
+  const {
+    activeTab,
+    setActiveTab,
+    toast,
+    addPhotoFromNativeTether,
+    updateTether,
+    hydrateLibrary,
+    socialStudioPhotos,
+    socialStudioMode,
+    closeSocialStudio,
+  } = useMobileStore();
   const [updateBanner, setUpdateBanner] = useState<MobileUpdateInfo | null>(null);
   const isLandscape = useMediaQuery("(orientation: landscape) and (min-width: 600px)");
 
@@ -236,6 +247,13 @@ export const App: React.FC = () => {
           </BottomNavigation>
         </Paper>
       )}
+
+      <SocialStudioModal
+        open={Boolean(socialStudioPhotos && socialStudioPhotos.length > 0)}
+        photos={socialStudioPhotos ?? []}
+        initialMode={socialStudioMode}
+        onClose={closeSocialStudio}
+      />
     </Box>
   );
 };

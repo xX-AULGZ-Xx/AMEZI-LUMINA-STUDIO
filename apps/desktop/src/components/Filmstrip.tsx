@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Crop, Sparkles, Star } from "lucide-react";
 import { studioApi } from "../api/client";
+import { useStudioStore } from "../stores/studioStore";
 import type { CatalogItem } from "../types/studio";
 import { getRecipeEditStatus } from "../utils/recipeBadges";
 
@@ -17,6 +18,7 @@ interface FilmstripCardProps {
   item: CatalogItem;
   isActive: boolean;
   isSelected: boolean;
+  editedThumbUrl?: string;
   thumbSize: number;
   leftPx: number;
   onCardClick: (id: string, e: React.MouseEvent) => void;
@@ -24,7 +26,7 @@ interface FilmstripCardProps {
 }
 
 const FilmstripCard = React.memo<FilmstripCardProps>(
-  ({ item, isActive, isSelected, thumbSize, leftPx, onCardClick, onCardContextMenu }) => {
+  ({ item, isActive, isSelected, editedThumbUrl, thumbSize, leftPx, onCardClick, onCardContextMenu }) => {
     const editBadge = getRecipeEditStatus(item.recipe);
     return (
       <div
@@ -46,7 +48,7 @@ const FilmstripCard = React.memo<FilmstripCardProps>(
         } — Ctrl+Click toggle • Shift+Click range select`}
       >
         <img
-          src={studioApi.thumbUrl(item.id)}
+          src={editedThumbUrl || studioApi.thumbUrl(item.id)}
           alt={item.fileName}
           loading="lazy"
           decoding="async"
@@ -106,6 +108,7 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
   onContextMenu,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const editedThumbById = useStudioStore((s) => s.editedThumbById);
   const [scrollLeft, setScrollLeft] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(1200);
   const dragRef = useRef<{
@@ -238,6 +241,7 @@ export const Filmstrip: React.FC<FilmstripProps> = React.memo(({
         item={item}
         isActive={item.id === activeId}
         isSelected={selectedSet.has(item.id)}
+        editedThumbUrl={editedThumbById[item.id]}
         thumbSize={thumbSize}
         leftPx={i * stride}
         onCardClick={handleCardClick}

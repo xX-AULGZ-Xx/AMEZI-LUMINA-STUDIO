@@ -1085,6 +1085,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/media/{vc_id}/thumb")
     def get_thumb(vc_id: str) -> FileResponse:
         item = catalog.get_virtual_copy(vc_id)
+        edited_thumb = catalog.cache_dir / f"{vc_id}_edited_thumb.jpg"
+        if edited_thumb.exists() and edited_thumb.stat().st_size > 0:
+            return FileResponse(
+                str(edited_thumb),
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-cache"},
+            )
         p = Path(item["thumbPath"])
         if not p.exists() or p.stat().st_size == 0:
             alt = catalog.cache_dir / f"{item['fileHash']}_thumb.jpg"
@@ -1101,6 +1108,28 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=3600"},
         )
+
+    @app.post("/api/media/{vc_id}/thumb-preview")
+    async def save_edited_thumb_preview(vc_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+        """Persist a compact (~10 KB) WebGL-rendered edited thumbnail for a Virtual Copy."""
+        try:
+            catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        data = await file.read()
+        if not data or len(data) > 512 * 1024:
+            raise HTTPException(status_code=400, detail="Invalid thumbnail payload")
+        catalog.cache_dir.mkdir(parents=True, exist_ok=True)
+        out = catalog.cache_dir / f"{vc_id}_edited_thumb.jpg"
+        out.write_bytes(data)
+        return {"ok": True, "size": len(data)}
+
+    @app.delete("/api/media/{vc_id}/thumb-preview")
+    def clear_edited_thumb_preview(vc_id: str) -> dict[str, Any]:
+        """Remove persisted edited thumbnail so Library/Filmstrip reverts to original."""
+        out = catalog.cache_dir / f"{vc_id}_edited_thumb.jpg"
+        out.unlink(missing_ok=True)
+        return {"ok": True}
 
     @app.get("/api/media/{vc_id}/proxy")
     def get_proxy(vc_id: str) -> FileResponse:

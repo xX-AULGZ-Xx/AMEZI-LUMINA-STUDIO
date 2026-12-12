@@ -15,6 +15,8 @@ import CropRoundedIcon from "@mui/icons-material/CropRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import DnsRoundedIcon from "@mui/icons-material/DnsRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import FilterFramesRoundedIcon from "@mui/icons-material/FilterFramesRounded";
+import CameraRoundedIcon from "@mui/icons-material/CameraRounded";
 import FlipRoundedIcon from "@mui/icons-material/FlipRounded";
 import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
@@ -66,6 +68,14 @@ import { decodeBase64Bytes, OnnxAi } from "../plugins/onnxAi";
 import { analyzeImageAutoTone } from "../services/autoToneService";
 import { loadHtmlImage, saveXmpPresetFile } from "../services/exportService";
 import {
+  deleteCubeLut,
+  listStoredCubeLuts,
+  loadCubeLutById,
+  parseCubeText,
+  saveCubeLut,
+  type StoredCubeLutMeta,
+} from "../services/cubeLutService";
+import {
   MobileDevelopRenderer,
   rasterizeManualMask,
   solveWbFromNeutralRgb,
@@ -76,7 +86,16 @@ import { serializeRecipeToXmp } from "../services/xmpParser";
 import { useMobileStore } from "../stores/mobileStore";
 import type { MobilePreset } from "../types/mobile";
 
-type ToolGroup = "presets" | "light" | "curve" | "color" | "hsl" | "grading" | "detail" | "crop" | "fx" | "ai";
+type ToolGroup = "presets" | "light" | "curve" | "color" | "hsl" | "grading" | "detail" | "crop" | "lens" | "fx" | "ai";
+
+const QUICK_LENS_PRESETS: Array<{ label: string; distortion: number; vignette: number }> = [
+  { label: "None", distortion: 0, vignette: 0 },
+  { label: "Canon RF 24-70", distortion: -14, vignette: 24 },
+  { label: "Sony FE 24-70 GM", distortion: -12, vignette: 22 },
+  { label: "Tamron 28-75 G2", distortion: -16, vignette: 26 },
+  { label: "Wide 16-35", distortion: -26, vignette: 35 },
+  { label: "Portrait 85mm", distortion: 6, vignette: 18 },
+];
 
 const WB_PRESETS: Array<{ label: string; temp: number; tint: number }> = [
   { label: "As Shot", temp: 0, tint: 0 },
@@ -162,6 +181,8 @@ export const DevelopPage: React.FC = () => {
     sendPhotoToPc,
     showToast,
     setActiveTab,
+    setPhotoEditedThumb,
+    openSocialStudio,
   } = useMobileStore();
 
   const photo = photos.find((p) => p.id === activePhotoId) ?? photos[0] ?? null;
@@ -196,6 +217,35 @@ export const DevelopPage: React.FC = () => {
   const [savingPresetMode, setSavingPresetMode] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newPresetCat, setNewPresetCat] = useState("My Presets");
+  const [storedLuts, setStoredLuts] = useState<StoredCubeLutMeta[]>([]);
+  const [lutRev, setLutRev] = useState(0);
+  const lutInputRef = useRef<HTMLInputElement | null>(null);
+  const thumbCaptureTimerRef = useRef<number | null>(null);
+  const thumbOffscreenRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    void listStoredCubeLuts().then(setStoredLuts).catch(() => {});
+  }, []);
+
+  // Load & bind active 3D .cube LUT into WebGL2 TEXTURE_3D whenever recipe.lut changes
+  useEffect(() => {
+    const lutId = photo?.recipe.lut?.path;
+    if (!engineRef.current) return;
+    if (!lutId) {
+      engineRef.current.setLut3D(null);
+      setLutRev((r) => r + 1);
+      return;
+    }
+    let cancelled = false;
+    void loadCubeLutById(lutId).then((parsed) => {
+      if (cancelled || !engineRef.current) return;
+      engineRef.current.setLut3D(parsed);
+      setLutRev((r) => r + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [photo?.id, photo?.recipe.lut?.path, rendererTier]);
   const [aiBusy, setAiBusy] = useState(false);
   const [pcRawBusy, setPcRawBusy] = useState(false);
   const [activeAiMaskLabel, setActiveAiMaskLabel] = useState<string>("");
@@ -328,9 +378,39 @@ export const DevelopPage: React.FC = () => {
         { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay }
       );
       setRenderTick((t) => t + 1);
+
+      // Phase 106: Debounced 240px Live WYSIWYG Edited Thumbnail capture for Library & Filmstrip
+      if (!showBefore && !splitMode && toolGroup !== "crop" && !showClipping) {
+        const curPhotoId = photo.id;
+        if (thumbCaptureTimerRef.current !== null) {
+          window.clearTimeout(thumbCaptureTimerRef.current);
+        }
+        thumbCaptureTimerRef.current = window.setTimeout(() => {
+          thumbCaptureTimerRef.current = null;
+          const srcCanvas = canvasRef.current;
+          if (!srcCanvas || srcCanvas.width < 16 || srcCanvas.height < 16) return;
+          if (useMobileStore.getState().activePhotoId !== curPhotoId) return;
+          try {
+            if (!thumbOffscreenRef.current) {
+              thumbOffscreenRef.current = document.createElement("canvas");
+            }
+            const tc = thumbOffscreenRef.current;
+            const sc = Math.min(1, 240 / Math.max(srcCanvas.width, srcCanvas.height));
+            tc.width = Math.max(1, Math.round(srcCanvas.width * sc));
+            tc.height = Math.max(1, Math.round(srcCanvas.height * sc));
+            const ctx = tc.getContext("2d");
+            if (!ctx) return;
+            ctx.drawImage(srcCanvas, 0, 0, tc.width, tc.height);
+            const dataUrl = tc.toDataURL("image/jpeg", 0.8);
+            setPhotoEditedThumb(curPhotoId, dataUrl);
+          } catch {
+            // ignore transient WebGL readback errors
+          }
+        }, 260);
+      }
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [photo?.recipe, showBefore, splitMode, splitX, showClipping, showMaskOverlay, toolGroup]);
+  }, [photo?.recipe, showBefore, splitMode, splitX, showClipping, showMaskOverlay, toolGroup, lutRev]);
 
   if (!photo) {
     return (
@@ -648,6 +728,7 @@ export const DevelopPage: React.FC = () => {
     ["grading", "Grading", <LensBlurRoundedIcon sx={{ fontSize: 15 }} />],
     ["detail", "Detail", <TuneRoundedIcon sx={{ fontSize: 15 }} />],
     ["crop", "Crop", <CropRoundedIcon sx={{ fontSize: 15 }} />],
+    ["lens", "Lens", <CameraRoundedIcon sx={{ fontSize: 15 }} />],
     ["fx", "FX", <MovieFilterRoundedIcon sx={{ fontSize: 15 }} />],
     ["ai", "Mask/AI", <AutoFixHighRoundedIcon sx={{ fontSize: 15 }} />],
   ];
@@ -744,6 +825,19 @@ export const DevelopPage: React.FC = () => {
               sx={{ p: 0.5 }}
             >
               <CloudUploadRoundedIcon sx={{ fontSize: 17 }} />
+            </IconButton>
+            <IconButton
+              onClick={() => openSocialStudio([photo], "frames")}
+              title="Print & Social Studio (Frames / Collage)"
+              sx={{
+                p: 0.6,
+                border: "1px solid",
+                borderColor: "divider",
+                bgcolor: "background.paper",
+                color: "text.primary",
+              }}
+            >
+              <FilterFramesRoundedIcon sx={{ fontSize: 16 }} />
             </IconButton>
             <IconButton
               onClick={() => setExportModalOpen(true)}
@@ -1064,7 +1158,7 @@ export const DevelopPage: React.FC = () => {
                     }}
                   >
                     <img
-                      src={p.thumbUrl || p.previewUrl}
+                      src={p.editedThumbUrl || p.thumbUrl || p.previewUrl}
                       alt={p.fileName}
                       loading="lazy"
                       decoding="async"
@@ -1280,6 +1374,115 @@ export const DevelopPage: React.FC = () => {
                     </Card>
                   ))}
                 </Box>
+
+                {/* Phase 106: 3D .cube LUT Grading (Hardware TEXTURE_3D) */}
+                <Card variant="outlined" sx={{ mt: 0.5 }}>
+                  <CardContent sx={{ p: 1, "&:last-child": { pb: 1 } }}>
+                    <Stack spacing={0.75}>
+                      <Stack direction="row" alignItems="center" justifyContent="space-between">
+                        <Typography variant="overline" color="text.secondary" sx={{ lineHeight: 1.2 }}>
+                          3D .cube LUTs ({storedLuts.length})
+                        </Typography>
+                        <input
+                          ref={lutInputRef}
+                          type="file"
+                          accept=".cube,text/plain"
+                          hidden
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = "";
+                            if (!f) return;
+                            void f
+                              .text()
+                              .then((txt) => parseCubeText(txt, f.name))
+                              .then(async (parsed) => {
+                                const meta = await saveCubeLut(parsed);
+                                setStoredLuts((prev) => [meta, ...prev.filter((x) => x.id !== meta.id)]);
+                                updatePhotoRecipe(photo.id, (prev) => ({
+                                  ...prev,
+                                  lut: { path: parsed.id, intensity: prev.lut?.intensity ?? 1.0 },
+                                }));
+                                showToast(`Imported LUT: ${parsed.name} (${parsed.size}³)`, "success");
+                              })
+                              .catch((err) =>
+                                showToast(err instanceof Error ? err.message : "Invalid .cube file", "error")
+                              );
+                          }}
+                        />
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          onClick={() => lutInputRef.current?.click()}
+                          sx={{ py: 0.2, px: 0.85, fontSize: 10.5, textTransform: "none" }}
+                        >
+                          + Import .cube
+                        </Button>
+                      </Stack>
+
+                      <Stack direction="row" spacing={0.6} sx={{ overflowX: "auto", pb: 0.25 }}>
+                        <Chip
+                          size="small"
+                          label="None (Off)"
+                          color={!photo.recipe.lut?.path ? "primary" : "default"}
+                          variant={!photo.recipe.lut?.path ? "filled" : "outlined"}
+                          onClick={() =>
+                            updatePhotoRecipe(photo.id, (prev) => ({
+                              ...prev,
+                              lut: { path: null, intensity: prev.lut?.intensity ?? 1.0 },
+                            }))
+                          }
+                        />
+                        {storedLuts.map((l) => {
+                          const active = photo.recipe.lut?.path === l.id;
+                          return (
+                            <Chip
+                              key={l.id}
+                              size="small"
+                              label={`${l.name} (${l.size}³)`}
+                              color={active ? "primary" : "default"}
+                              variant={active ? "filled" : "outlined"}
+                              onClick={() =>
+                                updatePhotoRecipe(photo.id, (prev) => ({
+                                  ...prev,
+                                  lut: { path: l.id, intensity: prev.lut?.intensity ?? 1.0 },
+                                }))
+                              }
+                              onDelete={() => {
+                                void deleteCubeLut(l.id);
+                                setStoredLuts((prev) => prev.filter((x) => x.id !== l.id));
+                                if (active) {
+                                  updatePhotoRecipe(photo.id, (prev) => ({
+                                    ...prev,
+                                    lut: { path: null, intensity: 1.0 },
+                                  }));
+                                }
+                              }}
+                            />
+                          );
+                        })}
+                      </Stack>
+
+                      {photo.recipe.lut?.path && (
+                        <StudioSlider
+                          label="LUT Intensity"
+                          value={Math.round((photo.recipe.lut.intensity ?? 1.0) * 100)}
+                          min={0}
+                          max={100}
+                          step={1}
+                          defaultValue={100}
+                          unit="%"
+                          compact
+                          onChange={(v) =>
+                            updatePhotoRecipe(photo.id, (prev) => ({
+                              ...prev,
+                              lut: { path: prev.lut?.path ?? null, intensity: v / 100 },
+                            }))
+                          }
+                        />
+                      )}
+                    </Stack>
+                  </CardContent>
+                </Card>
               </Stack>
             ) : toolGroup === "curve" ? (
               <MobileToneCurve
@@ -1617,6 +1820,150 @@ export const DevelopPage: React.FC = () => {
                     3D Relight
                   </Button>
                 </Box>
+              </Stack>
+            ) : toolGroup === "lens" ? (
+              <Stack spacing={1}>
+                <Stack direction="row" alignItems="center" justifyContent="space-between">
+                  <Typography variant="overline" color="text.secondary" sx={{ lineHeight: 1.2 }}>
+                    Pro Lens &amp; Auto-Crop
+                  </Typography>
+                  <Button
+                    size="small"
+                    variant="text"
+                    onClick={() =>
+                      updatePhotoRecipe(photo.id, (prev) => ({
+                        ...prev,
+                        lensTransform: {
+                          distortion: 0,
+                          vignetteFix: 0,
+                          vertical: 0,
+                          horizontal: 0,
+                          aspect: prev.lensTransform?.aspect ?? 0,
+                          scale: prev.lensTransform?.scale ?? 100,
+                          profileEnabled: false,
+                          profileDistortion: 0,
+                          profileVignette: 0,
+                        },
+                      }))
+                    }
+                    sx={{ fontSize: 10.5, py: 0.15, px: 0.75, minWidth: 0 }}
+                  >
+                    Reset Lens
+                  </Button>
+                </Stack>
+
+                <Stack direction="row" spacing={0.6} sx={{ overflowX: "auto", pb: 0.25 }}>
+                  {QUICK_LENS_PRESETS.map((lp) => (
+                    <Chip
+                      key={lp.label}
+                      size="small"
+                      label={lp.label}
+                      variant="outlined"
+                      onClick={() =>
+                        updatePhotoRecipe(photo.id, (prev) => ({
+                          ...prev,
+                          lensTransform: {
+                            vertical: prev.lensTransform?.vertical ?? 0,
+                            horizontal: prev.lensTransform?.horizontal ?? 0,
+                            aspect: prev.lensTransform?.aspect ?? 0,
+                            scale: prev.lensTransform?.scale ?? 100,
+                            distortion: lp.distortion,
+                            vignetteFix: lp.vignette,
+                          },
+                        }))
+                      }
+                    />
+                  ))}
+                </Stack>
+
+                <StudioSlider
+                  label="Distortion (Auto-Crop)"
+                  value={photo.recipe.lensTransform?.distortion ?? 0}
+                  min={-100}
+                  max={100}
+                  step={1}
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
+                    updatePhotoRecipe(photo.id, (prev) => ({
+                      ...prev,
+                      lensTransform: {
+                        vertical: prev.lensTransform?.vertical ?? 0,
+                        horizontal: prev.lensTransform?.horizontal ?? 0,
+                        aspect: prev.lensTransform?.aspect ?? 0,
+                        scale: prev.lensTransform?.scale ?? 100,
+                        vignetteFix: prev.lensTransform?.vignetteFix ?? 0,
+                        distortion: v,
+                      },
+                    }))
+                  }
+                />
+                <StudioSlider
+                  label="Lens Vignetting"
+                  value={photo.recipe.lensTransform?.vignetteFix ?? 0}
+                  min={-100}
+                  max={100}
+                  step={1}
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
+                    updatePhotoRecipe(photo.id, (prev) => ({
+                      ...prev,
+                      lensTransform: {
+                        vertical: prev.lensTransform?.vertical ?? 0,
+                        horizontal: prev.lensTransform?.horizontal ?? 0,
+                        aspect: prev.lensTransform?.aspect ?? 0,
+                        scale: prev.lensTransform?.scale ?? 100,
+                        distortion: prev.lensTransform?.distortion ?? 0,
+                        vignetteFix: v,
+                      },
+                    }))
+                  }
+                />
+                <StudioSlider
+                  label="Upright Vertical"
+                  value={photo.recipe.lensTransform?.vertical ?? 0}
+                  min={-45}
+                  max={45}
+                  step={1}
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
+                    updatePhotoRecipe(photo.id, (prev) => ({
+                      ...prev,
+                      lensTransform: {
+                        horizontal: prev.lensTransform?.horizontal ?? 0,
+                        aspect: prev.lensTransform?.aspect ?? 0,
+                        scale: prev.lensTransform?.scale ?? 100,
+                        distortion: prev.lensTransform?.distortion ?? 0,
+                        vignetteFix: prev.lensTransform?.vignetteFix ?? 0,
+                        vertical: v,
+                      },
+                    }))
+                  }
+                />
+                <StudioSlider
+                  label="Upright Horizontal"
+                  value={photo.recipe.lensTransform?.horizontal ?? 0}
+                  min={-45}
+                  max={45}
+                  step={1}
+                  defaultValue={0}
+                  compact
+                  onChange={(v) =>
+                    updatePhotoRecipe(photo.id, (prev) => ({
+                      ...prev,
+                      lensTransform: {
+                        vertical: prev.lensTransform?.vertical ?? 0,
+                        aspect: prev.lensTransform?.aspect ?? 0,
+                        scale: prev.lensTransform?.scale ?? 100,
+                        distortion: prev.lensTransform?.distortion ?? 0,
+                        vignetteFix: prev.lensTransform?.vignetteFix ?? 0,
+                        horizontal: v,
+                      },
+                    }))
+                  }
+                />
               </Stack>
             ) : (
               <Stack spacing={0.25}>

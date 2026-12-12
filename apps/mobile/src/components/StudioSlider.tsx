@@ -12,6 +12,7 @@ export interface StudioSliderProps {
   defaultValue?: number;
   disabled?: boolean;
   compact?: boolean;
+  unit?: string;
   accentColor?: string;
   formatValue?: (val: number) => string;
   onChange: (val: number) => void;
@@ -33,6 +34,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   defaultValue = 0,
   disabled = false,
   compact = false,
+  unit,
   accentColor,
   formatValue,
   onChange,
@@ -42,11 +44,12 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   const prevZeroRef = useRef<boolean>(Math.abs(value - defaultValue) < step * 0.5);
 
   const isBipolar = min < 0 && max > 0;
-  const displayStr = formatValue
+  const baseStr = formatValue
     ? formatValue(value)
     : step < 1
-    ? `${value > 0 ? "+" : ""}${value.toFixed(2)}`
+    ? `${value > 0 && isBipolar ? "+" : ""}${value.toFixed(2)}`
     : `${value > 0 && isBipolar ? "+" : ""}${Math.round(value)}`;
+  const displayStr = unit && !formatValue ? `${baseStr}${unit}` : baseStr;
 
   const handleReset = () => {
     if (disabled) return;

@@ -53,6 +53,8 @@ export interface MobilePhoto {
   previewUrl: string;
   /** Lightweight 320px thumbnail URL for zero-lag Library/Tether grids */
   thumbUrl?: string;
+  /** Live WYSIWYG 240px JPEG data URL captured after Develop edits (persisted in IndexedDB) */
+  editedThumbUrl?: string;
   /** Optional native Android preview file URI */
   nativeUri?: string;
   /** Optional native Android original RAW file path (for PC Hybrid 16-bit demosaic) */

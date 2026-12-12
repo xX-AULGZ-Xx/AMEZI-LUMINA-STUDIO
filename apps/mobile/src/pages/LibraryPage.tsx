@@ -10,6 +10,7 @@ import ContentPasteRoundedIcon from "@mui/icons-material/ContentPasteRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import DnsRoundedIcon from "@mui/icons-material/DnsRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import FilterFramesRoundedIcon from "@mui/icons-material/FilterFramesRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import StarRoundedIcon from "@mui/icons-material/StarRounded";
 import {
@@ -63,7 +64,7 @@ const LibraryTile = React.memo<{
       onClick={() => onTap(photo.id)}
     >
       <img
-        src={photo.thumbUrl || photo.previewUrl}
+        src={photo.editedThumbUrl || photo.thumbUrl || photo.previewUrl}
         alt={photo.fileName}
         loading="lazy"
         decoding="async"
@@ -133,6 +134,7 @@ export const LibraryPage: React.FC = () => {
     pcHybrid,
     display,
     updateDisplay,
+    openSocialStudio,
   } = useMobileStore();
 
   const [filter, setFilter] = useState<LibFilter>("all");
@@ -560,6 +562,19 @@ export const LibraryPage: React.FC = () => {
             sx={{ px: 1, fontSize: 11.5 }}
           >
             Export
+          </Button>
+          <Button
+            variant="outlined"
+            startIcon={<FilterFramesRoundedIcon sx={{ fontSize: 14 }} />}
+            onClick={() => {
+              const chosen = photos.filter((p) => selectedIds.includes(p.id));
+              openSocialStudio(chosen, chosen.length >= 2 ? "collage" : "frames");
+              setSelectMode(false);
+              setSelectedIds([]);
+            }}
+            sx={{ px: 1, fontSize: 11.5 }}
+          >
+            Frame
           </Button>
           {pcHybrid.serverUrl && (
             <Button

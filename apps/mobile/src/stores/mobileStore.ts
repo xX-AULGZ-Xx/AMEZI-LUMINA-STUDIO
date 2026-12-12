@@ -222,6 +222,11 @@ interface MobileStoreState {
   saveCurrentAsPreset: (name: string, category?: string) => MobilePreset | null;
   deleteUserPreset: (presetId: string) => void;
   resetActiveRecipe: () => void;
+  setPhotoEditedThumb: (photoId: string, dataUrl: string | null) => void;
+  socialStudioPhotos: MobilePhoto[] | null;
+  socialStudioMode: "frames" | "collage";
+  openSocialStudio: (photos: MobilePhoto[], mode?: "frames" | "collage") => void;
+  closeSocialStudio: () => void;
   copyActiveRecipe: () => void;
   copyActiveRecipeWithMask: (mask: CopySettingsMask) => void;
   pasteRecipeToPhotos: (photoIds: string[]) => void;
@@ -630,8 +635,32 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
     const id = get().activePhotoId;
     if (!id) return;
     get().updatePhotoRecipe(id, () => defaultRecipe());
+    get().setPhotoEditedThumb(id, null);
     get().showToast("Reset to As Shot", "info");
   },
+
+  setPhotoEditedThumb: (photoId, dataUrl) => {
+    let updatedPhoto: MobilePhoto | undefined;
+    set((s) => ({
+      photos: s.photos.map((p) => {
+        if (p.id !== photoId) return p;
+        updatedPhoto = { ...p, editedThumbUrl: dataUrl ?? undefined };
+        return updatedPhoto;
+      }),
+    }));
+    if (updatedPhoto) {
+      void updatePersistedPhotoMeta(updatedPhoto);
+    }
+  },
+
+  socialStudioPhotos: null,
+  socialStudioMode: "frames",
+  openSocialStudio: (photos, mode) => {
+    if (!photos || photos.length === 0) return;
+    const resolvedMode = mode ?? (photos.length >= 2 ? "collage" : "frames");
+    set({ socialStudioPhotos: photos, socialStudioMode: resolvedMode });
+  },
+  closeSocialStudio: () => set({ socialStudioPhotos: null }),
 
   copyActiveRecipe: () => {
     get().copyActiveRecipeWithMask(get().copiedMask);

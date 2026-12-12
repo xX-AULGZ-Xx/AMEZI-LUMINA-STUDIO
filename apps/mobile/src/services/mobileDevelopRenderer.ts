@@ -11,6 +11,30 @@ import { Capacitor } from "@capacitor/core";
 import { WebGLDevelopEngine } from "@studio-engine/webglDevelop";
 import { computeBradfordWbGlMat3 } from "@studio-engine/whiteBalance";
 import type { EditRecipe, LocalMaskLayer, ToneCurveSettings } from "@studio-types/studio";
+import type { ParsedCubeLut } from "./cubeLutService";
+
+/**
+ * Exact 1:1 edge-preservation auto-scale for radial distortion k1
+ * (eliminates black borders automatically when correcting barrel/pincushion distortion).
+ */
+export function computeMobileLensAutoScale(k1: number): number {
+  if (Math.abs(k1) < 1e-4) return 1.0;
+  let maxScale = 1.0;
+  const pts: Array<[number, number]> = [
+    [1, 0],
+    [0, 1],
+    [1, 1],
+  ];
+  for (const [x, y] of pts) {
+    const r2 = x * x + y * y;
+    const f = 1.0 + k1 * r2;
+    if (f > 0.05) {
+      const need = 1.0 / f;
+      if (need > maxScale) maxScale = need;
+    }
+  }
+  return Math.max(1.0, Math.min(1.65, maxScale));
+}
 
 export type RendererTier = "webgl2-pro" | "webgl2-mobile" | "canvas2d";
 
@@ -194,6 +218,9 @@ out vec4 outColor;
 uniform sampler2D u_tex;
 uniform sampler2D u_maskTex;
 uniform sampler2D u_curveLut;
+uniform highp sampler3D u_lut3d;
+uniform int u_hasLut;
+uniform float u_lutIntensity;
 uniform int u_hasMask;
 uniform int u_showBefore;
 uniform float u_splitX;
@@ -219,11 +246,15 @@ uniform float u_hslHue[8];
 uniform float u_hslSat[8];
 uniform float u_hslLum[8];
 
-// Crop & Geometry
+// Crop & Geometry + Lens Corrections
 uniform vec4 u_cropRect;   // x, y, w, h
 uniform float u_angleRad;
 uniform int u_rot90;
 uniform int u_flipH;
+uniform float u_lensDistort;
+uniform float u_lensAutoScale;
+uniform float u_lensVignette;
+uniform vec2 u_upright;    // x = vertical, y = horizontal
 
 // Effects
 uniform float u_vignette;
@@ -290,6 +321,25 @@ vec2 applyGeometry(vec2 uv) {
     float ca = cos(u_angleRad);
     float sa = sin(u_angleRad);
     p = vec2(c.x * ca - c.y * sa, c.x * sa + c.y * ca) + 0.5;
+  }
+
+  // Upright Vertical / Horizontal perspective tilt
+  if (abs(u_upright.x) > 1e-4 || abs(u_upright.y) > 1e-4) {
+    vec2 c = p * 2.0 - 1.0;
+    float kv = u_upright.x * 0.28;
+    float kh = u_upright.y * 0.28;
+    float denom = max(0.35, 1.0 + kv * c.y + kh * c.x);
+    c = c / denom;
+    p = c * 0.5 + 0.5;
+  }
+
+  // Radial Lens Distortion + Automatic Black-Edge Auto-Crop
+  if (abs(u_lensDistort) > 1e-4) {
+    vec2 c = (p - 0.5) * 2.0;
+    c /= max(1.0, u_lensAutoScale);
+    float r2 = dot(c, c);
+    float factor = 1.0 + u_lensDistort * r2;
+    p = (c * factor) * 0.5 + 0.5;
   }
   return p;
 }
@@ -407,6 +457,20 @@ void main() {
     }
   }
 
+  // Lens Vignetting Compensation
+  if (abs(u_lensVignette) > 0.5) {
+    vec2 ld = uv - 0.5;
+    float lr2 = dot(ld, ld) * 2.6;
+    float lvig = 1.0 + (u_lensVignette / 100.0) * clamp(lr2, 0.0, 1.35) * 0.65;
+    col = clamp(col * lvig, 0.0, 1.0);
+  }
+
+  // 3D .cube LUT (Hardware Trilinear TEXTURE_3D)
+  if (u_hasLut == 1 && u_lutIntensity > 0.001) {
+    vec3 lutCol = texture(u_lut3d, clamp(col, 0.0, 1.0)).rgb;
+    col = mix(col, lutCol, clamp(u_lutIntensity, 0.0, 1.0));
+  }
+
   // Soft Optical Glow
   if (u_glow > 0.5) {
     float gAmt = (u_glow / 100.0) * 0.28;
@@ -453,7 +517,9 @@ export class MobileDevelopRenderer {
   private tex: WebGLTexture | null = null;
   private maskTex: WebGLTexture | null = null;
   private curveTex: WebGLTexture | null = null;
+  private lutTex: WebGLTexture | null = null;
   private hasMask = false;
+  private hasLut = false;
 
   // Canvas2D fallback state
   private ctx2d: CanvasRenderingContext2D | null = null;
@@ -548,6 +614,31 @@ export class MobileDevelopRenderer {
     this.tex = mkTex();
     this.maskTex = mkTex();
     this.curveTex = mkTex();
+
+    // 1x1x1 dummy 3D LUT texture on TEXTURE3
+    const lut3 = gl.createTexture();
+    if (lut3) {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_3D, lut3);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+      gl.texImage3D(
+        gl.TEXTURE_3D,
+        0,
+        gl.RGBA,
+        1,
+        1,
+        1,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        new Uint8Array([255, 255, 255, 255])
+      );
+      this.lutTex = lut3;
+    }
     gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildCurveLut256());
   }
@@ -611,6 +702,41 @@ export class MobileDevelopRenderer {
     if (this.proEngine) {
       this.proEngine.clearMaskTextures();
     }
+  }
+
+  setLut3D(lut: ParsedCubeLut | null): void {
+    const buildRgba = (l: ParsedCubeLut): Uint8Array => {
+      const total = l.size * l.size * l.size;
+      const rgba = new Uint8Array(total * 4);
+      for (let i = 0; i < total; i++) {
+        rgba[i * 4] = Math.max(0, Math.min(255, Math.round(l.data[i * 3] * 255)));
+        rgba[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(l.data[i * 3 + 1] * 255)));
+        rgba[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(l.data[i * 3 + 2] * 255)));
+        rgba[i * 4 + 3] = 255;
+      }
+      return rgba;
+    };
+    if (this.proEngine) {
+      if (!lut) {
+        this.proEngine.uploadLut3D(0, null);
+      } else {
+        this.proEngine.uploadLut3D(lut.size, buildRgba(lut), lut.domainMin, lut.domainMax);
+      }
+      this.hasLut = Boolean(lut);
+      return;
+    }
+    if (!this.gl || !this.lutTex || !lut) {
+      this.hasLut = false;
+      return;
+    }
+    const gl = this.gl;
+    const n = lut.size;
+    const rgba = buildRgba(lut);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, n, n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    this.hasLut = gl.getError() === gl.NO_ERROR;
   }
 
   samplePatchRgb(normX: number, normY: number): [number, number, number] | null {
@@ -688,6 +814,13 @@ export class MobileDevelopRenderer {
       gl.uniform1i(u("u_tex"), 0);
       gl.uniform1i(u("u_maskTex"), 1);
       gl.uniform1i(u("u_curveLut"), 2);
+      if (this.lutTex) {
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
+      }
+      gl.uniform1i(u("u_lut3d"), 3);
+      gl.uniform1i(u("u_hasLut"), this.hasLut && Boolean(recipe.lut?.path) ? 1 : 0);
+      gl.uniform1f(u("u_lutIntensity"), recipe.lut?.intensity ?? 1.0);
       gl.uniform1i(u("u_hasMask"), this.hasMask && (recipe.masks?.length ?? 0) > 0 ? 1 : 0);
       gl.uniform1i(u("u_showBefore"), compareMode === "before" ? 1 : 0);
       gl.uniform1f(u("u_splitX"), splitX);
@@ -730,6 +863,15 @@ export class MobileDevelopRenderer {
       gl.uniform1i(u("u_rot90"), Math.round(((c.rotate90 ?? 0) % 360) / 90) & 3);
       gl.uniform1i(u("u_flipH"), c.flipH ? 1 : 0);
 
+      const lt = recipe.lensTransform;
+      const effDistort = ((lt?.distortion ?? 0) / 100) * 0.35 + (lt?.profileEnabled ? (lt?.profileDistortion ?? 0) : 0);
+      const autoScale = computeMobileLensAutoScale(effDistort);
+      const effLensVig = (lt?.vignetteFix ?? 0) + (lt?.profileEnabled ? (lt?.profileVignette ?? 0) * 100 : 0);
+      gl.uniform1f(u("u_lensDistort"), effDistort);
+      gl.uniform1f(u("u_lensAutoScale"), autoScale);
+      gl.uniform1f(u("u_lensVignette"), effLensVig);
+      gl.uniform2f(u("u_upright"), (lt?.vertical ?? 0) / 45, (lt?.horizontal ?? 0) / 45);
+
       gl.uniform1f(u("u_vignette"), recipe.effects?.vignetteAmount ?? 0);
       gl.uniform1f(u("u_grain"), recipe.effects?.grainAmount ?? 0);
       gl.uniform1f(u("u_glow"), recipe.effects?.glowAmount ?? 0);
@@ -771,6 +913,7 @@ export class MobileDevelopRenderer {
       if (this.tex) this.gl.deleteTexture(this.tex);
       if (this.maskTex) this.gl.deleteTexture(this.maskTex);
       if (this.curveTex) this.gl.deleteTexture(this.curveTex);
+      if (this.lutTex) this.gl.deleteTexture(this.lutTex);
       if (this.prog) this.gl.deleteProgram(this.prog);
       if (this.vao) this.gl.deleteVertexArray(this.vao);
       this.gl.flush();
