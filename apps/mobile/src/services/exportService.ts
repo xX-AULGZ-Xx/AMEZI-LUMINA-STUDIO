@@ -40,17 +40,25 @@ export function computeExportDimensions(
   naturalWidth: number,
   naturalHeight: number,
   maxEdge: number,
-  rotate90 = 0
+  rotate90 = 0,
+  crop?: { w?: number; h?: number }
 ): { w: number; h: number } {
-  const effMax = maxEdge > 0 ? maxEdge : Math.max(naturalWidth, naturalHeight, 1);
-  // Cap at 4096px max to protect Android mobile GPU/RAM
-  const safeMax = Math.min(4096, effMax);
-  const scale = Math.min(1, safeMax / Math.max(naturalWidth, naturalHeight, 1));
-  const baseW = Math.max(1, Math.round(naturalWidth * scale));
-  const baseH = Math.max(1, Math.round(naturalHeight * scale));
   const normRot = ((Math.round(rotate90) % 360) + 360) % 360;
   const swap = normRot === 90 || normRot === 270;
-  return swap ? { w: baseH, h: baseW } : { w: baseW, h: baseH };
+  const rotW = swap ? naturalHeight : naturalWidth;
+  const rotH = swap ? naturalWidth : naturalHeight;
+  const cw = Math.max(0.05, Math.min(1, crop?.w ?? 1));
+  const ch = Math.max(0.05, Math.min(1, crop?.h ?? 1));
+  const croppedW = Math.max(1, rotW * cw);
+  const croppedH = Math.max(1, rotH * ch);
+  const effMax = maxEdge > 0 ? maxEdge : Math.max(croppedW, croppedH, 1);
+  // Cap at 4096px max to protect Android mobile GPU/RAM
+  const safeMax = Math.min(4096, effMax);
+  const scale = Math.min(1, safeMax / Math.max(croppedW, croppedH, 1));
+  return {
+    w: Math.max(1, Math.round(croppedW * scale)),
+    h: Math.max(1, Math.round(croppedH * scale)),
+  };
 }
 
 export async function renderRecipeToJpegBlob(
@@ -66,7 +74,8 @@ export async function renderRecipeToJpegBlob(
     img.naturalWidth,
     img.naturalHeight,
     limitEdge,
-    recipe.crop?.rotate90 ?? 0
+    recipe.crop?.rotate90 ?? 0,
+    recipe.crop
   );
 
   const renderCanvas = document.createElement("canvas");

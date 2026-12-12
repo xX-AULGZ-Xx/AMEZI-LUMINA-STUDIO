@@ -191,12 +191,12 @@ body,
 
 .develop-filmstrip-item {
   position: relative;
-  width: 38px;
+  width: 42px;
   height: 36px;
   border-radius: 5px;
   overflow: hidden;
   flex-shrink: 0;
-  background: var(--bg-2);
+  background: #0d0f13;
   border: 2px solid transparent;
   padding: 0;
   cursor: pointer;
@@ -209,19 +209,45 @@ body,
 .develop-filmstrip-item img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background: #0d0f13;
   display: block;
 }
 
 .develop-deck {
   background: var(--bg-1);
   border-top: 1px solid var(--border);
-  padding: 6px 12px 10px;
-  max-height: 42vh;
+  padding: 2px 12px 10px;
+  max-height: 64vh;
   display: flex;
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.develop-deck-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  height: 20px;
+  margin: 0 -12px;
+  padding: 0 12px;
+  touch-action: none;
+  cursor: ns-resize;
+  flex-shrink: 0;
+}
+
+.develop-deck-pill {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(240, 242, 245, 0.24);
+  transition: background 120ms ease;
+}
+
+.develop-deck-handle:active .develop-deck-pill {
+  background: var(--accent);
 }
 
 .landscape-two-col {
@@ -251,11 +277,15 @@ body,
 
   .develop-deck {
     width: clamp(276px, 34vw, 344px);
-    max-height: none;
-    height: 100%;
+    max-height: none !important;
+    height: 100% !important;
     border-top: none;
     border-left: 1px solid var(--border);
     padding: 6px calc(12px + var(--safe-right)) 10px 10px;
+  }
+
+  .develop-deck-handle {
+    display: none;
   }
 
   .landscape-two-col {

@@ -42,6 +42,8 @@ export interface MobileRenderOptions {
   splitX?: number;
   showClipping?: boolean;
   showMaskOverlay?: boolean;
+  /** When true (active Crop mode), renders full uncropped image behind MobileCropOverlay. */
+  ignoreCrop?: boolean;
 }
 
 /** Monotone cubic spline (Fritsch-Carlson) evaluator for 0..1 Tone Curve control points. */
@@ -307,13 +309,14 @@ vec3 hsl2rgb(vec3 hsl) {
 
 vec2 applyGeometry(vec2 uv) {
   vec2 p = uv;
+
+  // Crop rect in display space (before flip/rotate90 so crop overlay matches 1:1 even when rotated)
+  p = u_cropRect.xy + p * u_cropRect.zw;
+
   if (u_flipH == 1) p.x = 1.0 - p.x;
   if (u_rot90 == 1) p = vec2(p.y, 1.0 - p.x);
   else if (u_rot90 == 2) p = vec2(1.0 - p.x, 1.0 - p.y);
   else if (u_rot90 == 3) p = vec2(1.0 - p.y, p.x);
-
-  // Crop rect
-  p = u_cropRect.xy + p * u_cropRect.zw;
 
   // Straighten around center
   if (abs(u_angleRad) > 1e-4) {
@@ -772,15 +775,16 @@ export class MobileDevelopRenderer {
     const splitX = compareMode === "split" ? (options?.splitX ?? 0.5) : -1;
     const showClipping = Boolean(options?.showClipping);
     const showMaskOverlay = Boolean(options?.showMaskOverlay);
+    const ignoreCrop = Boolean(options?.ignoreCrop);
 
     if (this.proEngine) {
       this.proEngine.render(
         recipe,
         compareMode,
         splitX >= 0 ? splitX : 0.5,
-        showClipping,
+        ignoreCrop,
         sourceAspect,
-        showMaskOverlay
+        false
       );
       return;
     }
@@ -858,7 +862,11 @@ export class MobileDevelopRenderer {
       );
 
       const c = recipe.crop;
-      gl.uniform4f(u("u_cropRect"), c.x ?? 0, c.y ?? 0, c.w ?? 1, c.h ?? 1);
+      if (ignoreCrop) {
+        gl.uniform4f(u("u_cropRect"), 0, 0, 1, 1);
+      } else {
+        gl.uniform4f(u("u_cropRect"), c.x ?? 0, c.y ?? 0, c.w ?? 1, c.h ?? 1);
+      }
       gl.uniform1f(u("u_angleRad"), ((c.angleDeg ?? 0) * Math.PI) / 180);
       gl.uniform1i(u("u_rot90"), Math.round(((c.rotate90 ?? 0) % 360) / 90) & 3);
       gl.uniform1i(u("u_flipH"), c.flipH ? 1 : 0);
@@ -899,7 +907,16 @@ export class MobileDevelopRenderer {
         const sat = Math.max(0, 1 + ((b.saturation ?? 0) + (b.vibrance ?? 0) * 0.5) * 0.01);
         ctx.filter = `brightness(${bright.toFixed(2)}) contrast(${cont.toFixed(2)}) saturate(${sat.toFixed(2)})`;
       }
-      ctx.drawImage(this.currentImg, 0, 0, w, h);
+      const c = recipe.crop;
+      if (!ignoreCrop && ((c.w ?? 1) < 0.999 || (c.h ?? 1) < 0.999 || (c.x ?? 0) > 0.001 || (c.y ?? 0) > 0.001)) {
+        const sx = Math.max(0, Math.round((c.x ?? 0) * this.currentImg.naturalWidth));
+        const sy = Math.max(0, Math.round((c.y ?? 0) * this.currentImg.naturalHeight));
+        const sw = Math.max(1, Math.round((c.w ?? 1) * this.currentImg.naturalWidth));
+        const sh = Math.max(1, Math.round((c.h ?? 1) * this.currentImg.naturalHeight));
+        ctx.drawImage(this.currentImg, sx, sy, sw, sh, 0, 0, w, h);
+      } else {
+        ctx.drawImage(this.currentImg, 0, 0, w, h);
+      }
       ctx.filter = "none";
     }
   }

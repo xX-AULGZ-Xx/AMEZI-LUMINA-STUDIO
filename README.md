@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.8.4`) & Mobile (`v1.8.0`)
+# AMEZI Lumina Studio (`v2.8.4`) & Mobile (`v1.8.1`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.4` · Mobile `v1.8.0`)
+## Key Highlights (Desktop `v2.8.4` · Mobile `v1.8.1`)
+
+### Mobile Pro Crop, True Aspect Ratio Display & Customizable Tool Deck (`mobile-v1.8.1`)
+- **True Cropped Aspect Ratio Everywhere (Zero Stretching):** Renders the full uncropped photo behind the darkened crop frame while editing in `Crop` mode (`ignoreCrop`), then snaps the WebGL2 `<canvas>`, Export JPEG/PNG/WebP (`computeExportDimensions`), and Print & Social Studio to exact cropped pixel proportions (`round(rotW × crop.w)` × `round(rotH × crop.h)`) — plus `object-fit: contain` on Filmstrip & Library default so portrait/landscape/cropped photos always display true framing.
+- **Lightroom Mobile-Style 8-Handle Pro Crop:** 4 corner L-brackets + 4 edge midpoint bars + center drag move, pixel-exact Aspect Ratio Lock (`Free`, `Original`, `1:1`, `4:5`, `3:2`, `4:3`, `16:9`, `9:16` + 1-tap Portrait/Landscape Swap), selectable Composition Guides (`Rule of Thirds`, `Golden Ratio`, `Diagonal`, `Off`), live cropped pixel readout, Straighten (`-45°..+45°`), `-90°/+90°` Rotate, Flip H, Reset & Done (`✓`).
+- **Resizable & Customizable Bottom Tool Deck:** Smooth touch/pointer top drag handle to adjust Develop deck height (`22vh–62vh`) + 1-tap collapse toggle for full-screen photo inspection, plus a **Customize Tool Tabs** drawer to reorder (`↑`/`↓`) and show/hide individual Develop tool tabs (persisted in `localStorage`).
 
 ### Live WYSIWYG Edited Thumbnails, Zero-Stall 1:1 Zoom VRAM Release & Mobile Social Studio (`v2.8.4` · `mobile-v1.8.0`)
 - **Desktop Live WYSIWYG Filmstrip & Library Thumbnails (`v2.8.4`):** Edits in Develop (Exposure, Color, Presets, 3D LUTs, Crop, Lens, AI Retouch) automatically snapshot from the live WebGL2 canvas (~240ms debounce) into a compact 240px JPEG, updating Filmstrip & Library Grid cards in real time, persisting per Virtual Copy (`{vc_id}_edited_thumb.jpg`), and cleanly reverting on Reset.

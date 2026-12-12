@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { Capacitor } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import AddRoundedIcon from "@mui/icons-material/AddRounded";
+import ArrowDownwardRoundedIcon from "@mui/icons-material/ArrowDownwardRounded";
+import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import AutoAwesomeRoundedIcon from "@mui/icons-material/AutoAwesomeRounded";
 import AutoFixHighRoundedIcon from "@mui/icons-material/AutoFixHighRounded";
 import CheckRoundedIcon from "@mui/icons-material/CheckRounded";
@@ -15,9 +17,12 @@ import CropRoundedIcon from "@mui/icons-material/CropRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import DnsRoundedIcon from "@mui/icons-material/DnsRounded";
 import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
+import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FilterFramesRoundedIcon from "@mui/icons-material/FilterFramesRounded";
 import CameraRoundedIcon from "@mui/icons-material/CameraRounded";
 import FlipRoundedIcon from "@mui/icons-material/FlipRounded";
+import GridOnRoundedIcon from "@mui/icons-material/GridOnRounded";
 import HistoryRoundedIcon from "@mui/icons-material/HistoryRounded";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import LensBlurRoundedIcon from "@mui/icons-material/LensBlurRounded";
@@ -26,8 +31,11 @@ import MovieFilterRoundedIcon from "@mui/icons-material/MovieFilterRounded";
 import PaletteRoundedIcon from "@mui/icons-material/PaletteRounded";
 import RedoRoundedIcon from "@mui/icons-material/RedoRounded";
 import RestartAltRoundedIcon from "@mui/icons-material/RestartAltRounded";
+import Rotate90DegreesCcwRoundedIcon from "@mui/icons-material/Rotate90DegreesCcwRounded";
 import Rotate90DegreesCwRoundedIcon from "@mui/icons-material/Rotate90DegreesCwRounded";
+import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
 import ShowChartRoundedIcon from "@mui/icons-material/ShowChartRounded";
+import SwapHorizRoundedIcon from "@mui/icons-material/SwapHorizRounded";
 import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 import UndoRoundedIcon from "@mui/icons-material/UndoRounded";
 import UploadFileRoundedIcon from "@mui/icons-material/UploadFileRounded";
@@ -40,9 +48,11 @@ import {
   Card,
   CardContent,
   Chip,
+  Drawer,
   IconButton,
   Rating,
   Stack,
+  Switch,
   Tab,
   Tabs,
   TextField,
@@ -59,7 +69,7 @@ import {
 import { CopySettingsSheet, VersionsSheet } from "../components/CopySettingsSheet";
 import { ExportModal } from "../components/ExportModal";
 import { MobileColorWheel } from "../components/MobileColorWheel";
-import { MobileCropOverlay } from "../components/MobileCropOverlay";
+import { MobileCropOverlay, type CropGuideMode } from "../components/MobileCropOverlay";
 import { MobileHistogramHud, type HudMode } from "../components/MobileHistogramHud";
 import { MobileMaskOverlay } from "../components/MobileMaskOverlay";
 import { MobileToneCurve } from "../components/MobileToneCurve";
@@ -82,11 +92,19 @@ import {
   type RendererTier,
 } from "../services/mobileDevelopRenderer";
 import { offloadHeavyAiToPc, type PcAiOffloadMode } from "../services/pcHybridClient";
+import {
+  clampDeckHeightVh,
+  loadToolDeckPrefs,
+  resetToolDeckPrefs,
+  saveToolDeckPrefs,
+  type DevelopToolGroup,
+  type ToolDeckPrefs,
+} from "../services/toolDeckPrefs";
 import { serializeRecipeToXmp } from "../services/xmpParser";
 import { useMobileStore } from "../stores/mobileStore";
 import type { MobilePreset } from "../types/mobile";
 
-type ToolGroup = "presets" | "light" | "curve" | "color" | "hsl" | "grading" | "detail" | "crop" | "lens" | "fx" | "ai";
+type ToolGroup = DevelopToolGroup;
 
 const QUICK_LENS_PRESETS: Array<{ label: string; distortion: number; vignette: number }> = [
   { label: "None", distortion: 0, vignette: 0 },
@@ -140,14 +158,34 @@ const HSL_BANDS: Array<{ key: keyof HSLChannels; label: string; hex: string }> =
 ];
 
 const ASPECT_RATIOS: Array<{ id: string; label: string; ratio: number | null }> = [
+  { id: "free", label: "Free", ratio: null },
   { id: "original", label: "Original", ratio: null },
   { id: "1:1", label: "1:1", ratio: 1 },
   { id: "4:5", label: "4:5", ratio: 4 / 5 },
-  { id: "2:3", label: "2:3", ratio: 2 / 3 },
-  { id: "9:16", label: "9:16", ratio: 9 / 16 },
   { id: "3:2", label: "3:2", ratio: 3 / 2 },
+  { id: "4:3", label: "4:3", ratio: 4 / 3 },
   { id: "16:9", label: "16:9", ratio: 16 / 9 },
+  { id: "9:16", label: "9:16", ratio: 9 / 16 },
 ];
+
+const CROP_GUIDES: Array<{ id: CropGuideMode; label: string }> = [
+  { id: "thirds", label: "Thirds" },
+  { id: "golden", label: "Golden" },
+  { id: "diagonal", label: "Diagonal" },
+  { id: "none", label: "Off" },
+];
+
+function resolveLockedCropRatio(aspectId: string | undefined, srcAspect: number): number | null {
+  if (!aspectId || aspectId === "free") return null;
+  if (aspectId === "original") return srcAspect > 0 ? srcAspect : null;
+  const parts = aspectId.split(":");
+  if (parts.length === 2) {
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) return a / b;
+  }
+  return null;
+}
 
 export const DevelopPage: React.FC = () => {
   const {
@@ -196,7 +234,21 @@ export const DevelopPage: React.FC = () => {
   const [canvasDims, setCanvasDims] = useState<{ w: number; h: number }>({ w: 1200, h: 800 });
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [toolGroup, setToolGroup] = useState<ToolGroup>("light");
+  const [deckPrefs, setDeckPrefs] = useState<ToolDeckPrefs>(() => loadToolDeckPrefs());
+  const [customizeDeckOpen, setCustomizeDeckOpen] = useState(false);
+  const [cropGuide, setCropGuide] = useState<CropGuideMode>("thirds");
+  const [toolGroup, setToolGroup] = useState<ToolGroup>(() => {
+    const prefs = loadToolDeckPrefs();
+    const visible = prefs.tabOrder.filter((t) => !prefs.hiddenTabs.includes(t));
+    return visible.includes("light") ? "light" : visible[0] ?? "light";
+  });
+  const lastNonCropTabRef = useRef<ToolGroup>("light");
+  const deckDragRef = useRef<{ startY: number; startVh: number; active: boolean }>({
+    startY: 0,
+    startVh: 38,
+    active: false,
+  });
+  const rotAspectRef = useRef<number>(1.5);
   const [rendererTier, setRendererTier] = useState<RendererTier>("webgl2-mobile");
   const [hslBand, setHslBand] = useState<keyof HSLChannels>("orange");
   const [showBefore, setShowBefore] = useState(false);
@@ -326,8 +378,14 @@ export const DevelopPage: React.FC = () => {
         baseDimsRef.current = { w: baseW, h: baseH };
         const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
         const swap = rot90 === 90 || rot90 === 270;
-        const w = swap ? baseH : baseW;
-        const h = swap ? baseW : baseH;
+        const rotW = swap ? baseH : baseW;
+        const rotH = swap ? baseW : baseH;
+        rotAspectRef.current = rotW / Math.max(1, rotH);
+        const isCropping = toolGroup === "crop";
+        const cw = Math.max(0.05, Math.min(1, photo.recipe.crop.w ?? 1));
+        const ch = Math.max(0.05, Math.min(1, photo.recipe.crop.h ?? 1));
+        const w = isCropping ? rotW : Math.max(16, Math.round(rotW * cw));
+        const h = isCropping ? rotH : Math.max(16, Math.round(rotH * ch));
         canvasRef.current.width = w;
         canvasRef.current.height = h;
         imgAspectRef.current = w / h;
@@ -345,7 +403,7 @@ export const DevelopPage: React.FC = () => {
           photo.recipe,
           showBefore ? "before" : splitMode ? "split" : "off",
           w / h,
-          { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay }
+          { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay, ignoreCrop: isCropping }
         );
         setRenderTick((t) => t + 1);
       })
@@ -363,8 +421,14 @@ export const DevelopPage: React.FC = () => {
       if (!engineRef.current || !canvasRef.current) return;
       const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
       const swap = rot90 === 90 || rot90 === 270;
-      const targetW = swap ? baseDimsRef.current.h : baseDimsRef.current.w;
-      const targetH = swap ? baseDimsRef.current.w : baseDimsRef.current.h;
+      const rotW = swap ? baseDimsRef.current.h : baseDimsRef.current.w;
+      const rotH = swap ? baseDimsRef.current.w : baseDimsRef.current.h;
+      rotAspectRef.current = rotW / Math.max(1, rotH);
+      const isCropping = toolGroup === "crop";
+      const cw = Math.max(0.05, Math.min(1, photo.recipe.crop.w ?? 1));
+      const ch = Math.max(0.05, Math.min(1, photo.recipe.crop.h ?? 1));
+      const targetW = isCropping ? rotW : Math.max(16, Math.round(rotW * cw));
+      const targetH = isCropping ? rotH : Math.max(16, Math.round(rotH * ch));
       if (canvasRef.current.width !== targetW || canvasRef.current.height !== targetH) {
         canvasRef.current.width = targetW;
         canvasRef.current.height = targetH;
@@ -375,7 +439,7 @@ export const DevelopPage: React.FC = () => {
         photo.recipe,
         showBefore ? "before" : splitMode ? "split" : "off",
         imgAspectRef.current,
-        { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay }
+        { splitX, showClipping, showMaskOverlay: toolGroup === "ai" && showMaskOverlay, ignoreCrop: isCropping }
       );
       setRenderTick((t) => t + 1);
 
@@ -539,8 +603,15 @@ export const DevelopPage: React.FC = () => {
   };
 
   const handleAspectCrop = (id: string, targetRatio: number | null) => {
-    const srcAspect = imgAspectRef.current || 1.5;
-    if (!targetRatio) {
+    const srcAspect = rotAspectRef.current || 1.5;
+    if (id === "free") {
+      updatePhotoRecipe(photo.id, (prev) => ({
+        ...prev,
+        crop: { ...prev.crop, aspectRatio: "free" },
+      }));
+      return;
+    }
+    if (id === "original" || !targetRatio) {
       updatePhotoRecipe(photo.id, (prev) => ({
         ...prev,
         crop: { ...prev.crop, x: 0, y: 0, w: 1, h: 1, aspectRatio: "original" },
@@ -556,8 +627,65 @@ export const DevelopPage: React.FC = () => {
     }
     updatePhotoRecipe(photo.id, (prev) => ({
       ...prev,
-      crop: { ...prev.crop, x: (1 - w) / 2, y: (1 - h) / 2, w, h, aspectRatio: id },
+      crop: {
+        ...prev.crop,
+        x: Number(((1 - w) / 2).toFixed(4)),
+        y: Number(((1 - h) / 2).toFixed(4)),
+        w: Number(w.toFixed(4)),
+        h: Number(h.toFixed(4)),
+        aspectRatio: id,
+      },
     }));
+    triggerLightHaptic();
+  };
+
+  const handleSwapCropOrientation = () => {
+    const srcAspect = rotAspectRef.current || 1.5;
+    const curId = photo.recipe.crop.aspectRatio;
+    let nextId = "free";
+    let nextRatio: number;
+    if (curId && curId.includes(":")) {
+      const [a, b] = curId.split(":").map(Number);
+      if (a > 0 && b > 0 && a !== b) {
+        nextId = `${b}:${a}`;
+        nextRatio = b / a;
+      } else {
+        return;
+      }
+    } else {
+      const curW = (photo.recipe.crop.w ?? 1) * srcAspect;
+      const curH = photo.recipe.crop.h ?? 1;
+      const curRatio = curW / Math.max(0.01, curH);
+      nextRatio = 1 / curRatio;
+      nextId = curId === "original" ? "free" : (curId || "free");
+    }
+    let w = 1;
+    let h = 1;
+    if (srcAspect > nextRatio) {
+      w = nextRatio / srcAspect;
+    } else {
+      h = srcAspect / nextRatio;
+    }
+    updatePhotoRecipe(photo.id, (prev) => ({
+      ...prev,
+      crop: {
+        ...prev.crop,
+        x: Number(((1 - w) / 2).toFixed(4)),
+        y: Number(((1 - h) / 2).toFixed(4)),
+        w: Number(w.toFixed(4)),
+        h: Number(h.toFixed(4)),
+        aspectRatio: nextId,
+      },
+    }));
+    triggerLightHaptic();
+  };
+
+  const handleResetCrop = () => {
+    updatePhotoRecipe(photo.id, (prev) => ({
+      ...prev,
+      crop: { x: 0, y: 0, w: 1, h: 1, angleDeg: 0, rotate90: 0, flipH: false, flipV: false, aspectRatio: "original" },
+    }));
+    triggerLightHaptic();
   };
 
   const handleAutoTone = () => {
@@ -719,7 +847,7 @@ export const DevelopPage: React.FC = () => {
   const activeSliders =
     toolGroup === "light" ? LIGHT_SLIDERS : toolGroup === "color" ? COLOR_SLIDERS : DETAIL_SLIDERS;
 
-  const toolTabs: Array<[ToolGroup, string, React.ReactElement]> = [
+  const allToolTabs: Array<[ToolGroup, string, React.ReactElement]> = [
     ["presets", "Presets", <AutoAwesomeRoundedIcon sx={{ fontSize: 15 }} />],
     ["light", "Light", <WbSunnyRoundedIcon sx={{ fontSize: 15 }} />],
     ["curve", "Curve", <ShowChartRoundedIcon sx={{ fontSize: 15 }} />],
@@ -732,6 +860,46 @@ export const DevelopPage: React.FC = () => {
     ["fx", "FX", <MovieFilterRoundedIcon sx={{ fontSize: 15 }} />],
     ["ai", "Mask/AI", <AutoFixHighRoundedIcon sx={{ fontSize: 15 }} />],
   ];
+
+  const tabMetaMap = new Map<ToolGroup, [ToolGroup, string, React.ReactElement]>(
+    allToolTabs.map((t) => [t[0], t])
+  );
+  const orderedTabs = deckPrefs.tabOrder
+    .map((id) => tabMetaMap.get(id))
+    .filter((x): x is [ToolGroup, string, React.ReactElement] => Boolean(x));
+  const visibleTabs = orderedTabs.filter(([id]) => !deckPrefs.hiddenTabs.includes(id));
+  const effectiveToolGroup: ToolGroup = visibleTabs.some(([id]) => id === toolGroup)
+    ? toolGroup
+    : (visibleTabs[0]?.[0] ?? "light");
+
+  const updateDeckPrefs = (updater: (prev: ToolDeckPrefs) => ToolDeckPrefs) => {
+    setDeckPrefs((prev) => {
+      const saved = saveToolDeckPrefs(updater(prev));
+      const vis = saved.tabOrder.filter((id) => !saved.hiddenTabs.includes(id));
+      if (!vis.includes(toolGroup) && vis.length > 0) {
+        setToolGroup(vis[0]);
+      }
+      return saved;
+    });
+  };
+
+  const handleSelectToolGroup = (next: ToolGroup) => {
+    if (next !== "crop") {
+      lastNonCropTabRef.current = next;
+    }
+    setToolGroup(next);
+    if (deckPrefs.deckCollapsed) {
+      updateDeckPrefs((prev) => ({ ...prev, deckCollapsed: false }));
+    }
+  };
+
+  const lockedCropRatio = resolveLockedCropRatio(photo.recipe.crop.aspectRatio, rotAspectRef.current);
+  const srcRot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
+  const srcSwap = srcRot90 === 90 || srcRot90 === 270;
+  const origRotW = srcSwap ? (photo.height || baseDimsRef.current.h) : (photo.width || baseDimsRef.current.w);
+  const origRotH = srcSwap ? (photo.width || baseDimsRef.current.w) : (photo.height || baseDimsRef.current.h);
+  const cropOutW = Math.max(1, Math.round(origRotW * Math.max(0.05, Math.min(1, photo.recipe.crop.w ?? 1))));
+  const cropOutH = Math.max(1, Math.round(origRotH * Math.max(0.05, Math.min(1, photo.recipe.crop.h ?? 1))));
 
   return (
     <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
@@ -1016,6 +1184,9 @@ export const DevelopPage: React.FC = () => {
               {toolGroup === "crop" && (
                 <MobileCropOverlay
                   crop={photo.recipe.crop}
+                  aspectRatio={lockedCropRatio}
+                  imageAspect={rotAspectRef.current}
+                  guide={cropGuide}
                   onChange={(nextCrop) =>
                     updatePhotoRecipe(photo.id, (prev) => ({ ...prev, crop: nextCrop }))
                   }
@@ -1204,26 +1375,113 @@ export const DevelopPage: React.FC = () => {
           )}
         </div>
 
-        {/* Horizontally Scrollable Pro Touch Control Deck */}
-        <div className="develop-deck">
-          <Tabs
-            value={toolGroup}
-            onChange={(_, val: ToolGroup) => setToolGroup(val)}
-            variant="scrollable"
-            scrollButtons={false}
-            sx={{
-              minHeight: 34,
-              borderBottom: "1px solid",
-              borderColor: "divider",
-              "& .MuiTab-root": { minHeight: 34, py: 0.4, px: 1, fontSize: 11, gap: 0.5 },
+        {/* Horizontally Scrollable, Resizable & Customizable Pro Touch Control Deck */}
+        <div
+          className="develop-deck"
+          style={
+            deckPrefs.deckCollapsed
+              ? { height: "auto", maxHeight: "none" }
+              : { height: `${deckPrefs.deckHeightVh}vh`, maxHeight: `${deckPrefs.deckHeightVh}vh` }
+          }
+        >
+          {/* Portrait Draggable Resize Handle + Collapse Toggle */}
+          <div
+            className="develop-deck-handle"
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              deckDragRef.current = {
+                startY: e.clientY,
+                startVh: deckPrefs.deckHeightVh,
+                active: true,
+              };
+            }}
+            onPointerMove={(e) => {
+              if (!deckDragRef.current.active) return;
+              const dy = deckDragRef.current.startY - e.clientY;
+              const vhDelta = (dy / Math.max(320, window.innerHeight)) * 100;
+              const nextVh = clampDeckHeightVh(deckDragRef.current.startVh + vhDelta);
+              setDeckPrefs((prev) =>
+                prev.deckHeightVh === nextVh && !prev.deckCollapsed
+                  ? prev
+                  : { ...prev, deckHeightVh: nextVh, deckCollapsed: false }
+              );
+            }}
+            onPointerUp={(e) => {
+              if (!deckDragRef.current.active) return;
+              deckDragRef.current.active = false;
+              try {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+              setDeckPrefs((prev) => saveToolDeckPrefs(prev));
+            }}
+            onPointerCancel={() => {
+              deckDragRef.current.active = false;
             }}
           >
-            {toolTabs.map(([id, label, icon]) => (
-              <Tab key={id} value={id} label={label} icon={icon} iconPosition="start" />
-            ))}
-          </Tabs>
+            <div className="develop-deck-pill" />
+            <IconButton
+              size="small"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                updateDeckPrefs((prev) => ({ ...prev, deckCollapsed: !prev.deckCollapsed }));
+                triggerLightHaptic();
+              }}
+              title={deckPrefs.deckCollapsed ? "Expand Tool Deck" : "Collapse Tool Deck"}
+              sx={{
+                position: "absolute",
+                right: 6,
+                p: 0.15,
+                color: "text.secondary",
+              }}
+            >
+              {deckPrefs.deckCollapsed ? (
+                <ExpandLessRoundedIcon sx={{ fontSize: 16 }} />
+              ) : (
+                <ExpandMoreRoundedIcon sx={{ fontSize: 16 }} />
+              )}
+            </IconButton>
+          </div>
 
-          <Box sx={{ overflowY: "auto", pr: 0.5, pt: 0.25 }}>
+          <Box
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              borderBottom: deckPrefs.deckCollapsed ? "none" : "1px solid",
+              borderColor: "divider",
+              flexShrink: 0,
+            }}
+          >
+            <Tabs
+              value={effectiveToolGroup}
+              onChange={(_, val: ToolGroup) => handleSelectToolGroup(val)}
+              variant="scrollable"
+              scrollButtons={false}
+              sx={{
+                flex: 1,
+                minWidth: 0,
+                minHeight: 34,
+                "& .MuiTab-root": { minHeight: 34, py: 0.4, px: 1, fontSize: 11, gap: 0.5 },
+              }}
+            >
+              {visibleTabs.map(([id, label, icon]) => (
+                <Tab key={id} value={id} label={label} icon={icon} iconPosition="start" />
+              ))}
+            </Tabs>
+            <IconButton
+              size="small"
+              onClick={() => setCustomizeDeckOpen(true)}
+              title="Customize Tool Tabs"
+              sx={{ p: 0.5, ml: 0.25, color: "text.secondary", flexShrink: 0 }}
+            >
+              <SettingsRoundedIcon sx={{ fontSize: 15 }} />
+            </IconButton>
+          </Box>
+
+          {!deckPrefs.deckCollapsed && (
+          <Box sx={{ overflowY: "auto", pr: 0.5, pt: 0.25, flex: 1, minHeight: 0 }}>
             {toolGroup === "presets" ? (
               <Stack spacing={1}>
                 {savingPresetMode && (
@@ -1539,35 +1797,81 @@ export const DevelopPage: React.FC = () => {
                 ))}
               </Stack>
             ) : toolGroup === "crop" ? (
-              <Stack spacing={1}>
-                <Stack direction="row" spacing={0.75}>
-                  <Button
-                    fullWidth
-                    variant="outlined"
-                    startIcon={<Rotate90DegreesCwRoundedIcon sx={{ fontSize: 15 }} />}
-                    onClick={() =>
-                      updatePhotoRecipe(photo.id, (prev) => ({
-                        ...prev,
-                        crop: { ...prev.crop, rotate90: (((prev.crop.rotate90 || 0) + 90) % 360) as 0 | 90 | 180 | 270 },
-                      }))
-                    }
+              <Stack spacing={0.85}>
+                {/* Live Cropped Pixel Readout + Reset / Done */}
+                <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={0.75}>
+                  <Typography
+                    variant="caption"
+                    sx={{
+                      fontFamily: "monospace",
+                      fontSize: 11,
+                      color: "primary.main",
+                      fontWeight: 600,
+                    }}
                   >
-                    Rotate 90°
-                  </Button>
-                  <Button
-                    fullWidth
-                    variant={photo.recipe.crop.flipH ? "contained" : "outlined"}
-                    startIcon={<FlipRoundedIcon sx={{ fontSize: 15 }} />}
-                    onClick={() =>
-                      updatePhotoRecipe(photo.id, (prev) => ({
-                        ...prev,
-                        crop: { ...prev.crop, flipH: !prev.crop.flipH },
-                      }))
-                    }
-                  >
-                    Flip H
-                  </Button>
+                    {cropOutW} × {cropOutH} px
+                    {photo.recipe.crop.aspectRatio && photo.recipe.crop.aspectRatio !== "free"
+                      ? ` · ${photo.recipe.crop.aspectRatio}`
+                      : " · Free"}
+                  </Typography>
+                  <Stack direction="row" spacing={0.5}>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      onClick={handleResetCrop}
+                      sx={{ py: 0.2, px: 0.85, minWidth: 0, fontSize: 11 }}
+                    >
+                      Reset
+                    </Button>
+                    <Button
+                      size="small"
+                      variant="contained"
+                      startIcon={<CheckRoundedIcon sx={{ fontSize: 14 }} />}
+                      onClick={() => {
+                        const fallback = visibleTabs.find(([id]) => id !== "crop")?.[0] ?? "light";
+                        setToolGroup(
+                          visibleTabs.some(([id]) => id === lastNonCropTabRef.current)
+                            ? lastNonCropTabRef.current
+                            : fallback
+                        );
+                        triggerLightHaptic();
+                      }}
+                      sx={{ py: 0.2, px: 1, minWidth: 0, fontSize: 11 }}
+                    >
+                      Done
+                    </Button>
+                  </Stack>
                 </Stack>
+
+                {/* Aspect Ratio Lock Chips + Portrait/Landscape Swap */}
+                <Box sx={{ display: "flex", gap: 0.6, overflowX: "auto", alignItems: "center", pb: 0.25 }}>
+                  <Chip
+                    icon={<SwapHorizRoundedIcon sx={{ fontSize: 14 }} />}
+                    label="Swap"
+                    clickable
+                    variant="outlined"
+                    onClick={handleSwapCropOrientation}
+                    sx={{ flexShrink: 0, height: 26 }}
+                  />
+                  {ASPECT_RATIOS.map((ar) => {
+                    const isSelected =
+                      (photo.recipe.crop.aspectRatio ?? "original") === ar.id ||
+                      (ar.id === "free" && !photo.recipe.crop.aspectRatio);
+                    return (
+                      <Chip
+                        key={ar.id}
+                        label={ar.label}
+                        clickable
+                        color={isSelected ? "primary" : "default"}
+                        variant={isSelected ? "filled" : "outlined"}
+                        onClick={() => handleAspectCrop(ar.id, ar.ratio)}
+                        sx={{ flexShrink: 0, height: 26 }}
+                      />
+                    );
+                  })}
+                </Box>
+
+                {/* Straighten Slider */}
                 <StudioSlider
                   label="Straighten"
                   value={photo.recipe.crop.angleDeg || 0}
@@ -1584,19 +1888,72 @@ export const DevelopPage: React.FC = () => {
                     }))
                   }
                 />
-                <Box sx={{ display: "flex", gap: 0.6, overflowX: "auto" }}>
-                  {ASPECT_RATIOS.map((ar) => (
+
+                {/* Rotate -90 / +90 / Flip H */}
+                <Stack direction="row" spacing={0.6}>
+                  <Button
+                    fullWidth
+                    size="small"
+                    variant="outlined"
+                    startIcon={<Rotate90DegreesCcwRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={() => {
+                      updatePhotoRecipe(photo.id, (prev) => ({
+                        ...prev,
+                        crop: { ...prev.crop, rotate90: ((((prev.crop.rotate90 || 0) - 90) % 360 + 360) % 360) as 0 | 90 | 180 | 270 },
+                      }));
+                      triggerLightHaptic();
+                    }}
+                  >
+                    -90°
+                  </Button>
+                  <Button
+                    fullWidth
+                    size="small"
+                    variant="outlined"
+                    startIcon={<Rotate90DegreesCwRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={() => {
+                      updatePhotoRecipe(photo.id, (prev) => ({
+                        ...prev,
+                        crop: { ...prev.crop, rotate90: (((prev.crop.rotate90 || 0) + 90) % 360) as 0 | 90 | 180 | 270 },
+                      }));
+                      triggerLightHaptic();
+                    }}
+                  >
+                    +90°
+                  </Button>
+                  <Button
+                    fullWidth
+                    size="small"
+                    variant={photo.recipe.crop.flipH ? "contained" : "outlined"}
+                    startIcon={<FlipRoundedIcon sx={{ fontSize: 15 }} />}
+                    onClick={() => {
+                      updatePhotoRecipe(photo.id, (prev) => ({
+                        ...prev,
+                        crop: { ...prev.crop, flipH: !prev.crop.flipH },
+                      }));
+                      triggerLightHaptic();
+                    }}
+                  >
+                    Flip H
+                  </Button>
+                </Stack>
+
+                {/* Composition Guide Selector */}
+                <Stack direction="row" spacing={0.5} alignItems="center" sx={{ overflowX: "auto" }}>
+                  <GridOnRoundedIcon sx={{ fontSize: 14, color: "text.secondary", flexShrink: 0 }} />
+                  {CROP_GUIDES.map((g) => (
                     <Chip
-                      key={ar.id}
-                      label={ar.label}
+                      key={g.id}
+                      label={g.label}
+                      size="small"
                       clickable
-                      color={photo.recipe.crop.aspectRatio === ar.id ? "primary" : "default"}
-                      variant={photo.recipe.crop.aspectRatio === ar.id ? "filled" : "outlined"}
-                      onClick={() => handleAspectCrop(ar.id, ar.ratio)}
-                      sx={{ flexShrink: 0, height: 26 }}
+                      color={cropGuide === g.id ? "primary" : "default"}
+                      variant={cropGuide === g.id ? "filled" : "outlined"}
+                      onClick={() => setCropGuide(g.id)}
+                      sx={{ height: 22, fontSize: 10.5, flexShrink: 0 }}
                     />
                   ))}
-                </Box>
+                </Stack>
               </Stack>
             ) : toolGroup === "fx" ? (
               <Stack spacing={0.25}>
@@ -2015,6 +2372,7 @@ export const DevelopPage: React.FC = () => {
               </Stack>
             )}
           </Box>
+          )}
         </div>
       </div>
       <ExportModal open={exportModalOpen} photos={[photo]} onClose={() => setExportModalOpen(false)} />
@@ -2032,6 +2390,127 @@ export const DevelopPage: React.FC = () => {
         onDeleteVersion={(verId) => deletePhotoVersion(photo.id, verId)}
         onClose={() => setVersionsSheetOpen(false)}
       />
+
+      {/* Customize Bottom Tool Tabs Drawer */}
+      <Drawer
+        anchor="bottom"
+        open={customizeDeckOpen}
+        onClose={() => setCustomizeDeckOpen(false)}
+        PaperProps={{
+          sx: {
+            bgcolor: "background.paper",
+            borderTopLeftRadius: 14,
+            borderTopRightRadius: 14,
+            maxHeight: "72vh",
+            px: 2,
+            py: 1.5,
+          },
+        }}
+      >
+        <Stack spacing={1.25}>
+          <Stack direction="row" alignItems="center" justifyContent="space-between">
+            <Typography variant="subtitle1" sx={{ fontWeight: 700, fontSize: 14 }}>
+              Customize Tool Tabs
+            </Typography>
+            <Stack direction="row" spacing={0.75}>
+              <Button
+                size="small"
+                variant="outlined"
+                onClick={() => {
+                  const defaults = resetToolDeckPrefs();
+                  setDeckPrefs(defaults);
+                  showToast("Tool tabs reset to defaults", "info");
+                }}
+              >
+                Reset
+              </Button>
+              <Button size="small" variant="contained" onClick={() => setCustomizeDeckOpen(false)}>
+                Done
+              </Button>
+            </Stack>
+          </Stack>
+          <Typography variant="caption" color="text.secondary">
+            Reorder or hide bottom Develop tool tabs. Drag the top bar of the tool deck to adjust its height.
+          </Typography>
+          <Stack spacing={0.5} sx={{ overflowY: "auto", maxHeight: "52vh", pb: 1 }}>
+            {orderedTabs.map(([id, label, icon], idx) => {
+              const isVisible = !deckPrefs.hiddenTabs.includes(id);
+              const isLastVisible = isVisible && visibleTabs.length <= 1;
+              return (
+                <Box
+                  key={id}
+                  sx={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    px: 1,
+                    py: 0.5,
+                    borderRadius: 1.5,
+                    bgcolor: "background.default",
+                    border: "1px solid",
+                    borderColor: "divider",
+                  }}
+                >
+                  <Stack direction="row" spacing={1} alignItems="center">
+                    <Box sx={{ color: isVisible ? "primary.main" : "text.disabled", display: "flex" }}>
+                      {icon}
+                    </Box>
+                    <Typography
+                      variant="body2"
+                      sx={{ fontSize: 12.5, color: isVisible ? "text.primary" : "text.disabled" }}
+                    >
+                      {label}
+                    </Typography>
+                  </Stack>
+                  <Stack direction="row" spacing={0.25} alignItems="center">
+                    <IconButton
+                      size="small"
+                      disabled={idx === 0}
+                      onClick={() =>
+                        updateDeckPrefs((prev) => {
+                          const nextOrder = [...prev.tabOrder];
+                          [nextOrder[idx - 1], nextOrder[idx]] = [nextOrder[idx], nextOrder[idx - 1]];
+                          return { ...prev, tabOrder: nextOrder };
+                        })
+                      }
+                      title="Move Up"
+                    >
+                      <ArrowUpwardRoundedIcon sx={{ fontSize: 15 }} />
+                    </IconButton>
+                    <IconButton
+                      size="small"
+                      disabled={idx === orderedTabs.length - 1}
+                      onClick={() =>
+                        updateDeckPrefs((prev) => {
+                          const nextOrder = [...prev.tabOrder];
+                          [nextOrder[idx], nextOrder[idx + 1]] = [nextOrder[idx + 1], nextOrder[idx]];
+                          return { ...prev, tabOrder: nextOrder };
+                        })
+                      }
+                      title="Move Down"
+                    >
+                      <ArrowDownwardRoundedIcon sx={{ fontSize: 15 }} />
+                    </IconButton>
+                    <Switch
+                      size="small"
+                      checked={isVisible}
+                      disabled={isLastVisible}
+                      onChange={(_, checked) =>
+                        updateDeckPrefs((prev) => ({
+                          ...prev,
+                          hiddenTabs: checked
+                            ? prev.hiddenTabs.filter((x) => x !== id)
+                            : [...prev.hiddenTabs, id],
+                        }))
+                      }
+                    />
+                  </Stack>
+                </Box>
+              );
+            })}
+          </Stack>
+        </Stack>
+      </Drawer>
     </Box>
   );
 };
