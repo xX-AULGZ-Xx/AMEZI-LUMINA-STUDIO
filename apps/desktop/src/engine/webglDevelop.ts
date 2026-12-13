@@ -386,7 +386,12 @@ void main() {
     if (abs(u_highlights) > 0.001) {
       float hiW = smoothstep(0.42, 0.74, pGuide);
       if (u_highlights < 0.0) {
-        float specGuard = 1.0 - ((u_isLinear == 1) ? 0.12 : 0.20) * smoothstep(0.78, 0.95, pLuma);
+        float minCh = min(lin.r, min(lin.g, lin.b));
+        float maxCh = max(lin.r, max(lin.g, lin.b));
+        float achrom = 1.0 - smoothstep(0.04, 0.22, (maxCh - minCh) / max(linLuma, 1e-4));
+        float clipW = ((u_isLinear == 1) ? smoothstep(1.05, 2.10, minCh) : smoothstep(0.86, 0.98, minCh)) * achrom;
+        float specGuard = (1.0 - ((u_isLinear == 1) ? 0.12 : 0.20) * smoothstep(0.78, 0.95, pLuma))
+          * (1.0 - ((u_isLinear == 1) ? 0.68 : 0.65) * clipW);
         float hiReach = (u_isLinear == 1) ? 2.75 : 2.15;
         evDelta += (u_highlights / 100.0) * hiReach * hiW * specGuard;
         evDelta += (-u_highlights / 100.0) * 0.50 * hiW * clamp(detail, -0.25, 0.25);

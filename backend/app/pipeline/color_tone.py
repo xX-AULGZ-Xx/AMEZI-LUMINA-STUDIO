@@ -370,7 +370,15 @@ class ColorToneStage(PipelineStage):
                 if abs(b.highlights) > 1e-4:
                     hi_w = _smoothstep(0.42, 0.74, p_guide)
                     if b.highlights < 0.0:
-                        spec_guard = 1.0 - (0.12 if is_linear else 0.20) * _smoothstep(0.78, 0.95, p_luma)
+                        min_ch = np.min(lin, axis=-1)
+                        max_ch = np.max(lin, axis=-1)
+                        achrom = 1.0 - _smoothstep(0.04, 0.22, (max_ch - min_ch) / np.maximum(lin_luma, 1e-4))
+                        clip_w = (
+                            _smoothstep(1.05, 2.10, min_ch) if is_linear else _smoothstep(0.86, 0.98, min_ch)
+                        ) * achrom
+                        spec_guard = (
+                            1.0 - (0.12 if is_linear else 0.20) * _smoothstep(0.78, 0.95, p_luma)
+                        ) * (1.0 - (0.68 if is_linear else 0.65) * clip_w)
                         hi_reach = 2.75 if is_linear else 2.15
                         ev += (b.highlights / 100.0) * hi_reach * hi_w * spec_guard
                         if detail is not None:

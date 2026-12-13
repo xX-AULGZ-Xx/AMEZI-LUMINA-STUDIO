@@ -92,3 +92,24 @@ def test_calibrated_as_shot_wb_tint_for_daylight() -> None:
     assert res_sunny is not None
     assert 5000 <= res_sunny[0] <= 5900
     assert abs(res_sunny[1]) <= 5
+
+
+def test_clipped_white_sky_stays_clean_white_at_highlights_minus_100() -> None:
+    # Sensor-clipped white sky (lin = [2.2, 2.2, 2.2]) vs recoverable blue sky ([0.48, 0.78, 1.45])
+    img = np.zeros((32, 64, 3), dtype=np.float32)
+    img[:, 0:32] = [2.2, 2.2, 2.2]
+    img[:, 32:64] = [0.48, 0.78, 1.45]
+
+    stage = ColorToneStage()
+    ctx = PipelineContext(metadata={"is_linear_raw": True, "auto_raw_capture_sharpening": False})
+    rec = EditRecipe(basic=BasicSettings(highlights=-100.0), raw=RawSettings(profile="neutral", profileAmount=0.0))
+    out = stage.run(img.copy(), rec, ctx)
+
+    clipped_sky = out[16, 16]
+    blue_sky = out[16, 48]
+
+    # Clipped white sky must stay clean bright white (> 0.92 sRGB), NEVER dirty gray (~0.80)!
+    assert float(clipped_sky[0]) > 0.92
+    assert np.isclose(clipped_sky[0], clipped_sky[2], atol=1e-4)
+    # Recoverable blue sky still recovers strongly with rich blue saturation
+    assert float(blue_sky[2] - blue_sky[0]) > 0.28

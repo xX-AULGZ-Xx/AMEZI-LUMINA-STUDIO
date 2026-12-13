@@ -1,12 +1,13 @@
-# AMEZI Lumina Studio (`v2.8.7`) & Mobile (`v1.8.4`)
+# AMEZI Lumina Studio (`v2.8.8`) & Mobile (`v1.8.4`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.7` · Mobile `v1.8.4`)
+## Key Highlights (Desktop `v2.8.8` · Mobile `v1.8.4`)
 
-### Capture One-Grade Highlights Recovery, Luma-Preserving Filmic Shoulder & Film Standard Profile (`v2.8.7` · `mobile-v1.8.4`)
+### Capture One-Grade Highlights Recovery, Clipped-White Sky Protection, Luma-Preserving Filmic Shoulder & Film Standard Profile (`v2.8.8` · `mobile-v1.8.4`)
+- **Clipped-White Sky Protection (`v2.8.8`):** Automatically detects genuinely sensor-clipped achromatic whites (`minCh > 1.05..2.10` on Linear RAW, `> 0.86..0.98` on JPEG) and attenuates highlight pull (`-68%`) so pulling `Highlights -100` on blown-out white skies stays clean luminous white (eliminating flat muddy-gray histogram spikes) while keeping full `-2.75 EV` recovery on blue skies and cloud texture.
 - **Capture One-Style Highlights Recovery (Rich Blue Sky · Crisp White Clouds · Protected Midtones):** Removed the legacy gray desaturation roll-off on highlight recovery, tightened the highlight zone (`smoothstep(0.42, 0.74)`) so midtone subjects aren't muddied when pulling `Highlights -60..100`, and added **Chroma-Gated Highlight Saturation Preservation** so blue skies stay deep cerulean while neutral white clouds stay strictly pure white.
 - **Hybrid Luma-Preserving Rational Filmic Shoulder (`knee = 0.76` — Desktop & Mobile):** Compresses highlight luminance `Y` smoothly to prevent per-channel blue/gold desaturation in bright skies while blending to per-channel specular roll-off only for direct sun cores (`> 1.25..2.85`).
 - **New `Capture One — Film Standard` Camera Profile:** Selectable in **RAW & Profile → Camera Profile** (keeping `Camera Match` as the default) with crisp midtone S-curve contrast, rich deep blacks, and neutral-preserving 3×3 color matrix.
