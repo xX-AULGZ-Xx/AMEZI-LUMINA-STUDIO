@@ -27,6 +27,8 @@ class StudioSettings(BaseModel):
     autoRawCaptureSharpening: bool = True
 
     # 3. Storage & Import/Export Defaults
+    customCacheDir: str = ""
+    diskCacheLimitGb: int = Field(default=10, ge=0, le=500)
     defaultExportDir: str = ""
     defaultImportMode: Literal["add", "copy", "move"] = "add"
     defaultOrganizeBy: Literal["flat", "date_ymd", "date_flat"] = "date_ymd"

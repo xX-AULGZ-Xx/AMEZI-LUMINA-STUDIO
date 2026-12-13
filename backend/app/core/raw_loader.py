@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import io
 import json
+import shutil
 import sys
 import threading
 import time
@@ -968,8 +969,65 @@ _FULL16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes,
 _PROXY16_STATS = {"hits": 0, "misses": 0}
 
 
-def get_proxy_cache_stats(cache_dir: Path) -> dict[str, Any]:
-    """Return live RAM LRU & disk proxy cache statistics."""
+_DISK_CACHE_LIMIT_GB: float = 10.0
+_LAST_AUTO_PRUNE_TS: float = 0.0
+_AUTO_PRUNE_LOCK = threading.Lock()
+
+
+def set_disk_cache_limit_gb(limit_gb: float) -> None:
+    """Configure the active disk cache size limit in GiB (0 = unlimited)."""
+    global _DISK_CACHE_LIMIT_GB
+    _DISK_CACHE_LIMIT_GB = max(0.0, float(limit_gb))
+
+
+def get_disk_cache_limit_gb() -> float:
+    return float(_DISK_CACHE_LIMIT_GB)
+
+
+def _classify_cache_file(
+    name: str,
+    active_hashes: set[str] | None = None,
+    active_vc_ids: set[str] | None = None,
+) -> str:
+    """Classify a file inside .lumina_cache into: 'raw16' | 'proxiesThumbs' | 'aiMasks' | 'staleOrphan'."""
+    if name.endswith("_proxy16.png") or name.endswith("_linear16.npy"):
+        return "staleOrphan"
+    if "_linear16_" in name and name.endswith(".npy") and f"_linear16_{LINEAR16_CACHE_VER}" not in name:
+        return "staleOrphan"
+    if name.endswith("_cam_curve256.npy") or name.endswith("_cam_curve256_v2.npy"):
+        return "staleOrphan"
+
+    if name.endswith("_edited_thumb.jpg"):
+        if active_vc_ids is not None:
+            vc_id = name[: -len("_edited_thumb.jpg")]
+            if vc_id not in active_vc_ids:
+                return "staleOrphan"
+        return "proxiesThumbs"
+
+    if name.startswith("fs_"):
+        return "proxiesThumbs"
+
+    if active_hashes is not None:
+        prefix = name.split("_", 1)[0]
+        if len(prefix) >= 16 and prefix not in active_hashes:
+            return "staleOrphan"
+
+    if f"_linear16_{LINEAR16_CACHE_VER}" in name and name.endswith(".npy"):
+        return "raw16"
+    if "_ai_mask" in name or "_ai_cache" in name or "_mask_" in name:
+        return "aiMasks"
+    return "proxiesThumbs"
+
+
+def get_proxy_cache_stats(
+    cache_dir: Path,
+    *,
+    active_hashes: set[str] | None = None,
+    active_vc_ids: set[str] | None = None,
+    default_cache_dir: Path | None = None,
+    disk_limit_gb: float | None = None,
+) -> dict[str, Any]:
+    """Return live RAM LRU & categorized Disk cache statistics + drive free space."""
     with _PROXY16_CACHE_LOCK:
         ram_items = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE)
         ram_bytes = sum(len(v[2]) for v in _PROXY16_RAM_CACHE.values()) + sum(
@@ -980,17 +1038,41 @@ def get_proxy_cache_stats(cache_dir: Path) -> dict[str, Any]:
 
     disk_files = 0
     disk_bytes = 0
+    cat_counts = {"raw16": 0, "proxiesThumbs": 0, "aiMasks": 0, "staleOrphan": 0}
+    cat_bytes = {"raw16": 0, "proxiesThumbs": 0, "aiMasks": 0, "staleOrphan": 0}
+
     if cache_dir.exists():
         for p in cache_dir.iterdir():
             if p.is_file():
-                disk_files += 1
                 try:
-                    disk_bytes += p.stat().st_size
+                    sz = p.stat().st_size
                 except OSError:
-                    pass
+                    continue
+                disk_files += 1
+                disk_bytes += sz
+                cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
+                cat_counts[cat] += 1
+                cat_bytes[cat] += sz
+
+    drive_free_gb = 0.0
+    try:
+        probe = cache_dir if cache_dir.exists() else cache_dir.parent
+        usage = shutil.disk_usage(probe)
+        drive_free_gb = round(usage.free / float(1024 ** 3), 2)
+    except Exception:
+        drive_free_gb = 0.0
 
     total_req = hits + misses
     hit_rate = round((hits / total_req) * 100.0, 1) if total_req > 0 else 0.0
+    eff_limit = _DISK_CACHE_LIMIT_GB if disk_limit_gb is None else float(disk_limit_gb)
+    def_dir_str = str(default_cache_dir) if default_cache_dir is not None else str(cache_dir)
+    is_custom = False
+    if default_cache_dir is not None:
+        try:
+            is_custom = cache_dir.resolve() != default_cache_dir.resolve()
+        except Exception:
+            is_custom = str(cache_dir) != str(default_cache_dir)
+
     return {
         "ramItems": ram_items,
         "ramMaxItems": _PROXY16_MAX_ITEMS,
@@ -1000,6 +1082,163 @@ def get_proxy_cache_stats(cache_dir: Path) -> dict[str, Any]:
         "hitRatePct": hit_rate,
         "diskFiles": disk_files,
         "diskMb": round(disk_bytes / (1024 * 1024), 2),
+        "cacheDir": str(cache_dir),
+        "defaultCacheDir": def_dir_str,
+        "isCustomDir": is_custom,
+        "diskLimitGb": eff_limit,
+        "driveFreeGb": drive_free_gb,
+        "breakdown": {
+            k: {
+                "files": cat_counts[k],
+                "mb": round(cat_bytes[k] / (1024 * 1024), 2),
+            }
+            for k in ("raw16", "proxiesThumbs", "aiMasks", "staleOrphan")
+        },
+    }
+
+
+def prune_disk_cache(
+    cache_dir: Path,
+    max_gb: float | None = None,
+    *,
+    active_hashes: set[str] | None = None,
+    active_vc_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Smart LRU Disk Cache Auto-Prune:
+    1. Always deletes stale old-version & orphaned files first.
+    2. If still over max_gb, evicts oldest-modified 16-bit RAW & AI Mask files down to 90% of cap.
+    3. ALWAYS protects Thumbnails & Proxies (_thumb.jpg, _proxy8.jpg, _edited_thumb.jpg, curves).
+    """
+    cap_gb = _DISK_CACHE_LIMIT_GB if max_gb is None else float(max_gb)
+    if cap_gb <= 0.0 or not cache_dir.exists():
+        return {"prunedFiles": 0, "freedMb": 0.0}
+
+    limit_bytes = int(cap_gb * (1024 ** 3))
+    target_bytes = int(limit_bytes * 0.90)
+
+    entries: list[tuple[Path, int, float, str]] = []
+    total_bytes = 0
+    for p in cache_dir.iterdir():
+        if not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
+        entries.append((p, st.st_size, st.st_mtime, cat))
+        total_bytes += st.st_size
+
+    if total_bytes <= limit_bytes:
+        return {"prunedFiles": 0, "freedMb": 0.0}
+
+    pruned_files = 0
+    freed_bytes = 0
+
+    # Priority 1: Remove stale old versions & orphans first
+    for p, sz, _mt, cat in entries:
+        if cat == "staleOrphan":
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= sz
+                freed_bytes += sz
+                pruned_files += 1
+            except OSError:
+                pass
+
+    # Priority 2: Evict oldest LRU raw16 & aiMasks until <= 90% of cap (protecting proxiesThumbs!)
+    if total_bytes > target_bytes:
+        evictable = [e for e in entries if e[3] in ("raw16", "aiMasks")]
+        evictable.sort(key=lambda e: e[2])  # oldest mtime first
+        for p, sz, _mt, _cat in evictable:
+            if total_bytes <= target_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= sz
+                freed_bytes += sz
+                pruned_files += 1
+            except OSError:
+                pass
+
+    return {
+        "prunedFiles": pruned_files,
+        "freedMb": round(freed_bytes / (1024 * 1024), 2),
+    }
+
+
+def maybe_auto_prune_disk_cache(cache_dir: Path) -> None:
+    """Throttled (max once per 30s) background check to keep disk cache within _DISK_CACHE_LIMIT_GB."""
+    global _LAST_AUTO_PRUNE_TS
+    if _DISK_CACHE_LIMIT_GB <= 0.0:
+        return
+    now = time.monotonic()
+    with _AUTO_PRUNE_LOCK:
+        if now - _LAST_AUTO_PRUNE_TS < 30.0:
+            return
+        _LAST_AUTO_PRUNE_TS = now
+    try:
+        prune_disk_cache(cache_dir, _DISK_CACHE_LIMIT_GB)
+    except Exception:
+        pass
+
+
+def relocate_disk_cache(
+    old_dir: Path,
+    new_dir: Path,
+    *,
+    move_existing: bool = True,
+    delete_old: bool = False,
+) -> dict[str, Any]:
+    """Validate target directory and optionally move existing cache files across drives safely."""
+    new_dir.mkdir(parents=True, exist_ok=True)
+    probe = new_dir / ".lumina_write_test"
+    try:
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+    except Exception as exc:
+        raise RuntimeError(f"Cache folder is not writable: {new_dir} ({exc})") from exc
+
+    moved_files = 0
+    moved_bytes = 0
+    deleted_old_files = 0
+
+    same_dir = False
+    try:
+        same_dir = old_dir.resolve() == new_dir.resolve()
+    except Exception:
+        same_dir = str(old_dir) == str(new_dir)
+
+    if not same_dir and old_dir.exists():
+        if move_existing:
+            for p in list(old_dir.iterdir()):
+                if not p.is_file():
+                    continue
+                dest = new_dir / p.name
+                try:
+                    sz = p.stat().st_size
+                    if dest.exists():
+                        p.unlink(missing_ok=True)
+                    else:
+                        shutil.move(str(p), str(dest))
+                    moved_files += 1
+                    moved_bytes += sz
+                except OSError:
+                    pass
+        elif delete_old:
+            for p in list(old_dir.iterdir()):
+                if not p.is_file():
+                    continue
+                try:
+                    p.unlink(missing_ok=True)
+                    deleted_old_files += 1
+                except OSError:
+                    pass
+
+    return {
+        "movedFiles": moved_files,
+        "movedMb": round(moved_bytes / (1024 * 1024), 2),
+        "deletedOldFiles": deleted_old_files,
     }
 
 
@@ -1083,6 +1322,7 @@ def ensure_develop_preview_16bit(
         img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
         try:
             np.save(lin_cache, img_f32.astype(np.float16))
+            maybe_auto_prune_disk_cache(cache_dir)
         finally:
             del img_f32
 
@@ -1104,30 +1344,59 @@ def ensure_develop_preview_16bit(
     return lin_cache
 
 
-def clear_proxy_cache(cache_dir: Path, *, clear_disk: bool = False) -> dict[str, Any]:
-    """Clear RAM LRU proxy16 cache and optionally remove cached linear16/proxy16 disk files."""
-    with _PROXY16_CACHE_LOCK:
-        cleared_ram = len(_PROXY16_RAM_CACHE)
-        _PROXY16_RAM_CACHE.clear()
-        _PROXY16_STATS["hits"] = 0
-        _PROXY16_STATS["misses"] = 0
+def clear_proxy_cache(
+    cache_dir: Path,
+    *,
+    clear_disk: bool = False,
+    scope: str | None = None,
+    active_hashes: set[str] | None = None,
+    active_vc_ids: set[str] | None = None,
+    default_cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Clear RAM LRU proxy16 cache and/or selective Disk cache categories:
+    scope: 'ram' | 'stale' | 'raw16' | 'ai_masks' | 'all_disk' (backward-compatible with clear_disk=True).
+    """
+    eff_scope = scope or ("raw16" if clear_disk else "ram")
+    cleared_ram = 0
+    if eff_scope in ("ram", "raw16", "all_disk"):
+        with _PROXY16_CACHE_LOCK:
+            cleared_ram = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE)
+            _PROXY16_RAM_CACHE.clear()
+            _FULL16_RAM_CACHE.clear()
+            _PROXY16_STATS["hits"] = 0
+            _PROXY16_STATS["misses"] = 0
 
     cleared_disk = 0
-    if clear_disk and cache_dir.exists():
+    freed_bytes = 0
+    if eff_scope != "ram" and cache_dir.exists():
         for p in list(cache_dir.iterdir()):
-            if p.is_file() and (
-                "_linear16" in p.name and p.name.endswith(".npy")
-                or p.name.endswith("_proxy16.png")
-            ):
+            if not p.is_file():
+                continue
+            cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
+            should_delete = (
+                eff_scope == "all_disk"
+                or (eff_scope == "stale" and cat == "staleOrphan")
+                or (eff_scope == "raw16" and cat in ("raw16", "staleOrphan"))
+                or (eff_scope == "ai_masks" and cat == "aiMasks")
+            )
+            if should_delete:
                 try:
+                    sz = p.stat().st_size
                     p.unlink()
                     cleared_disk += 1
+                    freed_bytes += sz
                 except OSError:
                     pass
 
-    stats = get_proxy_cache_stats(cache_dir)
+    stats = get_proxy_cache_stats(
+        cache_dir,
+        active_hashes=active_hashes,
+        active_vc_ids=active_vc_ids,
+        default_cache_dir=default_cache_dir,
+    )
     stats["clearedRamItems"] = cleared_ram
     stats["clearedDiskFiles"] = cleared_disk
+    stats["freedMb"] = round(freed_bytes / (1024 * 1024), 2)
     return stats
 
 
@@ -1223,6 +1492,7 @@ def load_proxy16_rgba_float16(
                 )
             if not is_full_zoom:
                 np.save(lin_cache, img_f32.astype(np.float16))
+                maybe_auto_prune_disk_cache(cache_dir)
         h, w = img_f32.shape[:2]
         if max(h, w) > max_edge:
             scale = max_edge / float(max(h, w))

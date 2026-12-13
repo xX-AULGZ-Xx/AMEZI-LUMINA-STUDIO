@@ -31,6 +31,39 @@ class CatalogDB:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
+    def get_active_file_hashes(self) -> set[str]:
+        """Return all file_hash values currently referenced by assets in this catalog."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT DISTINCT file_hash FROM assets").fetchall()
+            return {str(r["file_hash"]) for r in rows if r["file_hash"]}
+
+    def get_active_vc_ids(self) -> set[str]:
+        """Return all virtual_copy IDs currently in this catalog (for edited_thumb retention)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id FROM virtual_copies").fetchall()
+            return {str(r["id"]) for r in rows if r["id"]}
+
+    def set_cache_dir(self, new_cache_dir: Path) -> None:
+        """Switch active cache_dir live and update stored proxy_path/thumb_path records."""
+        new_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = new_cache_dir
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, file_hash FROM assets").fetchall()
+            updates = [
+                (
+                    str(new_cache_dir / f"{r['file_hash']}_proxy8.jpg"),
+                    str(new_cache_dir / f"{r['file_hash']}_thumb.jpg"),
+                    r["id"],
+                )
+                for r in rows
+            ]
+            if updates:
+                conn.executemany(
+                    "UPDATE assets SET proxy_path = ?, thumb_path = ? WHERE id = ?",
+                    updates,
+                )
+            conn.commit()
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row

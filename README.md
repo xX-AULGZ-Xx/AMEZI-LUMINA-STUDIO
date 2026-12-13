@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.8.5`) & Mobile (`v1.8.3`)
+# AMEZI Lumina Studio (`v2.8.6`) & Mobile (`v1.8.3`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.5` · Mobile `v1.8.3`)
+## Key Highlights (Desktop `v2.8.6` · Mobile `v1.8.3`)
+
+### Pro Disk & RAM Cache Management (`v2.8.6`)
+- **Custom Cache Folder with Zero-Restart Live Switch:** Pick any drive/folder (e.g. `D:\LuminaCache`) via **Browse...** with live **Drive Free Space (GB)** readout, **Open** in Explorer, and **Default** reset — choose between **Move Existing Cache & Switch** (cross-drive safe move + SQLite path sync) or **Start Fresh Here** (with optional old-cache cleanup) without restarting the app.
+- **Configurable Disk Cache Cap + Smart LRU Auto-Prune:** Select **`5 GB` | `10 GB` (default) | `20 GB` | `50 GB` | `Unlimited`** + **Prune Now**. Automatically deletes legacy/orphaned files (`v2/v3/v4` & deleted photos) first, then evicts oldest-modified **16-bit RAW Cache** & **AI Masks** down to 90% of the cap while **always protecting Thumbnails & Proxies** so Library & Filmstrip stay 100% instant.
+- **Visual Category Breakdown & Selective Clear:** Stacked color bar + file/MB/GB stats across **16-bit RAW**, **Thumbs & Proxies (Protected)**, **AI Masks**, and **Old/Orphans**, with dedicated 1-click **Clear RAM**, **Clean Old/Orphans**, **Clear 16-bit RAW**, **Clear AI Masks**, and **Clear All Disk** buttons.
 
 ### Pro 16-bit RAW Depth, Adobe RGB RAW Support, 60fps YCbCr Detail Denoise, Unified WYSIWYG & Watermark X/Y (`v2.8.5` · `mobile-v1.8.3`)
 - **Pro 16-bit RAW Depth (`+3 EV` Wide-Gamut ProPhoto + Full Demosaic — `v2.8.5`):**

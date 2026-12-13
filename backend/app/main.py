@@ -77,6 +77,9 @@ from app.core.raw_loader import (
     linear16_cache_path,
     load_proxy16_rgba_float16,
     load_raw_linear_scene,
+    prune_disk_cache,
+    relocate_disk_cache,
+    set_disk_cache_limit_gb,
     warm_full_proxy16,
 )
 from app.core.recipe import EditRecipe, ExportSettings, RawSettings
@@ -412,7 +415,19 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         safe = safe or "Project"
         return safe, catalogs_dir / f"{safe}.lumina_catalog.db"
 
-    catalog = CatalogDB(default_db_path, root_dir / ".lumina_cache")
+    default_cache_dir = root_dir / ".lumina_cache"
+    startup_settings = load_studio_settings(root_dir / "settings.json")
+    set_disk_cache_limit_gb(startup_settings.diskCacheLimitGb)
+    effective_cache_dir = default_cache_dir
+    if startup_settings.customCacheDir and startup_settings.customCacheDir.strip():
+        cand_dir = Path(startup_settings.customCacheDir.strip())
+        try:
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            effective_cache_dir = cand_dir
+        except Exception:
+            effective_cache_dir = default_cache_dir
+
+    catalog = CatalogDB(default_db_path, effective_cache_dir)
     model_registry = ModelRegistry(config_dir=root_dir)
 
     stage_registry = StageRegistry()
@@ -1309,16 +1324,104 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             },
         )
 
+    def _get_cache_stats_payload() -> dict[str, Any]:
+        st_cur = load_studio_settings(root_dir / "settings.json")
+        return get_proxy_cache_stats(
+            catalog.cache_dir,
+            active_hashes=catalog.get_active_file_hashes(),
+            active_vc_ids=catalog.get_active_vc_ids(),
+            default_cache_dir=default_cache_dir,
+            disk_limit_gb=st_cur.diskCacheLimitGb,
+        )
+
     @app.get("/api/system/cache")
     def system_cache_stats() -> dict[str, Any]:
-        """Return RAM LRU and Disk Proxy cache metrics."""
-        return get_proxy_cache_stats(catalog.cache_dir)
+        """Return RAM LRU and categorized Disk Proxy cache metrics."""
+        return _get_cache_stats_payload()
 
     @app.post("/api/system/cache/clear")
     def system_cache_clear(body: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Clear RAM LRU proxy16 cache and optionally disk proxy cache."""
-        clear_disk = bool((body or {}).get("clearDisk", False))
-        return clear_proxy_cache(catalog.cache_dir, clear_disk=clear_disk)
+        """Clear RAM LRU proxy16 cache and/or selective disk cache scope."""
+        payload = body or {}
+        clear_disk = bool(payload.get("clearDisk", False))
+        scope = payload.get("scope")
+        if scope is not None:
+            scope = str(scope)
+        return clear_proxy_cache(
+            catalog.cache_dir,
+            clear_disk=clear_disk,
+            scope=scope,
+            active_hashes=catalog.get_active_file_hashes(),
+            active_vc_ids=catalog.get_active_vc_ids(),
+            default_cache_dir=default_cache_dir,
+        )
+
+    @app.post("/api/system/cache/prune")
+    def system_cache_prune(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Prune stale/orphaned files and oldest LRU 16-bit RAW/AI masks down to disk limit."""
+        st_cur = load_studio_settings(root_dir / "settings.json")
+        raw_lim = (body or {}).get("limitGb", st_cur.diskCacheLimitGb)
+        limit_gb = float(raw_lim) if raw_lim is not None else float(st_cur.diskCacheLimitGb)
+        res = prune_disk_cache(
+            catalog.cache_dir,
+            max_gb=limit_gb,
+            active_hashes=catalog.get_active_file_hashes(),
+            active_vc_ids=catalog.get_active_vc_ids(),
+        )
+        stats = _get_cache_stats_payload()
+        stats.update(res)
+        return stats
+
+    @app.post("/api/system/cache/location")
+    def system_cache_location(body: dict[str, Any]) -> dict[str, Any]:
+        """Live-switch the active cache directory (move existing files or start fresh) without restart."""
+        raw_path = str((body or {}).get("path", "") or "").strip()
+        mode = str((body or {}).get("mode", "move") or "move").lower()
+        delete_old = bool((body or {}).get("deleteOld", False))
+        new_dir = Path(raw_path) if raw_path else default_cache_dir
+        old_dir = catalog.cache_dir
+
+        try:
+            reloc = relocate_disk_cache(
+                old_dir,
+                new_dir,
+                move_existing=(mode != "fresh"),
+                delete_old=delete_old,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        catalog.set_cache_dir(new_dir)
+        is_default = False
+        try:
+            is_default = new_dir.resolve() == default_cache_dir.resolve()
+        except Exception:
+            is_default = str(new_dir) == str(default_cache_dir)
+
+        merge_and_save_studio_settings(
+            root_dir / "settings.json",
+            {"customCacheDir": "" if is_default else str(new_dir)},
+        )
+        resp = _build_settings_response()
+        resp["cacheStats"] = _get_cache_stats_payload()
+        resp["relocation"] = reloc
+        return resp
+
+    @app.post("/api/system/cache/open")
+    def system_cache_open() -> dict[str, Any]:
+        """Open the active disk cache folder in the OS file explorer."""
+        target = catalog.cache_dir
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+            return {"ok": True, "path": str(target)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to open folder: {exc}") from exc
 
     @app.get("/api/system/gpu")
     def system_gpu_status() -> dict[str, Any]:
@@ -1364,12 +1467,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def put_system_settings(body: dict[str, Any]) -> dict[str, Any]:
         saved_st = merge_and_save_studio_settings(settings_file, body or {})
         set_default_demosaic_quality(saved_st.rawDemosaicQuality)
+        set_disk_cache_limit_gb(saved_st.diskCacheLimitGb)
         return _build_settings_response()
 
     @app.post("/api/system/settings/reset")
     def post_reset_system_settings() -> dict[str, Any]:
         reset_st = reset_studio_settings(settings_file)
         set_default_demosaic_quality(reset_st.rawDemosaicQuality)
+        set_disk_cache_limit_gb(reset_st.diskCacheLimitGb)
         return _build_settings_response()
 
     @app.post("/api/system/catalog/backup")

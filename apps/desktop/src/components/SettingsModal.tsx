@@ -5,6 +5,7 @@ import {
   Cpu,
   Database,
   Download,
+  FolderOpen,
   HardDrive,
   RefreshCw,
   RotateCcw,
@@ -17,12 +18,14 @@ import {
   Zap,
 } from "lucide-react";
 import { studioApi, type UpdateCheckResult } from "../api/client";
+import { FolderPickerModal } from "./FolderPickerModal";
 import { useLayoutStore, type UiScale } from "../stores/layoutStore";
 import { useStudioStore } from "../stores/studioStore";
 import {
   getNativeDesktopInfo,
   isNativeDesktop,
   minimizeToTray,
+  pickNativeFolder,
   relaunchNativeApp,
   setCloseToTray,
   setNativeGpuMode,
@@ -78,6 +81,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [pendingCacheDir, setPendingCacheDir] = useState<string | null>(null);
+  const [deleteOldOnFresh, setDeleteOldOnFresh] = useState(false);
+  const [cachePickerOpen, setCachePickerOpen] = useState(false);
+  const [cacheError, setCacheError] = useState<string | null>(null);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [nativeInfo, setNativeInfo] = useState<NativeDesktopInfo | null>(null);
@@ -175,15 +182,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleClearCache = async (clearDisk: boolean) => {
+  const formatCacheSize = (mb: number) =>
+    mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(mb >= 100 ? 0 : 1)} MB`;
+
+  const handleClearCache = async (
+    scope: "ram" | "stale" | "raw16" | "ai_masks" | "all_disk"
+  ) => {
     setBusyAction(true);
+    setCacheError(null);
     try {
-      const updated = await studioApi.clearCache(clearDisk);
+      const updated = await studioApi.clearCache(scope);
       setCacheStats(updated);
-      setSavedNotice(clearDisk ? "Cleared RAM & Disk Cache ✓" : "Cleared RAM Cache ✓");
-      window.setTimeout(() => setSavedNotice(null), 2000);
+      const freedTxt =
+        updated.freedMb && updated.freedMb > 0 ? ` (freed ${formatCacheSize(updated.freedMb)})` : "";
+      const labels: Record<typeof scope, string> = {
+        ram: "Cleared RAM Cache ✓",
+        stale: `Cleaned Old/Orphans${freedTxt} ✓`,
+        raw16: `Cleared 16-bit RAW Cache${freedTxt} ✓`,
+        ai_masks: `Cleared AI Masks Cache${freedTxt} ✓`,
+        all_disk: `Cleared All Disk Cache${freedTxt} ✓`,
+      };
+      setSavedNotice(labels[scope]);
+      window.setTimeout(() => setSavedNotice(null), 2400);
     } finally {
       setBusyAction(false);
+    }
+  };
+
+  const handlePruneCache = async (limitGb?: number) => {
+    setBusyAction(true);
+    setCacheError(null);
+    try {
+      const updated = await studioApi.pruneCache(limitGb);
+      setCacheStats(updated);
+      const msg =
+        updated.prunedFiles > 0
+          ? `Pruned ${updated.prunedFiles} files (${formatCacheSize(updated.freedMb)}) ✓`
+          : "Disk Cache is already within limit ✓";
+      setSavedNotice(msg);
+      window.setTimeout(() => setSavedNotice(null), 2400);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleBrowseCacheDir = async () => {
+    setCacheError(null);
+    const initial = cacheStats?.cacheDir || paths?.cacheDir || undefined;
+    if (isNativeDesktop()) {
+      const picked = await pickNativeFolder(initial, "Select Cache Folder");
+      if (picked) {
+        setPendingCacheDir(picked);
+        setDeleteOldOnFresh(false);
+      }
+      return;
+    }
+    setCachePickerOpen(true);
+  };
+
+  const handleApplyCacheLocation = async (targetPath: string, mode: "move" | "fresh") => {
+    setBusyAction(true);
+    setCacheError(null);
+    try {
+      const res = await studioApi.setCacheLocation({
+        path: targetPath,
+        mode,
+        deleteOld: mode === "fresh" ? deleteOldOnFresh : false,
+      });
+      setPaths(res.paths);
+      setCacheStats(res.cacheStats);
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              customCacheDir: String((res.settings as { customCacheDir?: string }).customCacheDir ?? ""),
+            }
+          : prev
+      );
+      setPendingCacheDir(null);
+      const rel = res.relocation;
+      const msg =
+        mode === "move"
+          ? `Moved ${rel.movedFiles} files (${formatCacheSize(rel.movedMb)}) & switched live ✓`
+          : `Switched cache folder live ✓`;
+      setSavedNotice(msg);
+      window.setTimeout(() => setSavedNotice(null), 2600);
+    } catch (err) {
+      setCacheError(err instanceof Error ? err.message : "Failed to switch cache folder");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleOpenCacheFolder = async () => {
+    try {
+      await studioApi.openCacheFolder();
+    } catch {
+      // ignore if headless
     }
   };
 
@@ -638,47 +733,238 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </label>
 
-                    {cacheStats && (
-                      <div
-                        style={{
-                          padding: 12,
-                          borderRadius: 8,
-                          background: "var(--bg-0)",
-                          border: "1px solid var(--border)",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          flexWrap: "wrap",
-                          gap: 8,
-                          fontSize: 11.5,
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                          <HardDrive size={14} color="var(--accent)" />
-                          <span>
-                            <strong>RAM LRU:</strong> {cacheStats.ramItems}/{cacheStats.ramMaxItems} ({cacheStats.ramMb} MB ·{" "}
-                            {cacheStats.hitRatePct}% hit) · <strong>Disk:</strong> {cacheStats.diskFiles} files (
-                            {cacheStats.diskMb >= 1024
-                              ? `${(cacheStats.diskMb / 1024).toFixed(2)} GB`
-                              : `${cacheStats.diskMb} MB`}
-                            )
-                          </span>
+                    {cacheStats && (() => {
+                      const bd = cacheStats.breakdown ?? {
+                        raw16: { files: 0, mb: 0 },
+                        proxiesThumbs: { files: 0, mb: 0 },
+                        aiMasks: { files: 0, mb: 0 },
+                        staleOrphan: { files: 0, mb: 0 },
+                      };
+                      const totalMb = Math.max(0.01, cacheStats.diskMb || 0);
+                      const limGb = settings.diskCacheLimitGb ?? cacheStats.diskLimitGb ?? 10;
+                      const pctRaw = Math.min(100, (bd.raw16.mb / totalMb) * 100);
+                      const pctProxy = Math.min(100, (bd.proxiesThumbs.mb / totalMb) * 100);
+                      const pctAi = Math.min(100, (bd.aiMasks.mb / totalMb) * 100);
+                      const pctStale = Math.min(100, (bd.staleOrphan.mb / totalMb) * 100);
+                      const overLimit = limGb > 0 && cacheStats.diskMb > limGb * 1024;
+                      return (
+                        <div
+                          style={{
+                            padding: 12,
+                            borderRadius: 8,
+                            background: "var(--bg-0)",
+                            border: "1px solid var(--border)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 10,
+                            fontSize: 11.5,
+                          }}
+                        >
+                          {/* Header: RAM LRU + Disk Total + Drive Free */}
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <HardDrive size={14} color="var(--accent)" />
+                              <span>
+                                <strong>Disk Cache:</strong> {formatCacheSize(cacheStats.diskMb)} ({cacheStats.diskFiles} files)
+                                {limGb > 0 ? ` / ${limGb} GB cap` : " · Unlimited"}
+                                {typeof cacheStats.driveFreeGb === "number" && cacheStats.driveFreeGb > 0
+                                  ? ` · Drive Free: ${cacheStats.driveFreeGb.toFixed(1)} GB`
+                                  : ""}
+                              </span>
+                            </div>
+                            <span style={{ color: "var(--text-2)", fontSize: 11 }}>
+                              RAM LRU: {cacheStats.ramItems}/{cacheStats.ramMaxItems} ({cacheStats.ramMb} MB · {cacheStats.hitRatePct}% hit)
+                            </span>
+                          </div>
+
+                          {/* Custom Cache Folder Row */}
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <input
+                              className="input"
+                              readOnly
+                              value={cacheStats.cacheDir || paths?.cacheDir || ""}
+                              title={cacheStats.cacheDir || paths?.cacheDir || ""}
+                              style={{ flex: 1, minWidth: 200, fontSize: 11, color: "var(--text-1)" }}
+                            />
+                            <button className="btn" disabled={busyAction} onClick={() => void handleBrowseCacheDir()}>
+                              <FolderOpen size={12} /> Browse...
+                            </button>
+                            <button className="btn" disabled={busyAction} onClick={() => void handleOpenCacheFolder()} title="Open in Explorer">
+                              Open
+                            </button>
+                            {cacheStats.isCustomDir && (
+                              <button
+                                className="btn"
+                                disabled={busyAction}
+                                onClick={() => {
+                                  setPendingCacheDir("");
+                                  setDeleteOldOnFresh(false);
+                                }}
+                                title="Reset to default data/.lumina_cache"
+                              >
+                                <RotateCcw size={12} /> Default
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Pending Live-Switch Confirmation Strip */}
+                          {pendingCacheDir !== null && (
+                            <div
+                              style={{
+                                padding: 10,
+                                borderRadius: 6,
+                                background: "rgba(56, 189, 248, 0.08)",
+                                border: "1px solid rgba(56, 189, 248, 0.35)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                              }}
+                            >
+                              <div style={{ fontSize: 11.5 }}>
+                                <strong>Switch Cache Folder Live (No Restart):</strong>{" "}
+                                <span style={{ color: "var(--accent)", wordBreak: "break-all" }}>
+                                  {pendingCacheDir || cacheStats.defaultCacheDir || "Default (.lumina_cache)"}
+                                </span>
+                              </div>
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--text-2)", cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={deleteOldOnFresh}
+                                  onChange={(e) => setDeleteOldOnFresh(e.target.checked)}
+                                />
+                                <span>Delete old cache files if choosing "Start Fresh"</span>
+                              </label>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                <button
+                                  className="btn btn-primary"
+                                  disabled={busyAction}
+                                  onClick={() => void handleApplyCacheLocation(pendingCacheDir, "move")}
+                                >
+                                  Move Existing Cache &amp; Switch
+                                </button>
+                                <button
+                                  className="btn"
+                                  disabled={busyAction}
+                                  onClick={() => void handleApplyCacheLocation(pendingCacheDir, "fresh")}
+                                >
+                                  Start Fresh Here
+                                </button>
+                                <button
+                                  className="btn"
+                                  disabled={busyAction}
+                                  onClick={() => setPendingCacheDir(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {cacheError && (
+                            <div style={{ color: "#f87171", fontSize: 11 }}>{cacheError}</div>
+                          )}
+
+                          {/* Disk Cache Size Limit Pills + Auto-Prune */}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span style={{ color: "var(--text-2)", fontSize: 11 }}>Disk Limit (Auto-Prune LRU):</span>
+                              {[5, 10, 20, 50, 0].map((gb) => {
+                                const active = limGb === gb;
+                                return (
+                                  <button
+                                    key={gb}
+                                    type="button"
+                                    className={`btn ${active ? "btn-primary" : ""}`}
+                                    style={{ padding: "3px 8px", fontSize: 11 }}
+                                    disabled={busyAction}
+                                    onClick={() => {
+                                      void patchSettings({ diskCacheLimitGb: gb }).then(() => {
+                                        if (gb > 0 && cacheStats.diskMb > gb * 1024) {
+                                          void handlePruneCache(gb);
+                                        }
+                                      });
+                                    }}
+                                  >
+                                    {gb === 0 ? "Unlimited" : `${gb} GB`}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <button
+                              className="btn"
+                              style={overLimit ? { borderColor: "#f59e0b", color: "#fbbf24" } : undefined}
+                              disabled={busyAction || limGb === 0}
+                              onClick={() => void handlePruneCache(limGb)}
+                              title="Prune stale/old files and oldest 16-bit RAW caches down to 90% of limit (keeps Thumbs & Proxies intact)"
+                            >
+                              Prune Now
+                            </button>
+                          </div>
+
+                          {/* Stacked Category Breakdown Bar */}
+                          <div>
+                            <div
+                              style={{
+                                height: 8,
+                                width: "100%",
+                                borderRadius: 4,
+                                overflow: "hidden",
+                                background: "rgba(255,255,255,0.06)",
+                                display: "flex",
+                              }}
+                            >
+                              {pctRaw > 0 && <div style={{ width: `${pctRaw}%`, background: "#38bdf8" }} title={`16-bit RAW: ${formatCacheSize(bd.raw16.mb)}`} />}
+                              {pctProxy > 0 && <div style={{ width: `${pctProxy}%`, background: "#22c55e" }} title={`Thumbs & Proxies: ${formatCacheSize(bd.proxiesThumbs.mb)}`} />}
+                              {pctAi > 0 && <div style={{ width: `${pctAi}%`, background: "#a855f7" }} title={`AI Masks: ${formatCacheSize(bd.aiMasks.mb)}`} />}
+                              {pctStale > 0 && <div style={{ width: `${pctStale}%`, background: "#f59e0b" }} title={`Old/Orphans: ${formatCacheSize(bd.staleOrphan.mb)}`} />}
+                            </div>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginTop: 6, fontSize: 10.5, color: "var(--text-2)" }}>
+                              <span><span style={{ color: "#38bdf8" }}>●</span> 16-bit RAW: <strong>{formatCacheSize(bd.raw16.mb)}</strong> ({bd.raw16.files})</span>
+                              <span><span style={{ color: "#22c55e" }}>●</span> Thumbs &amp; Proxies (Protected): <strong>{formatCacheSize(bd.proxiesThumbs.mb)}</strong> ({bd.proxiesThumbs.files})</span>
+                              <span><span style={{ color: "#a855f7" }}>●</span> AI Masks: <strong>{formatCacheSize(bd.aiMasks.mb)}</strong> ({bd.aiMasks.files})</span>
+                              <span><span style={{ color: "#f59e0b" }}>●</span> Old/Orphans: <strong>{formatCacheSize(bd.staleOrphan.mb)}</strong> ({bd.staleOrphan.files})</span>
+                            </div>
+                          </div>
+
+                          {/* Selective Clear Buttons */}
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <button className="btn" disabled={busyAction} onClick={() => void handleClearCache("ram")}>
+                              <Trash2 size={12} /> Clear RAM
+                            </button>
+                            <button
+                              className="btn"
+                              style={bd.staleOrphan.files > 0 ? { color: "#fbbf24", borderColor: "rgba(245,158,11,0.4)" } : undefined}
+                              disabled={busyAction || bd.staleOrphan.files === 0}
+                              onClick={() => void handleClearCache("stale")}
+                            >
+                              Clean Old/Orphans ({bd.staleOrphan.files})
+                            </button>
+                            <button
+                              className="btn"
+                              disabled={busyAction || bd.raw16.files === 0}
+                              onClick={() => void handleClearCache("raw16")}
+                            >
+                              Clear 16-bit RAW
+                            </button>
+                            <button
+                              className="btn"
+                              disabled={busyAction || bd.aiMasks.files === 0}
+                              onClick={() => void handleClearCache("ai_masks")}
+                            >
+                              Clear AI Masks
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ color: "#f87171", marginLeft: "auto" }}
+                              disabled={busyAction || cacheStats.diskFiles === 0}
+                              onClick={() => void handleClearCache("all_disk")}
+                            >
+                              Clear All Disk
+                            </button>
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <button className="btn" disabled={busyAction} onClick={() => void handleClearCache(false)}>
-                            <Trash2 size={12} /> Clear RAM
-                          </button>
-                          <button
-                            className="btn"
-                            style={{ color: "#f87171" }}
-                            disabled={busyAction}
-                            onClick={() => void handleClearCache(true)}
-                          >
-                            Clear Disk
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -1167,6 +1453,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+      <FolderPickerModal
+        open={cachePickerOpen}
+        initialPath={cacheStats?.cacheDir || paths?.cacheDir || ""}
+        onClose={() => setCachePickerOpen(false)}
+        onSelect={(selectedPath) => {
+          setCachePickerOpen(false);
+          setPendingCacheDir(selectedPath);
+          setDeleteOldOnFresh(false);
+        }}
+      />
     </div>
   );
 };

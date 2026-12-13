@@ -697,9 +697,20 @@ export const studioApi = {
       hitRatePct: number;
       diskFiles: number;
       diskMb: number;
+      cacheDir?: string;
+      defaultCacheDir?: string;
+      isCustomDir?: boolean;
+      diskLimitGb?: number;
+      driveFreeGb?: number;
+      breakdown?: {
+        raw16: { files: number; mb: number };
+        proxiesThumbs: { files: number; mb: number };
+        aiMasks: { files: number; mb: number };
+        staleOrphan: { files: number; mb: number };
+      };
     }>("/api/system/cache"),
 
-  clearCache: (clearDisk = false) =>
+  clearCache: (clearDiskOrScope: boolean | "ram" | "stale" | "raw16" | "ai_masks" | "all_disk" = false) =>
     req<{
       ramItems: number;
       ramMaxItems: number;
@@ -709,11 +720,79 @@ export const studioApi = {
       hitRatePct: number;
       diskFiles: number;
       diskMb: number;
+      cacheDir?: string;
+      defaultCacheDir?: string;
+      isCustomDir?: boolean;
+      diskLimitGb?: number;
+      driveFreeGb?: number;
+      breakdown?: {
+        raw16: { files: number; mb: number };
+        proxiesThumbs: { files: number; mb: number };
+        aiMasks: { files: number; mb: number };
+        staleOrphan: { files: number; mb: number };
+      };
       clearedRamItems: number;
       clearedDiskFiles: number;
+      freedMb?: number;
     }>("/api/system/cache/clear", {
       method: "POST",
-      body: JSON.stringify({ clearDisk }),
+      body: JSON.stringify(
+        typeof clearDiskOrScope === "string"
+          ? { scope: clearDiskOrScope }
+          : { clearDisk: clearDiskOrScope }
+      ),
+    }),
+
+  pruneCache: (limitGb?: number) =>
+    req<{
+      ramItems: number;
+      ramMaxItems: number;
+      ramMb: number;
+      ramHits: number;
+      ramMisses: number;
+      hitRatePct: number;
+      diskFiles: number;
+      diskMb: number;
+      cacheDir?: string;
+      defaultCacheDir?: string;
+      isCustomDir?: boolean;
+      diskLimitGb?: number;
+      driveFreeGb?: number;
+      breakdown?: {
+        raw16: { files: number; mb: number };
+        proxiesThumbs: { files: number; mb: number };
+        aiMasks: { files: number; mb: number };
+        staleOrphan: { files: number; mb: number };
+      };
+      prunedFiles: number;
+      freedMb: number;
+    }>("/api/system/cache/prune", {
+      method: "POST",
+      body: JSON.stringify(limitGb !== undefined ? { limitGb } : {}),
+    }),
+
+  setCacheLocation: (payload: { path: string; mode: "move" | "fresh"; deleteOld?: boolean }) =>
+    req<{
+      settings: Record<string, unknown>;
+      paths: {
+        dataDir: string;
+        catalogPath: string;
+        catalogSizeMb: number;
+        activeCatalog: string;
+        modelsDir: string;
+        cacheDir: string;
+        defaultExportDir: string;
+      };
+      cacheStats: Awaited<ReturnType<typeof studioApi.getCacheStats>>;
+      relocation: { movedFiles: number; movedMb: number; deletedOldFiles: number };
+    }>("/api/system/cache/location", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  openCacheFolder: () =>
+    req<{ ok: boolean; path: string }>("/api/system/cache/open", {
+      method: "POST",
     }),
 
   getGpuStatus: () =>
@@ -793,6 +872,8 @@ export const studioApi = {
         precacheRadius: 0 | 1 | 2;
         autoAiPreview: boolean;
         autoRawCaptureSharpening?: boolean;
+        customCacheDir?: string;
+        diskCacheLimitGb?: number;
         defaultExportDir: string;
         defaultImportMode: "add" | "copy" | "move";
         defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
@@ -812,6 +893,8 @@ export const studioApi = {
         activeCatalog: string;
         modelsDir: string;
         cacheDir: string;
+        customCacheDir?: string;
+        diskCacheLimitGb?: number;
         defaultExportDir: string;
       };
     }>("/api/system/settings"),
