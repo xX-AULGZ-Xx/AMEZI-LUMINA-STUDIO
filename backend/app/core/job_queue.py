@@ -70,7 +70,9 @@ def _apply_watermark(img_rgb: np.ndarray, settings: ExportSettings) -> np.ndarra
             alpha = logo_rgba.getchannel("A").point(lambda p: int(p * wm.opacity))
             logo_rgba.putalpha(alpha)
 
-            pos = _compute_position(w, h, target_w, target_h, margin, wm.position)
+            pos = _compute_position(
+                w, h, target_w, target_h, margin, wm.position, wm.offsetXPct, wm.offsetYPct
+            )
             overlay.alpha_composite(logo_rgba, dest=pos)
     else:
         draw = ImageDraw.Draw(overlay)
@@ -82,7 +84,7 @@ def _apply_watermark(img_rgb: np.ndarray, settings: ExportSettings) -> np.ndarra
         text = wm.text or "AMEZI Lumina Studio"
         bbox = draw.textbbox((0, 0), text, font=font)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        pos = _compute_position(w, h, tw, th, margin, wm.position)
+        pos = _compute_position(w, h, tw, th, margin, wm.position, wm.offsetXPct, wm.offsetYPct)
         alpha_val = int(max(0, min(255, wm.opacity * 255)))
         # Subtle drop shadow for legibility
         draw.text((pos[0] + 2, pos[1] + 2), text, font=font, fill=(0, 0, 0, int(alpha_val * 0.65)))
@@ -92,7 +94,16 @@ def _apply_watermark(img_rgb: np.ndarray, settings: ExportSettings) -> np.ndarra
     return np.asarray(composited, dtype=np.float32) / 255.0
 
 
-def _compute_position(w: int, h: int, ow: int, oh: int, margin: int, position: str) -> tuple[int, int]:
+def _compute_position(
+    w: int,
+    h: int,
+    ow: int,
+    oh: int,
+    margin: int,
+    position: str,
+    offset_x_pct: float = 0.0,
+    offset_y_pct: float = 0.0,
+) -> tuple[int, int]:
     # Horizontal alignment
     if position.endswith("-left"):
         x = margin
@@ -108,6 +119,11 @@ def _compute_position(w: int, h: int, ow: int, oh: int, margin: int, position: s
         y = max(0, h - oh - margin)
     else:
         y = max(0, (h - oh) // 2)
+
+    dx = int(round((max(-50.0, min(50.0, float(offset_x_pct or 0.0))) / 100.0) * w))
+    dy = int(round((max(-50.0, min(50.0, float(offset_y_pct or 0.0))) / 100.0) * h))
+    x = max(0, min(max(0, w - ow), x + dx))
+    y = max(0, min(max(0, h - oh), y + dy))
 
     return (x, y)
 

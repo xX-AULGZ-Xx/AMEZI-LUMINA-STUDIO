@@ -82,6 +82,14 @@ export function parseXmpPreset(xmlText: string, fileName: string): MobilePreset 
   }
 
   const cleanName = fileName.replace(/\.xmp$/i, "").replace(/[_-]+/g, " ").trim() || "Imported XMP";
+  const detail = { ...defaultRecipe().detail };
+  const lumaNr = readAttr(xmlText, "LuminanceSmoothing");
+  if (lumaNr !== null) detail.noiseReduction = Math.max(0, Math.min(100, lumaNr));
+  const lumaDetail = readAttr(xmlText, "LuminanceNoiseReductionDetail");
+  if (lumaDetail !== null) detail.noiseReductionDetail = Math.max(0, Math.min(100, lumaDetail));
+  const colorNr = readAttr(xmlText, "ColorNoiseReduction");
+  if (colorNr !== null) detail.colorNoiseReduction = Math.max(0, Math.min(100, colorNr));
+
   return {
     id: `xmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
@@ -90,6 +98,7 @@ export function parseXmpPreset(xmlText: string, fileName: string): MobilePreset 
     recipePatch: {
       basic,
       hsl: { hue, saturation: hslSat, luminance: lum },
+      detail,
     },
   };
 }
@@ -109,6 +118,7 @@ export function serializeRecipeToXmp(
 ): string {
   const base = defaultRecipe();
   const b = { ...base.basic, ...(recipePatch.basic ?? {}) };
+  const det = { ...base.detail, ...(recipePatch.detail ?? {}) };
   const hsl = {
     hue: { ...base.hsl.hue, ...(recipePatch.hsl?.hue ?? {}) },
     saturation: { ...base.hsl.saturation, ...(recipePatch.hsl?.saturation ?? {}) },
@@ -144,6 +154,9 @@ export function serializeRecipeToXmp(
    crs:Saturation="${fmtSigned(b.saturation)}"
    crs:IncrementalTemperature="${fmtSigned(b.temperature)}"
    crs:IncrementalTint="${fmtSigned(b.tint)}"
+   crs:LuminanceSmoothing="${Math.round(det.noiseReduction ?? 0)}"
+   crs:LuminanceNoiseReductionDetail="${Math.round(det.noiseReductionDetail ?? 50)}"
+   crs:ColorNoiseReduction="${Math.round(det.colorNoiseReduction ?? 0)}"
 ${hslLines}
    crs:HasSettings="True" />
  </rdf:RDF>

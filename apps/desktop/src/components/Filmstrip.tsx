@@ -40,6 +40,11 @@ const FilmstripCard = React.memo<FilmstripCardProps>(
           height: thumbSize,
           width: thumbSize,
         }}
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.setData("text/amezi-photo-id", item.id);
+          e.dataTransfer.effectAllowed = "copyMove";
+        }}
         onClick={(e) => onCardClick(item.id, e)}
         onPointerEnter={() => studioApi.prefetchImage(studioApi.proxyUrl(item.id))}
         onContextMenu={(e) => onCardContextMenu(item, e)}

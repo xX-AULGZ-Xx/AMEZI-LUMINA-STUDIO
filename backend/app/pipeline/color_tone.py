@@ -182,6 +182,80 @@ def _hsv_to_rgb_unit(h_deg: float, s: float) -> np.ndarray:
     return np.array(rgb, dtype=np.float32)
 
 
+def apply_detail_denoise_f32(
+    img: np.ndarray,
+    luma_nr: float = 0.0,
+    luma_detail: float = 50.0,
+    color_nr: float = 0.0,
+) -> np.ndarray:
+    """
+    Phase 113: 16-bit Float32 BT.709 YCbCr Detail Noise Reduction (1:1 parity with WebGL2).
+    - Color NR operates strictly on Cb/Cr chroma channels (zero luminance sharpness loss).
+    - Luminance NR operates strictly on Y with edge-preserving float32 bilateral + Luminance Detail
+      edge-gated micro-contrast preservation (zero color bleed, zero 8-bit banding).
+    """
+    l_amt = float(np.clip(luma_nr, 0.0, 100.0))
+    c_amt = float(np.clip(color_nr, 0.0, 100.0))
+    if l_amt <= 1e-4 and c_amt <= 1e-4:
+        return img
+
+    src = np.clip(img.astype(np.float32, copy=False), 0.0, 1.0)
+    h, w = src.shape[:2]
+    res_scale = float(np.clip(max(h, w) / 2048.0, 0.65, 2.5))
+
+    y = (0.2126 * src[..., 0] + 0.7152 * src[..., 1] + 0.0722 * src[..., 2]).astype(np.float32)
+    cr = (src[..., 0] - y).astype(np.float32)
+    cb = (src[..., 2] - y).astype(np.float32)
+
+    # 1. Chroma Noise Reduction (Cb/Cr only — preserves 100% of luminance edge sharpness)
+    if c_amt > 1e-4:
+        c_str = c_amt / 100.0
+        sigma_c = float(0.05 + 0.22 * c_str)
+        sigma_s = float((2.2 + 2.8 * c_str) * min(res_scale, 1.5))
+        if max(h, w) > 2600:
+            sw, sh = max(32, w // 2), max(32, h // 2)
+            cr_s = cv2.resize(cr, (sw, sh), interpolation=cv2.INTER_AREA)
+            cb_s = cv2.resize(cb, (sw, sh), interpolation=cv2.INTER_AREA)
+            cr_s = cv2.bilateralFilter(cr_s, d=7, sigmaColor=sigma_c, sigmaSpace=max(1.0, sigma_s * 0.5))
+            cb_s = cv2.bilateralFilter(cb_s, d=7, sigmaColor=sigma_c, sigmaSpace=max(1.0, sigma_s * 0.5))
+            cr_dn = cv2.resize(cr_s, (w, h), interpolation=cv2.INTER_LINEAR)
+            cb_dn = cv2.resize(cb_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            cr_dn = cv2.bilateralFilter(cr, d=7, sigmaColor=sigma_c, sigmaSpace=sigma_s)
+            cb_dn = cv2.bilateralFilter(cb, d=7, sigmaColor=sigma_c, sigmaSpace=sigma_s)
+        c_blend = float(min(1.0, c_str * 1.15))
+        cr = cr * (1.0 - c_blend) + cr_dn * c_blend
+        cb = cb * (1.0 - c_blend) + cb_dn * c_blend
+
+    # 2. Luminance Noise Reduction (Y only — edge-preserving + Luminance Detail recovery)
+    if l_amt > 1e-4:
+        l_str = l_amt / 100.0
+        detail = float(np.clip(luma_detail, 0.0, 100.0)) / 100.0
+        sigma_y = float((0.025 + 0.135 * l_str) * (1.28 - 0.68 * detail))
+        sigma_s = float((1.4 + 2.2 * l_str) * min(res_scale, 1.6))
+        y_dn = cv2.bilateralFilter(y, d=7, sigmaColor=sigma_y, sigmaSpace=sigma_s)
+
+        if detail > 1e-4:
+            high_freq = y - y_dn
+            gx = cv2.Sobel(y_dn, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(y_dn, cv2.CV_32F, 0, 1, ksize=3)
+            grad = np.sqrt(gx * gx + gy * gy)
+            edge_gate = np.clip((grad - 0.035) / 0.10, 0.0, 1.0)
+            y_dn = np.clip(y_dn + high_freq * edge_gate * (detail * 0.72), 0.0, 1.0)
+
+        l_blend = float(l_str * 0.88)
+        y = y * (1.0 - l_blend) + y_dn * l_blend
+
+    r_out = y + cr
+    b_out = y + cb
+    g_out = (y - 0.2126 * r_out - 0.0722 * b_out) * (1.0 / 0.7152)
+    out = np.empty_like(src, dtype=np.float32)
+    out[..., 0] = r_out
+    out[..., 1] = g_out
+    out[..., 2] = b_out
+    return np.clip(out, 0.0, 1.0)
+
+
 def apply_capture_one_sharpen(
     img: np.ndarray,
     amount: float,
@@ -292,12 +366,13 @@ class ColorToneStage(PipelineStage):
 
                 ev = np.zeros_like(p_luma)
 
-                # Zone 1: Highlights (-100..+100) — Upper-Midtones to Highlights with Peak Specular Guard
+                # Zone 1: Highlights (-100..+100) — Extended +3 EV Linear RAW Recovery with Peak Specular Guard
                 if abs(b.highlights) > 1e-4:
                     hi_w = _smoothstep(0.32, 0.66, p_guide)
                     if b.highlights < 0.0:
-                        spec_guard = 1.0 - 0.22 * _smoothstep(0.76, 0.94, p_luma)
-                        ev += (b.highlights / 100.0) * 2.15 * hi_w * spec_guard
+                        spec_guard = 1.0 - (0.14 if is_linear else 0.22) * _smoothstep(0.76, 0.94, p_luma)
+                        hi_reach = 2.75 if is_linear else 2.15
+                        ev += (b.highlights / 100.0) * hi_reach * hi_w * spec_guard
                         if detail is not None:
                             ev += (-b.highlights / 100.0) * 0.45 * hi_w * np.clip(detail, -0.25, 0.25)
                     else:
@@ -316,7 +391,7 @@ class ColorToneStage(PipelineStage):
                     else:
                         black_anchor = 0.14 + 0.86 * _smoothstep(0.0005, 0.008, p_luma)
                     sh_w = (1.0 - _smoothstep(0.05, 0.38, p_guide)) * black_anchor
-                    sh_gain = 1.95 if b.shadows > 0.0 else 1.45
+                    sh_gain = (2.25 if is_linear else 1.95) if b.shadows > 0.0 else 1.45
                     ev += (b.shadows / 100.0) * sh_gain * sh_w
                     if b.shadows > 0.0 and detail is not None:
                         ev += (b.shadows / 100.0) * 0.35 * sh_w * np.clip(detail, -0.20, 0.20)
@@ -350,10 +425,11 @@ class ColorToneStage(PipelineStage):
                     lin_ys = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
                     lin = lin * (1.0 - 0.14 * sh_str * sh_ch_w) + lin_ys * (0.14 * sh_str * sh_ch_w)
 
-            # Filmic highlight shoulder mapping unclipped [0.0 .. 4.0+] gracefully into [0.0 .. 1.0]
-            knee = 0.78
+            # Phase 111: Extended Filmic Highlight Shoulder mapping +3 EV [0.0 .. 8.0+] smoothly into [0.0 .. 1.0]
+            knee = 0.74
+            span = 1.0 - knee
             over = np.maximum(lin - knee, 0.0)
-            lin = np.where(lin > knee, knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee))), lin)
+            lin = np.where(lin > knee, knee + span * (over / (over + span)), lin)
             img = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
         # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery (just like Lightroom!)
@@ -623,13 +699,15 @@ class ColorToneStage(PipelineStage):
                 lut_table, dmin, dmax = _load_cached_lut(str(lut_path.resolve()))
                 img = apply_3d_lut(img, lut_table, recipe.lut.intensity, domain_min=dmin, domain_max=dmax)
 
-        # 12. Phase 34: Detail (Noise Reduction + Capture One Pro Luminance Halo-Free Sharpening)
+        # 12. Phase 113 + Phase 34: Detail (16-bit Float32 YCbCr Denoise + Capture One Halo-Free Sharpening)
         det = recipe.detail
-        if det.noiseReduction > 1e-4:
-            strength = det.noiseReduction / 100.0
-            u8 = np.clip(img * 255.0, 0, 255).astype(np.uint8)
-            den = cv2.bilateralFilter(u8, d=5, sigmaColor=20 + 60 * strength, sigmaSpace=5 + 10 * strength)
-            img = img * (1.0 - strength * 0.6) + (den.astype(np.float32) / 255.0) * (strength * 0.6)
+        if det.noiseReduction > 1e-4 or det.colorNoiseReduction > 1e-4:
+            img = apply_detail_denoise_f32(
+                img,
+                luma_nr=float(det.noiseReduction),
+                luma_detail=float(getattr(det, "noiseReductionDetail", 50.0)),
+                color_nr=float(det.colorNoiseReduction),
+            )
 
         sharp_amt = float(det.sharpening)
         sharp_rad = float(getattr(det, "sharpeningRadius", 1.0) or 1.0)

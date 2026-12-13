@@ -31,6 +31,7 @@ class StudioSettings(BaseModel):
     defaultImportMode: Literal["add", "copy", "move"] = "add"
     defaultOrganizeBy: Literal["flat", "date_ymd", "date_flat"] = "date_ymd"
     autoBuildRaw16AfterImport: bool = True
+    rawDemosaicQuality: Literal["high", "fast"] = "high"
     defaultRawHighlightMode: Literal["blend", "clip", "rebuild"] = "blend"
     defaultRawAutoCa: bool = True
     defaultRawHotPixelClean: bool = False

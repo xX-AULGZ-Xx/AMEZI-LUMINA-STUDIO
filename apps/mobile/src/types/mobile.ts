@@ -151,6 +151,10 @@ export interface WatermarkSettings {
   sizePct: number;
   opacity: number;
   marginPct: number;
+  /** Fine horizontal offset in % of image width (-50..+50, default 0). */
+  offsetXPct?: number;
+  /** Fine vertical offset in % of image height (-50..+50, default 0). */
+  offsetYPct?: number;
   applyOnImmich: boolean;
 }
 

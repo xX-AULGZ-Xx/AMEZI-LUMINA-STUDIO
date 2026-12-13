@@ -123,6 +123,7 @@ export interface EditRecipe {
     sharpeningThreshold?: number;
     haloSuppression?: number;
     noiseReduction: number;
+    noiseReductionDetail?: number;
     colorNoiseReduction: number;
   };
   crop: {
@@ -782,6 +783,8 @@ export interface ExportSettings {
       | "bottom-right";
     scale: number;
     marginPct?: number;
+    offsetXPct?: number;
+    offsetYPct?: number;
   };
 }
 
@@ -935,6 +938,7 @@ export const defaultRecipe = (): EditRecipe => ({
     sharpeningThreshold: 12,
     haloSuppression: 35,
     noiseReduction: 0,
+    noiseReductionDetail: 50,
     colorNoiseReduction: 0,
   },
   crop: {

@@ -608,7 +608,14 @@ export const SettingsPage: React.FC = () => {
                   )}
                   {wm.mode !== "off" && (
                     <>
-                      <WatermarkPreviewCanvas previewUrl={photos[0]?.previewUrl} watermark={wm} maxHeight={160} />
+                      <WatermarkPreviewCanvas
+                        previewUrl={photos[0]?.previewUrl}
+                        watermark={wm}
+                        maxHeight={160}
+                        onOffsetChange={(offsetXPct, offsetYPct) =>
+                          updateExportSettings({ watermark: { ...wm, offsetXPct, offsetYPct } })
+                        }
+                      />
                       <Stack direction="row" spacing={1.5} alignItems="center">
                         <Typography variant="caption" color="text.secondary" sx={{ width: 60 }}>
                           Position
@@ -618,7 +625,11 @@ export const SettingsPage: React.FC = () => {
                             <Button
                               key={pos}
                               variant={wm.position === pos ? "contained" : "outlined"}
-                              onClick={() => updateExportSettings({ watermark: { ...wm, position: pos } })}
+                              onClick={() =>
+                                updateExportSettings({
+                                  watermark: { ...wm, position: pos, offsetXPct: 0, offsetYPct: 0 },
+                                })
+                              }
                               title={pos}
                               sx={{ minWidth: 28, width: 28, height: 22, p: 0 }}
                             >
@@ -646,6 +657,26 @@ export const SettingsPage: React.FC = () => {
                         defaultValue={80}
                         formatValue={(v) => `${Math.round(v)}%`}
                         onChange={(v) => updateExportSettings({ watermark: { ...wm, opacity: v } })}
+                      />
+                      <StudioSlider
+                        label="Position X"
+                        value={wm.offsetXPct ?? 0}
+                        min={-50}
+                        max={50}
+                        step={1}
+                        defaultValue={0}
+                        formatValue={(v) => `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}%`}
+                        onChange={(v) => updateExportSettings({ watermark: { ...wm, offsetXPct: v } })}
+                      />
+                      <StudioSlider
+                        label="Position Y"
+                        value={wm.offsetYPct ?? 0}
+                        min={-50}
+                        max={50}
+                        step={1}
+                        defaultValue={0}
+                        formatValue={(v) => `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}%`}
+                        onChange={(v) => updateExportSettings({ watermark: { ...wm, offsetYPct: v } })}
                       />
                       <FormControlLabel
                         control={

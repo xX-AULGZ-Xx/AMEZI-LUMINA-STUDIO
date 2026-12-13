@@ -887,7 +887,8 @@ export const DevelopView: React.FC = () => {
     effects.halationAmount > 1e-4 ||
     effects.flareAmount > 1e-4 ||
     recipe.detail.sharpening > 0 ||
-    recipe.detail.noiseReduction > 0;
+    recipe.detail.noiseReduction > 0 ||
+    (recipe.detail.colorNoiseReduction ?? 0) > 0;
   const showColor = devTab === "all" || devTab === "color";
   const showAi = devTab === "all" || devTab === "ai";
   const showFx = devTab === "all" || devTab === "fx";
@@ -8201,13 +8202,39 @@ export const DevelopView: React.FC = () => {
               onCommit={commitRecipe}
             />
             <SliderControl
-              label="Noise Reduction"
+              label="Luminance NR"
               value={recipe.detail.noiseReduction}
               min={0}
               max={100}
               onChange={(v) =>
                 void updateActiveRecipe(
                   { ...recipe, detail: { ...recipe.detail, noiseReduction: v } },
+                  false
+                )
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Luminance Detail"
+              value={recipe.detail.noiseReductionDetail ?? 50}
+              min={0}
+              max={100}
+              onChange={(v) =>
+                void updateActiveRecipe(
+                  { ...recipe, detail: { ...recipe.detail, noiseReductionDetail: v } },
+                  false
+                )
+              }
+              onCommit={commitRecipe}
+            />
+            <SliderControl
+              label="Color NR"
+              value={recipe.detail.colorNoiseReduction ?? 0}
+              min={0}
+              max={100}
+              onChange={(v) =>
+                void updateActiveRecipe(
+                  { ...recipe, detail: { ...recipe.detail, colorNoiseReduction: v } },
                   false
                 )
               }

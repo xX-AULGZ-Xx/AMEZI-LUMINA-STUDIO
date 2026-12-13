@@ -266,15 +266,18 @@ export const TetherModal: React.FC<TetherModalProps> = ({
         display: "inline-flex",
         alignItems: "center",
         justifyContent: "center",
-        gap: 5,
-        padding: "7px 6px",
-        fontSize: 11,
+        gap: 6,
+        height: 32,
+        padding: "0 10px",
+        fontSize: 11.5,
         fontWeight: 600,
         borderRadius: 6,
         cursor: "pointer",
-        border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
-        background: active ? "rgba(56,189,248,0.16)" : "rgba(255,255,255,0.03)",
-        color: active ? "#fff" : "var(--text-2)",
+        border: active ? "1px solid rgba(56,189,248,0.45)" : "1px solid transparent",
+        background: active ? "rgba(56,189,248,0.16)" : "transparent",
+        color: active ? "#f0f9ff" : "var(--text-2)",
+        transition: "background 120ms ease, color 120ms ease, border-color 120ms ease",
+        whiteSpace: "nowrap",
       }}
     >
       {icon}
@@ -287,21 +290,28 @@ export const TetherModal: React.FC<TetherModalProps> = ({
       <div className="modal-backdrop" onClick={onClose}>
         <div
           className="modal-card"
-          style={{ width: 540, maxWidth: "95vw", maxHeight: "90vh", overflowY: "auto" }}
+          style={{
+            width: 580,
+            maxWidth: "95vw",
+            maxHeight: "90vh",
+            overflowY: "auto",
+            padding: "18px 20px",
+            gap: 12,
+          }}
           onClick={(e) => e.stopPropagation()}
         >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <h3 style={{ margin: 0, fontSize: 15, display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingBottom: 2 }}>
+            <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, display: "flex", alignItems: "center", gap: 8 }}>
               <Radio size={16} color={status.active ? "#34d399" : "var(--accent)"} />
               Pro Live Tethering Studio
             </h3>
-            <button className="btn" style={{ padding: 4 }} onClick={onClose}>
+            <button className="btn" style={{ padding: 5, borderRadius: 6 }} onClick={onClose} title="Close">
               <X size={14} />
             </button>
           </div>
 
           {/* 4-Mode Source Tabs: WiFi Camera | USB Direct | Remote Control | Watched Folder */}
-          <div style={{ display: "flex", gap: 5 }}>
+          <div className="tether-segmented">
             {tabBtn(
               isWifiTab,
               () => {
@@ -317,26 +327,16 @@ export const TetherModal: React.FC<TetherModalProps> = ({
 
           {/* WiFi Camera Panel (Capture One-style Auto-Discover + Sony PTP/IP + Studio FTP + Canon CCAPI) */}
           {isWifiTab && (
-            <div
-              style={{
-                padding: 10,
-                borderRadius: 8,
-                background: "rgba(255,255,255,0.03)",
-                border: "1px solid var(--border)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
+            <div className="tether-section">
               {/* Capture One-Style 1-Click WiFi Camera Auto-Discovery Bar */}
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)" }}>
                   WiFi Camera Discovery (Sony Alpha / ZV-E10 / Canon / Nikon)
                 </span>
                 <button
                   type="button"
                   className="btn btn-primary"
-                  style={{ padding: "3px 9px", fontSize: 11 }}
+                  style={{ height: 28, padding: "0 11px", fontSize: 11, flexShrink: 0, whiteSpace: "nowrap" }}
                   disabled={scanningWifi}
                   onClick={() => void scanWifiCameras()}
                 >
@@ -391,27 +391,27 @@ export const TetherModal: React.FC<TetherModalProps> = ({
               )}
 
               {/* 3 WiFi Protocol Sub-Tabs */}
-              <div style={{ display: "flex", gap: 5 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
                 <button
                   type="button"
                   className={`btn ${prefs.sourceMode === "wifi_ptpip" ? "btn-primary" : ""}`}
-                  style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                  style={{ height: 30, fontSize: 11, padding: "0 8px", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={() => updatePref("sourceMode", "wifi_ptpip")}
                 >
-                  Sony / PTP-IP (ZV-E10 / A7)
+                  Sony PTP/IP (ZV-E10 / A7)
                 </button>
                 <button
                   type="button"
                   className={`btn ${prefs.sourceMode === "wifi_ftp" ? "btn-primary" : ""}`}
-                  style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                  style={{ height: 30, fontSize: 11, padding: "0 8px", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={() => updatePref("sourceMode", "wifi_ftp")}
                 >
-                  Studio FTP (A7IV / A7RV / FX3)
+                  Studio FTP (A7IV / FX3)
                 </button>
                 <button
                   type="button"
                   className={`btn ${prefs.sourceMode === "wifi_ccapi" ? "btn-primary" : ""}`}
-                  style={{ flex: 1, fontSize: 10.5, padding: "4px 6px" }}
+                  style={{ height: 30, fontSize: 11, padding: "0 8px", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={() => updatePref("sourceMode", "wifi_ccapi")}
                 >
                   Canon CCAPI
@@ -420,8 +420,8 @@ export const TetherModal: React.FC<TetherModalProps> = ({
 
               {prefs.sourceMode === "wifi_ptpip" ? (
                 <>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 84px auto", gap: 6, alignItems: "end" }}>
-                    <div>
+                  <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 96px auto", gap: 8, alignItems: "end" }}>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">Sony / PTP-IP Camera IP</label>
                       <input
                         className="text-input"
@@ -430,7 +430,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                         placeholder="192.168.122.1"
                       />
                     </div>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">Port</label>
                       <input
                         className="text-input"
@@ -442,7 +442,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                     <button
                       type="button"
                       className="btn"
-                      style={{ padding: "6px 10px", fontSize: 11 }}
+                      style={{ height: 32, padding: "0 14px", fontSize: 11.5, fontWeight: 600 }}
                       disabled={probingPtpip}
                       onClick={async () => {
                         setProbingPtpip(true);
@@ -537,8 +537,8 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                     </button>
                   </div>
 
-                  <div style={{ display: "grid", gridTemplateColumns: "90px 1fr 1fr", gap: 6 }}>
-                    <div>
+                  <div style={{ display: "grid", gridTemplateColumns: "92px minmax(0, 1fr) minmax(0, 1fr)", gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">FTP Port</label>
                       <input
                         className="text-input"
@@ -547,7 +547,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                         onChange={(e) => updatePref("ftpPort", Math.max(1024, Math.min(65535, Number(e.target.value) || 2121)))}
                       />
                     </div>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">Username (blank = anon)</label>
                       <input
                         className="text-input"
@@ -556,7 +556,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                         placeholder="anonymous"
                       />
                     </div>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">Password (optional)</label>
                       <input
                         className="text-input"
@@ -574,8 +574,8 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                 </>
               ) : (
                 <>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 84px auto", gap: 6, alignItems: "end" }}>
-                    <div>
+                  <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 96px auto", gap: 8, alignItems: "end" }}>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">Canon Camera WiFi IP</label>
                       <input
                         className="text-input"
@@ -584,7 +584,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                         placeholder="192.168.1.2"
                       />
                     </div>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <label className="field-label">Port</label>
                       <input
                         className="text-input"
@@ -596,7 +596,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                     <button
                       type="button"
                       className="btn"
-                      style={{ padding: "6px 10px", fontSize: 11 }}
+                      style={{ height: 32, padding: "0 14px", fontSize: 11.5, fontWeight: 600 }}
                       disabled={probingCcapi}
                       onClick={async () => {
                         setProbingCcapi(true);
@@ -815,76 +815,62 @@ export const TetherModal: React.FC<TetherModalProps> = ({
             </div>
           )}
 
-          {/* Session Folder + Browse */}
-          <div>
-            <label className="field-label">
-              {prefs.sourceMode === "folder" ? "Watched Folder Path" : "Session Save Folder"}
-            </label>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                className="text-input"
-                style={{ flex: 1 }}
-                value={prefs.folder}
-                onChange={(e) => updatePref("folder", e.target.value)}
-                placeholder="C:\Users\...\Pictures\Tether"
-              />
-              <button className="btn" onClick={() => setPickerOpen(true)}>
-                <FolderOpen size={13} /> Browse...
-              </button>
-            </div>
-          </div>
-
-          {/* Session Name + Auto-Collection */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 10, alignItems: "end" }}>
+          {/* Session Folder & Session Name */}
+          <div className="tether-section">
             <div>
-              <label className="field-label">Session Name</label>
-              <input
-                className="text-input"
-                value={prefs.sessionName}
-                onChange={(e) => updatePref("sessionName", e.target.value)}
-                placeholder="e.g. ClientA_Look1"
-              />
+              <label className="field-label">
+                {prefs.sourceMode === "folder" ? "Watched Folder Path" : "Session Save Folder"}
+              </label>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="text-input"
+                  style={{ flex: 1 }}
+                  value={prefs.folder}
+                  onChange={(e) => updatePref("folder", e.target.value)}
+                  placeholder="C:\Users\...\Pictures\Tether"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 32, padding: "0 12px", flexShrink: 0 }}
+                  onClick={() => setPickerOpen(true)}
+                >
+                  <FolderOpen size={13} /> Browse...
+                </button>
+              </div>
             </div>
-            <label
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 11.5,
-                paddingBottom: 7,
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={prefs.autoCollection}
-                onChange={(e) => updatePref("autoCollection", e.target.checked)}
-              />
-              Auto-create Collection
-            </label>
+
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12, alignItems: "end" }}>
+              <div style={{ minWidth: 0 }}>
+                <label className="field-label">Session Name</label>
+                <input
+                  className="text-input"
+                  value={prefs.sessionName}
+                  onChange={(e) => updatePref("sessionName", e.target.value)}
+                  placeholder="e.g. ClientA_Look1"
+                />
+              </div>
+              <label className="tether-check" style={{ height: 32 }}>
+                <input
+                  type="checkbox"
+                  checked={prefs.autoCollection}
+                  onChange={(e) => updatePref("autoCollection", e.target.checked)}
+                />
+                Auto-create Collection
+              </label>
+            </div>
           </div>
 
           {/* Next Capture Adjustments (Capture One Pro style) */}
-          <div
-            style={{
-              padding: 10,
-              borderRadius: 8,
-              background: "rgba(255,255,255,0.03)",
-              border: "1px solid var(--border)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-            }}
-          >
+          <div className="tether-section">
             <div style={{ fontSize: 11.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
               <Sliders size={12} color="var(--accent)" /> Next Capture Adjustments
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <div>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 10 }}>
+              <div style={{ minWidth: 0 }}>
                 <label className="field-label">Auto-Apply Mode</label>
                 <select
-                  className="zoom-select"
-                  style={{ width: "100%", padding: "6px 8px" }}
+                  className="select"
                   value={prefs.copyMode}
                   onChange={(e) => updatePref("copyMode", e.target.value as TetherCopyMode)}
                 >
@@ -894,11 +880,10 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                   <option value="preset">Apply Preset</option>
                 </select>
               </div>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <label className="field-label">Preset (or Fallback for Shot #1)</label>
                 <select
-                  className="zoom-select"
-                  style={{ width: "100%", padding: "6px 8px" }}
+                  className="select"
                   value={prefs.presetId}
                   onChange={(e) => updatePref("presetId", e.target.value)}
                 >
@@ -914,10 +899,10 @@ export const TetherModal: React.FC<TetherModalProps> = ({
           </div>
 
           {/* RAW+JPEG Filter + Checkboxes */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="tether-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>RAW + JPEG Filter</span>
-              <div style={{ display: "inline-flex", gap: 4 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)" }}>RAW + JPEG Filter</span>
+              <div className="tether-segmented" style={{ padding: 2 }}>
                 {(
                   [
                     ["all", "All Files"],
@@ -929,7 +914,13 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                     key={val}
                     type="button"
                     className={`btn ${prefs.fileFilter === val ? "btn-primary" : ""}`}
-                    style={{ padding: "3px 9px", fontSize: 11 }}
+                    style={{
+                      height: 24,
+                      padding: "0 10px",
+                      fontSize: 11,
+                      border: "none",
+                      background: prefs.fileFilter === val ? undefined : "transparent",
+                    }}
                     onClick={() => updatePref("fileFilter", val)}
                   >
                     {lbl}
@@ -938,8 +929,8 @@ export const TetherModal: React.FC<TetherModalProps> = ({
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 11.5 }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <label className="tether-check">
                 <input
                   type="checkbox"
                   checked={prefs.autoJump}
@@ -947,7 +938,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                 />
                 Auto-Jump to newest shot
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <label className="tether-check">
                 <input
                   type="checkbox"
                   checked={chimeEnabled}
@@ -955,7 +946,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                 />
                 <Volume2 size={12} /> Shutter chime sound
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <label className="tether-check">
                 <input
                   type="checkbox"
                   checked={prefs.includeSubfolders}
@@ -963,7 +954,7 @@ export const TetherModal: React.FC<TetherModalProps> = ({
                 />
                 Include subfolders
               </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <label className="tether-check">
                 <input
                   type="checkbox"
                   checked={prefs.importExisting}

@@ -17,6 +17,26 @@ const _EMPTY_STATUS: RecipeEditStatus = {
   summary: "",
 };
 const _RECIPE_BADGE_CACHE = new WeakMap<EditRecipe, RecipeEditStatus>();
+const _RECIPE_SIG_CACHE = new WeakMap<EditRecipe, string>();
+
+/**
+ * WeakMap-cached compact deterministic signature for an EditRecipe (O(1) on repeat renders).
+ * Used to cache-bust WYSIWYG edited preview URLs across Library Loupe, Survey & Print.
+ */
+export function getRecipeSignature(recipe: EditRecipe | undefined | null): string {
+  if (!recipe) return "0";
+  const cached = _RECIPE_SIG_CACHE.get(recipe);
+  if (cached) return cached;
+  const s = JSON.stringify(recipe);
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const sig = (h >>> 0).toString(36);
+  _RECIPE_SIG_CACHE.set(recipe, sig);
+  return sig;
+}
 
 function isCurveEdited(pts: [number, number][] | undefined): boolean {
   if (!pts || pts.length === 0) return false;

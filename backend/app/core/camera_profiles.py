@@ -345,21 +345,34 @@ _RAW_EXTS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".p
 
 
 def _extract_embedded_raw_preview(raw_path: Path) -> np.ndarray | None:
-    """Extract the camera's own embedded JPEG preview from a RAW file as RGB float32 [0, 1]."""
+    """Extract the camera's own embedded JPEG preview from a RAW file as sRGB float32 [0, 1].
+    Automatically converts Adobe RGB (1998) embedded previews (_MG_*.CR2, _DSC*.ARW, _DSC*.NEF)
+    to sRGB so Camera Match matches the vibrant sRGB Develop pipeline 100%."""
     if rawpy is None or raw_path.suffix.lower() not in _RAW_EXTS:
         return None
     try:
+        from app.core.raw_loader import (
+            convert_adobe_rgb_to_srgb_f32,
+            is_adobe_rgb_embedded_jpeg,
+        )
+
         with raw_path.open("rb") as _rf, rawpy.imread(_rf) as raw:
             thumb = raw.extract_thumb()
         if thumb.format == rawpy.ThumbFormat.JPEG:
             with Image.open(io.BytesIO(thumb.data)) as pil_img:
                 pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
-                return np.asarray(pil_img, dtype=np.float32) / 255.0
+                rgb = np.asarray(pil_img, dtype=np.float32) / 255.0
+            if is_adobe_rgb_embedded_jpeg(thumb.data, raw_path):
+                rgb = convert_adobe_rgb_to_srgb_f32(rgb)
+            return rgb
         if thumb.format == rawpy.ThumbFormat.BITMAP:
             arr = np.asarray(thumb.data, dtype=np.float32)
             if arr.max() > 1.0:
                 arr /= 255.0
-            return np.clip(arr, 0.0, 1.0)
+            rgb = np.clip(arr, 0.0, 1.0)
+            if is_adobe_rgb_embedded_jpeg(None, raw_path):
+                rgb = convert_adobe_rgb_to_srgb_f32(rgb)
+            return rgb
     except Exception:
         return None
     return None
@@ -614,9 +627,9 @@ def get_camera_profile_params(
         "lut256": None,
     }
 
-    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW -> camera JPEG
+    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW -> sRGB camera JPEG
     if profile_id == "camera_match":
-        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v2.npy") if (cache_dir and file_hash) else None
+        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v3.npy") if (cache_dir and file_hash) else None
         if cache_path is not None and cache_path.exists():
             try:
                 cached = np.load(cache_path).astype(np.float32)

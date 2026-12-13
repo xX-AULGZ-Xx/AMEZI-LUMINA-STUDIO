@@ -349,6 +349,127 @@ export function extractLargestEmbeddedJpegFromBuffer(data: Uint8Array): Uint8Arr
   return null;
 }
 
+const ADOBE_GAMMA_LUT = new Float32Array(256);
+const SRGB_ENCODE_LUT = new Uint8Array(1025);
+(() => {
+  const adobeGamma = 563.0 / 256.0;
+  for (let i = 0; i < 256; i++) {
+    ADOBE_GAMMA_LUT[i] = Math.pow(i / 255.0, adobeGamma);
+  }
+  for (let i = 0; i <= 1024; i++) {
+    const lin = i / 1024.0;
+    const s = lin <= 0.0031308 ? 12.92 * lin : 1.055 * Math.pow(lin, 1.0 / 2.4) - 0.055;
+    SRGB_ENCODE_LUT[i] = Math.max(0, Math.min(255, Math.round(s * 255.0)));
+  }
+})();
+
+/**
+ * Phase 114: Detect whether an embedded RAW JPEG preview is encoded in Adobe RGB (1998).
+ * Checks embedded ICC profile ASCII header, InteropIndex "R03"/"R98", and DCF 2.0 "_" filename.
+ */
+export function isAdobeRgbRawPreview(jpegBytes: Uint8Array | null | undefined, fileName?: string): boolean {
+  let explicitSrgb = false;
+  if (jpegBytes && jpegBytes.length > 16) {
+    const scanLen = Math.min(jpegBytes.length, 65536);
+    let ascii = "";
+    for (let i = 0; i < scanLen; i++) {
+      const ch = jpegBytes[i];
+      ascii += ch >= 32 && ch <= 126 ? String.fromCharCode(ch) : " ";
+    }
+    const low = ascii.toLowerCase();
+    if (low.includes("adobe rgb") || low.includes("adobergb")) {
+      return true;
+    }
+    if (low.includes("srgb iec61966") || low.includes("srgb")) {
+      explicitSrgb = true;
+    }
+    if (ascii.includes("R03")) {
+      return true;
+    }
+    if (ascii.includes("R98")) {
+      explicitSrgb = true;
+    }
+  }
+  if (explicitSrgb) return false;
+  return Boolean(fileName && fileName.startsWith("_"));
+}
+
+/**
+ * Phase 114: Exact analytical Adobe RGB (1998) -> sRGB conversion on RGBA Uint8ClampedArray
+ * with smooth gamut compression (neutral grays invariant, zero harsh green/cyan clipping).
+ */
+export function convertAdobeRgbPixelsToSrgb(rgba: Uint8ClampedArray): void {
+  const t = 0.88;
+  const span = 1.0 - t;
+  for (let i = 0; i < rgba.length; i += 4) {
+    const rAr = ADOBE_GAMMA_LUT[rgba[i]];
+    const gAr = ADOBE_GAMMA_LUT[rgba[i + 1]];
+    const bAr = ADOBE_GAMMA_LUT[rgba[i + 2]];
+
+    let rLin = 1.3983557 * rAr - 0.3983557 * gAr;
+    let gLin = gAr;
+    let bLin = -0.0429383 * gAr + 1.0429383 * bAr;
+
+    const ach = Math.max(1e-6, rLin, gLin, bLin);
+    let dr = (ach - rLin) / ach;
+    let dg = (ach - gLin) / ach;
+    let db = (ach - bLin) / ach;
+    if (dr > t) {
+      const ov = dr - t;
+      dr = t + span * (ov / (ov + span));
+    }
+    if (dg > t) {
+      const ov = dg - t;
+      dg = t + span * (ov / (ov + span));
+    }
+    if (db > t) {
+      const ov = db - t;
+      db = t + span * (ov / (ov + span));
+    }
+    rLin = Math.max(0, Math.min(1, ach * (1.0 - dr)));
+    gLin = Math.max(0, Math.min(1, ach * (1.0 - dg)));
+    bLin = Math.max(0, Math.min(1, ach * (1.0 - db)));
+
+    rgba[i] = SRGB_ENCODE_LUT[(rLin * 1024 + 0.5) | 0];
+    rgba[i + 1] = SRGB_ENCODE_LUT[(gLin * 1024 + 0.5) | 0];
+    rgba[i + 2] = SRGB_ENCODE_LUT[(bLin * 1024 + 0.5) | 0];
+  }
+}
+
+async function convertAdobeRgbBlobToSrgb(blob: Blob, maxEdge = 2560): Promise<Blob> {
+  if (typeof document === "undefined") return blob;
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("adobe rgb decode failed"));
+      el.src = url;
+    });
+    const longest = Math.max(img.naturalWidth, img.naturalHeight, 1);
+    const sc = longest > maxEdge ? maxEdge / longest : 1;
+    const w = Math.max(1, Math.round(img.naturalWidth * sc));
+    const h = Math.max(1, Math.round(img.naturalHeight * sc));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return blob;
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    convertAdobeRgbPixelsToSrgb(imgData.data);
+    ctx.putImageData(imgData, 0, 0);
+    const converted = await new Promise<Blob | null>((res) =>
+      canvas.toBlob((b) => res(b), "image/jpeg", 0.94)
+    );
+    return converted ?? blob;
+  } catch {
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export async function extractPreviewBlobFromFile(
   file: File,
   options?: { autoRotateExif?: boolean }
@@ -378,6 +499,9 @@ export async function extractPreviewBlobFromFile(
         if (rawOri > 1 && jpegOri <= 1) {
           previewBlob = await rotateBlobToUpright(previewBlob, rawOri);
         }
+      }
+      if (isAdobeRgbRawPreview(jpeg, file.name)) {
+        previewBlob = await convertAdobeRgbBlobToSrgb(previewBlob);
       }
       return { blob: previewBlob, isRaw: true };
     }

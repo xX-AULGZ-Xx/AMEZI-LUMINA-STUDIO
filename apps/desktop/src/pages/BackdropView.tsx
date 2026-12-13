@@ -77,7 +77,7 @@ const DEFAULT_CFG: BackdropConfig = {
 };
 
 export const BackdropView: React.FC = () => {
-  const { items, activeId, setActiveId, presets, refreshCatalog } = useStudioStore();
+  const { items, activeId, setActiveId, presets, refreshCatalog, editedThumbById } = useStudioStore();
   const [cfg, setCfg] = useState<BackdropConfig>(DEFAULT_CFG);
   const [cfgLoaded, setCfgLoaded] = useState(false);
   const [events, setEvents] = useState<BackdropEventSummary[]>([]);
@@ -736,7 +736,7 @@ export const BackdropView: React.FC = () => {
                     }}
                   >
                     <img
-                      src={studioApi.thumbUrl(q.vcId)}
+                      src={editedThumbById[q.vcId] || studioApi.thumbUrl(q.vcId)}
                       alt={q.fileName}
                       style={{ width: 52, height: 38, objectFit: "cover", borderRadius: 4 }}
                     />
@@ -773,7 +773,7 @@ export const BackdropView: React.FC = () => {
                   title={it.fileName}
                 >
                   <img
-                    src={studioApi.thumbUrl(it.id)}
+                    src={editedThumbById[it.id] || studioApi.thumbUrl(it.id)}
                     alt={it.fileName}
                     style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                   />

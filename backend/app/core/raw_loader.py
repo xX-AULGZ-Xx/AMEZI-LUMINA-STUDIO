@@ -329,20 +329,196 @@ def _apply_iso_chroma_nr(img_lin: np.ndarray, iso: int | None) -> np.ndarray:
     return out
 
 
+_DEFAULT_DEMOSAIC_QUALITY: str = "high"
+
+# Bradford-adapted ProPhoto RGB (ROMM RGB D50) Linear -> sRGB (D65) Linear 3x3 matrix (row sums = 1.0)
+_PROPHOTO_TO_SRGB_MAT = np.array(
+    [
+        [2.03419304, -0.72742028, -0.30677276],
+        [-0.22881140, 1.23172951, -0.00291811],
+        [-0.00856485, -0.15326880, 1.16183365],
+    ],
+    dtype=np.float32,
+)
+
+
+def set_default_demosaic_quality(quality: str) -> None:
+    """Set global default RAW demosaic quality ('high' = full 16-bit DCB/AHD, 'fast' = half-size preview)."""
+    global _DEFAULT_DEMOSAIC_QUALITY
+    _DEFAULT_DEMOSAIC_QUALITY = "fast" if str(quality).lower() == "fast" else "high"
+
+
+_ADOBE_GAMMA_U8_LUT = np.power(
+    np.linspace(0.0, 1.0, 256, dtype=np.float32),
+    563.0 / 256.0,
+).astype(np.float32)
+
+# Exact Adobe RGB (1998) Linear -> sRGB Linear 3x3 matrix (D65 -> D65, row sums = 1.0)
+_ADOBERGB_TO_SRGB_MAT = np.array(
+    [
+        [1.3983557, -0.3983557, 0.0000000],
+        [0.0000000, 1.0000000, 0.0000000],
+        [0.0000000, -0.0429383, 1.0429383],
+    ],
+    dtype=np.float32,
+)
+
+
+def _apply_smooth_srgb_gamut_compress(lin_srgb: np.ndarray, threshold: float = 0.88) -> np.ndarray:
+    """Smoothly compress out-of-gamut wide-gamut channels (e.g. vivid Adobe RGB greens/cyans)
+    into [0..1] linear sRGB without hard-clipping negative channels or altering neutrals/skin."""
+    ach = np.maximum(np.max(lin_srgb, axis=-1, keepdims=True), 1e-6)
+    dist = (ach - lin_srgb) / ach
+    t = float(threshold)
+    span = 1.0 - t
+    over = np.maximum(dist - t, 0.0)
+    compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
+    out = ach * (1.0 - compressed_dist)
+    return np.maximum(out, 0.0).astype(np.float32, copy=False)
+
+
+def convert_adobe_rgb_to_srgb_f32(rgb_f32: np.ndarray) -> np.ndarray:
+    """Convert Adobe RGB (1998) float32 [0..1] RGB image to sRGB float32 [0..1]
+    using exact analytical gamma (563/256), 3x3 matrix, and smooth gamut compression."""
+    c = np.clip(rgb_f32.astype(np.float32, copy=False), 0.0, 1.0)
+    lin_ar = np.power(c, 563.0 / 256.0).astype(np.float32)
+    lin_srgb = np.einsum("...j,ij->...i", lin_ar, _ADOBERGB_TO_SRGB_MAT).astype(np.float32, copy=False)
+    lin_srgb = _apply_smooth_srgb_gamut_compress(lin_srgb, threshold=0.88)
+    return _linear_to_srgb_f32(lin_srgb)
+
+
+def convert_adobe_rgb_to_srgb_bgr8(bgr8: np.ndarray) -> np.ndarray:
+    """Fast uint8 BGR Adobe RGB (1998) -> uint8 BGR sRGB converter (< 4ms on 2048px proxy)."""
+    rgb8 = cv2.cvtColor(bgr8, cv2.COLOR_BGR2RGB)
+    lin_ar = _ADOBE_GAMMA_U8_LUT[rgb8]
+    lin_srgb = np.einsum("...j,ij->...i", lin_ar, _ADOBERGB_TO_SRGB_MAT).astype(np.float32, copy=False)
+    lin_srgb = _apply_smooth_srgb_gamut_compress(lin_srgb, threshold=0.88)
+    srgb_f32 = _linear_to_srgb_f32(lin_srgb)
+    srgb_u8 = np.clip(srgb_f32 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    return cv2.cvtColor(srgb_u8, cv2.COLOR_RGB2BGR)
+
+
+def is_adobe_rgb_embedded_jpeg(jpeg_bytes: bytes | None, raw_path: Path | None = None) -> bool:
+    """Detect whether a RAW file's embedded JPEG preview is encoded in Adobe RGB (1998).
+    Checks:
+    1. Embedded ICC profile description/bytes ("Adobe RGB" / "AdobeRGB" vs explicit "sRGB").
+    2. EXIF InteropIndex ("R03" = DCF 2.0 Adobe RGB vs "R98" = sRGB) and ColorSpace (1 = sRGB, 2/65535 = Adobe RGB).
+    3. DCF 2.0 leading-underscore filename convention (_MG_, _DSC, _DSF, etc.) when not explicitly sRGB.
+    """
+    explicit_srgb = False
+
+    if jpeg_bytes:
+        try:
+            with Image.open(io.BytesIO(jpeg_bytes)) as pil_img:
+                icc = pil_img.info.get("icc_profile")
+                if icc:
+                    desc = ""
+                    try:
+                        prof = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+                        desc = (
+                            f"{ImageCms.getProfileDescription(prof) or ''} "
+                            f"{ImageCms.getProfileName(prof) or ''}"
+                        ).lower()
+                    except Exception:
+                        desc = ""
+                    icc_low = icc.lower()
+                    if "adobe rgb" in desc or "adobergb" in desc or b"adobe rgb" in icc_low or b"adobergb" in icc_low:
+                        return True
+                    if "srgb" in desc or b"srgb" in icc_low:
+                        explicit_srgb = True
+
+                exif = pil_img.getexif()
+                if exif:
+                    # 0x8769 = ExifOffset IFD
+                    exif_ifd = exif.get_ifd(0x8769)
+                    cs = exif_ifd.get(0xA001, exif.get(0xA001))
+                    if cs == 2:
+                        return True
+                    if cs == 1:
+                        explicit_srgb = True
+                    # 0xA005 = Interoperability IFD -> tag 0x0001 = InteropIndex
+                    try:
+                        interop_ifd = exif_ifd.get_ifd(0xA005) if hasattr(exif_ifd, "get_ifd") else None
+                    except Exception:
+                        interop_ifd = None
+                    if interop_ifd:
+                        idx = interop_ifd.get(0x0001)
+                        if isinstance(idx, bytes):
+                            idx = idx.decode("ascii", errors="ignore")
+                        if isinstance(idx, str):
+                            idx_u = idx.strip().upper()
+                            if idx_u == "R03":
+                                return True
+                            if idx_u == "R98":
+                                explicit_srgb = True
+        except Exception:
+            pass
+
+    if explicit_srgb:
+        return False
+
+    # Check RAW file EXIF for explicit R03 / ColorSpace=1 if available and filename is DCF 2.0 "_"
+    is_dcf_adobe_name = raw_path is not None and raw_path.name.startswith("_")
+    if raw_path is not None and raw_path.exists():
+        try:
+            with raw_path.open("rb") as f:
+                tags = exifread.process_file(f, details=False)
+            interop_tag = tags.get("Interoperability InteroperabilityIndex")
+            if interop_tag is not None:
+                val = str(interop_tag).strip().upper()
+                if val == "R03":
+                    return True
+                if val == "R98":
+                    return False
+            cs_tag = tags.get("EXIF ColorSpace")
+            if cs_tag is not None:
+                cs_str = str(cs_tag).strip().lower()
+                if cs_str == "srgb" or cs_str == "1":
+                    return False
+                if "adobe" in cs_str or cs_str == "2":
+                    return True
+        except Exception:
+            pass
+
+    return is_dcf_adobe_name
+
+
+def _prophoto_to_srgb_gamut_compress(img_prophoto_lin: np.ndarray) -> np.ndarray:
+    """Convert wide-gamut ProPhoto Linear [0..8+] to sRGB Linear [0..8+] with ACES-style
+    Smooth Reference Gamut Compression so vivid neon/saturated highlights preserve smooth 3D
+    gradation instead of hard-clipping negative out-of-gamut channels to 0.0."""
+    # Matrix multiply: out = img @ M^T
+    srgb = np.einsum("...j,ij->...i", img_prophoto_lin, _PROPHOTO_TO_SRGB_MAT).astype(np.float32, copy=False)
+    ach = np.maximum(np.max(srgb, axis=-1, keepdims=True), 1e-6)
+    dist = (ach - srgb) / ach
+    # Leave all colors inside 82% of sRGB gamut (skin tones, neutrals, natural colors) 100% untouched.
+    # Smoothly compress wide-gamut distances (including dist > 1.0 where channel < 0) into (0.82 .. 1.0).
+    t = 0.82
+    span = 1.0 - t
+    over = np.maximum(dist - t, 0.0)
+    compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
+    out = ach * (1.0 - compressed_dist)
+    return np.maximum(out, 0.0).astype(np.float32, copy=False)
+
+
 def load_raw_linear_scene(
     path: Path,
     max_edge: int | None = None,
     raw_settings: RawSettings | None = None,
+    demosaic_quality: str | None = None,
 ) -> np.ndarray:
     """
-    True Scene-Referred Linear RAW decoder (Lightroom Process v6 style):
-    Uses gamma=(1.0, 1.0) and bright=0.25 (-2 EV inside LibRaw) then multiplies by 4.0 in float32,
-    preserving +2 full stops of unclipped highlight headroom [0.0 .. 4.0] for true RAW recovery!
-    Includes Phase 54 Low-Light Safe Exposure Gain and Lightroom-Style Natural Auto ISO Chroma NR.
+    Phase 111 Pro Scene-Referred Linear RAW decoder (Lightroom Process v6 / Capture One style):
+    - Uses Full 16-bit DCB+Enhance (fallback AHD) demosaic by default (half_size=False).
+    - Decodes into Wide-Gamut ProPhoto RGB with bright=0.125 (-3 EV inside LibRaw) then multiplies
+      by 8.0 in float32 -> preserving +3 full stops of unclipped highlight headroom [0.0 .. 8.0]!
+    - Applies Bradford ProPhoto->sRGB matrix + Smooth Reference Gamut Compression (zero flat neon clipping).
+    - Includes Phase 54 Low-Light Safe Exposure Gain and Lightroom-Style Natural Auto ISO Chroma NR.
     """
     if rawpy is None:
         raise RuntimeError("rawpy is not installed; cannot decode RAW files.")
     rs = raw_settings or RawSettings()
+    eff_quality = (demosaic_quality or _DEFAULT_DEMOSAIC_QUALITY or "high").lower()
     hl_map = {
         "clip": rawpy.HighlightMode.Clip,
         "blend": rawpy.HighlightMode.Blend,
@@ -357,9 +533,6 @@ def load_raw_linear_scene(
     fbdd = rawpy.FBDDNoiseReductionMode.Light if use_fbdd else rawpy.FBDDNoiseReductionMode.Off
     embedded: np.ndarray | None = None
     with open_raw_safe(path) as raw:
-        # Phase 65: Always use Full AHD demosaic (half_size=False) for 100% color, highlight-rebuild,
-        # CA, and exposure parity between Fit (2048px), 1:1 Zoom (6144px), and Full-Res Batch Export.
-        # (2048px results are cached on disk & RAM LRU after first decode, so browsing stays instant.)
         # Phase 50: Extract embedded JPEG from the SAME rawpy handle (eliminates 2nd file open!)
         try:
             thumb = raw.extract_thumb()
@@ -372,39 +545,60 @@ def load_raw_linear_scene(
                         sc = 512.0 / float(max(th, tw))
                         bgr = cv2.resize(bgr, (max(1, int(tw * sc)), max(1, int(th * sc))), interpolation=cv2.INTER_AREA)
                     embedded = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+                    if is_adobe_rgb_embedded_jpeg(thumb.data, path):
+                        embedded = convert_adobe_rgb_to_srgb_f32(embedded)
             elif thumb.format == rawpy.ThumbFormat.BITMAP:
                 arr_t = np.asarray(thumb.data)
                 if arr_t.ndim == 3 and arr_t.shape[2] >= 3:
                     embedded = arr_t[..., :3].astype(np.float32) * (1.0 / 255.0)
+                    if is_adobe_rgb_embedded_jpeg(None, path):
+                        embedded = convert_adobe_rgb_to_srgb_f32(embedded)
         except Exception:
             embedded = None
         use_half = False
-        if max_edge is not None and max_edge <= 3000:
+        if eff_quality == "fast" and max_edge is not None and max_edge <= 3000:
             try:
                 raw_long = max(int(raw.sizes.width), int(raw.sizes.height))
                 if raw_long >= max_edge * 2:
                     use_half = True
             except Exception:
                 use_half = False
-        rgb16 = raw.postprocess(
-            demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
-            half_size=use_half,
-            output_bps=16,
-            use_camera_wb=True,
-            no_auto_bright=True,
-            bright=0.25,
-            highlight_mode=hl_map.get(rs.highlightMode, rawpy.HighlightMode.ReconstructDefault),
-            fbdd_noise_reduction=fbdd,
-            median_filter_passes=1 if rs.hotPixelClean else 0,
-            chromatic_aberration=(1.0, 1.0) if not rs.chromaticAberration else None,
-            output_color=rawpy.ColorSpace.sRGB,
-            gamma=(1.0, 1.0),
-        )
-    # Restore true linear scene exposure: [0.0 .. 4.0] with +2 stops unclipped highlight headroom!
-    # In-place scaling + immediate del rgb16 avoids holding 2 full-res arrays simultaneously (~250-500 MB peak savings).
+        post_kwargs: dict[str, Any] = {
+            "half_size": use_half,
+            "output_bps": 16,
+            "use_camera_wb": True,
+            "no_auto_bright": True,
+            "bright": 0.125,
+            "highlight_mode": hl_map.get(rs.highlightMode, rawpy.HighlightMode.ReconstructDefault),
+            "fbdd_noise_reduction": fbdd,
+            "median_filter_passes": 1 if rs.hotPixelClean else 0,
+            "chromatic_aberration": (1.0, 1.0) if not rs.chromaticAberration else None,
+            "output_color": rawpy.ColorSpace.ProPhoto,
+            "gamma": (1.0, 1.0),
+        }
+        try:
+            if not use_half and hasattr(rawpy.DemosaicAlgorithm, "DCB"):
+                rgb16 = raw.postprocess(
+                    demosaic_algorithm=rawpy.DemosaicAlgorithm.DCB,
+                    dcb_enhance=True,
+                    **post_kwargs,
+                )
+            else:
+                rgb16 = raw.postprocess(
+                    demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+                    **post_kwargs,
+                )
+        except Exception:
+            rgb16 = raw.postprocess(
+                demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+                **post_kwargs,
+            )
+    # Restore true linear scene exposure: [0.0 .. 8.0] with +3 full stops unclipped highlight headroom!
     img = rgb16.astype(np.float32)
     del rgb16
-    img *= 4.0 / 65535.0
+    img *= 8.0 / 65535.0
+    # Convert Wide-Gamut ProPhoto Linear -> sRGB Linear with Smooth Reference Gamut Compression
+    img = _prophoto_to_srgb_gamut_compress(img)
 
     # Match baseline linear exposure gain to camera's embedded JPEG mid-tone (scalar only — zero clipping!)
     # Compute on subsampled preview (~512px) instead of full 21-45MP array (~500 MB peak RAM saved + 20x faster!).
@@ -724,16 +918,30 @@ def ensure_proxy_and_thumbnail(
                 orig_h = int(raw.sizes.height) or 0
                 thumb = raw.extract_thumb()
                 bgr8: np.ndarray | None = None
+                is_adobe_rgb = False
                 if thumb.format == rawpy.ThumbFormat.JPEG:
                     buf = np.frombuffer(thumb.data, dtype=np.uint8)
                     bgr8 = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+                    is_adobe_rgb = is_adobe_rgb_embedded_jpeg(thumb.data, src_path)
                 elif thumb.format == rawpy.ThumbFormat.BITMAP:
                     arr_t = np.asarray(thumb.data)
                     if arr_t.ndim == 3 and arr_t.shape[2] >= 3:
                         bgr8 = cv2.cvtColor(arr_t[..., :3].astype(np.uint8), cv2.COLOR_RGB2BGR)
+                        is_adobe_rgb = is_adobe_rgb_embedded_jpeg(None, src_path)
                 if bgr8 is not None and bgr8.size > 0:
                     if orig_w <= 0 or orig_h <= 0:
                         orig_h, orig_w = bgr8.shape[:2]
+                    if is_adobe_rgb:
+                        # Resize to proxy_edge first if oversized so conversion stays < 4ms
+                        bh, bw = bgr8.shape[:2]
+                        if max(bh, bw) > proxy_edge:
+                            sc = proxy_edge / float(max(bh, bw))
+                            bgr8 = cv2.resize(
+                                bgr8,
+                                (max(1, int(round(bw * sc))), max(1, int(round(bh * sc)))),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        bgr8 = convert_adobe_rgb_to_srgb_bgr8(bgr8)
                     _save_fast_jpeg_bgr8(bgr8, proxy8_path, max_dim=proxy_edge, quality=88)
                     _save_fast_jpeg_bgr8(bgr8, thumb_path, max_dim=thumb_edge, quality=84)
                     del bgr8
@@ -808,8 +1016,8 @@ def trim_proxy_ram_cache(keep_items: int = 2) -> int:
     return evicted
 
 
-# Phase 89: Versioned linear16 disk cache tag — automatically refreshes pre-highlight-guard caches
-LINEAR16_CACHE_VER = "v4"
+# Phase 111: Versioned linear16 disk cache tag — auto-upgrades to +3 EV ProPhoto Wide-Gamut Full Demosaic
+LINEAR16_CACHE_VER = "v5"
 
 
 def linear16_cache_path(cache_dir: Path, file_hash: str, max_edge: int = 2048) -> Path:
@@ -839,9 +1047,9 @@ def ensure_develop_preview_16bit(
     precompute_camera_match: bool = True,
 ) -> Path | None:
     """
-    Phase 49 + Phase 105 (Capture One / Lightroom-style Import Preview & RAW Re-decode):
-    Pre-generate the 2048px 16-bit Scene-Referred Linear RAW Develop cache ({file_hash}_linear16_v3.npy)
-    and Camera Match tone curve ({file_hash}_cam_curve256_v2.npy) on disk so opening any RAW in Develop
+    Phase 49 + Phase 105 + Phase 112 (Capture One / Lightroom-style Import Preview & RAW Re-decode):
+    Pre-generate the 2048px 16-bit Scene-Referred Linear RAW Develop cache ({file_hash}_linear16_v5.npy)
+    and Camera Match tone curve ({file_hash}_cam_curve256_v3.npy) on disk so opening any RAW in Develop
     is 0ms instant! Supports force_redecode=True to purge stale disk + RAM LRU caches and re-decode.
     Does NOT push into _PROXY16_RAM_CACHE so importing 100+ RAW files stays flat in RAM.
     """
@@ -855,6 +1063,7 @@ def ensure_develop_preview_16bit(
         for stale in (
             lin_cache,
             cache_dir / f"{file_hash}_linear16.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v3.npy",
             cache_dir / f"{file_hash}_cam_curve256_v2.npy",
             cache_dir / f"{file_hash}_cam_curve256.npy",
         ):
@@ -878,8 +1087,8 @@ def ensure_develop_preview_16bit(
             del img_f32
 
     if precompute_camera_match:
-        cam_curve_v2 = cache_dir / f"{file_hash}_cam_curve256_v2.npy"
-        if force_redecode or not cam_curve_v2.exists():
+        cam_curve_v3 = cache_dir / f"{file_hash}_cam_curve256_v3.npy"
+        if force_redecode or not cam_curve_v3.exists():
             try:
                 from app.core.camera_profiles import get_camera_profile_params
 

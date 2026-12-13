@@ -146,6 +146,8 @@ const DEFAULT_EXPORT: ExportSettings = {
     sizePct: 5,
     opacity: 75,
     marginPct: 3,
+    offsetXPct: 0,
+    offsetYPct: 0,
     applyOnImmich: false,
     ...(saved.exportSettings?.watermark ?? {}),
   },

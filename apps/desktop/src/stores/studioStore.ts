@@ -82,6 +82,7 @@ export interface StudioSettingsState {
   defaultImportMode: "add" | "copy" | "move";
   defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
   autoBuildRaw16AfterImport: boolean;
+  rawDemosaicQuality: "high" | "fast";
   defaultRawHighlightMode: "blend" | "clip" | "rebuild";
   defaultRawAutoCa: boolean;
   defaultRawHotPixelClean: boolean;
@@ -107,6 +108,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettingsState = {
   defaultImportMode: "add",
   defaultOrganizeBy: "date_ymd",
   autoBuildRaw16AfterImport: true,
+  rawDemosaicQuality: "high",
   defaultRawHighlightMode: "blend",
   defaultRawAutoCa: true,
   defaultRawHotPixelClean: false,
@@ -162,6 +164,7 @@ interface StudioState {
   studioSettings: StudioSettingsState;
   editedThumbById: Record<string, string>;
   setEditedThumb: (vcId: string, dataUrl: string | null) => void;
+  queueEditedThumbRefresh: (vcIds: string[]) => void;
   copiedSettings: {
     sourceName: string;
     recipe: EditRecipe;
@@ -270,6 +273,9 @@ async function persistRecipesInBatches(entries: [string, EditRecipe][], batchSiz
   }
 }
 
+let _thumbRefreshBusy = false;
+const _thumbRefreshQueue: string[] = [];
+
 export const useStudioStore = create<StudioState>((set, get) => ({
   mode: _initSession.mode,
   backendStatus: "connecting",
@@ -319,6 +325,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
       return { editedThumbById: next };
     }),
+  queueEditedThumbRefresh: (vcIds) => {
+    const capped = vcIds.slice(0, 30);
+    for (const id of capped) {
+      if (id && !_thumbRefreshQueue.includes(id)) {
+        _thumbRefreshQueue.push(id);
+      }
+    }
+    if (_thumbRefreshBusy) return;
+    _thumbRefreshBusy = true;
+    void (async () => {
+      try {
+        while (_thumbRefreshQueue.length > 0) {
+          const id = _thumbRefreshQueue.shift()!;
+          const bust = Date.now();
+          const url = studioApi.exportPreviewUrl(id, 320, bust, true);
+          try {
+            const resp = await fetch(url);
+            if (resp.ok) {
+              // Persist completed on backend; point Grid/Filmstrip to cache-busted thumbUrl
+              get().setEditedThumb(id, studioApi.thumbUrl(id, bust));
+            }
+          } catch {
+            // ignore transient network errors
+          }
+          await new Promise((r) => window.setTimeout(r, 30));
+        }
+      } finally {
+        _thumbRefreshBusy = false;
+      }
+    })();
+  },
   copiedSettings: null,
   pendingRefPhotoId: null,
 
@@ -364,6 +401,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         .pushStep(activeId, updatedMap.get(activeId)!, deltaDeg > 0 ? "Rotate 90° CW" : "Rotate 90° CCW");
     }
     await Promise.all([...updatedMap.entries()].map(([id, rec]) => studioApi.updateRecipe(id, rec)));
+    get().queueEditedThumbRefresh([...updatedMap.keys()]);
   },
   resetItemsRecipe: async (ids) => {
     const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
@@ -389,6 +427,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       useHistoryStore.getState().pushStep(activeId, updatedMap.get(activeId)!, "Reset All Settings");
     }
     await Promise.all([...updatedMap.entries()].map(([id, rec]) => studioApi.updateRecipe(id, rec)));
+    get().queueEditedThumbRefresh([...updatedMap.keys()]);
   },
   setStudioSettings: (patch) =>
     set((state) => {
@@ -494,6 +533,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     await Promise.all(
       [...updatedMap.entries()].map(([id, rec]) => studioApi.updateRecipe(id, rec))
     );
+    get().queueEditedThumbRefresh([...updatedMap.keys()]);
     useToastStore.getState().pushToast({
       kind: "success",
       title: "Settings Pasted",
@@ -933,6 +973,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (targets.length === 0) return 0;
     const res = await studioApi.syncSettings(activeId, targets);
     await get().refreshCatalog();
+    get().queueEditedThumbRefresh(targets);
     return res.synced;
   },
 

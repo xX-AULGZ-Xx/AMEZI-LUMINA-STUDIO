@@ -1,33 +1,49 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   Film,
+  Flag,
   FolderOpen,
   Grid3X3,
+  Image as ImageIcon,
   ImagePlus,
   Layers,
   LayoutGrid,
   Maximize2,
   Minimize2,
   Move,
+  Palette,
   Printer,
   RefreshCw,
   RotateCcw,
   Save,
   Sparkles,
+  Star,
   Trash2,
+  X,
 } from "lucide-react";
 import { studioApi } from "../api/client";
 import { Filmstrip } from "../components/Filmstrip";
+import { FolderPickerModal } from "../components/FolderPickerModal";
 import { ResizeHandle } from "../components/ResizeHandle";
 import { useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore } from "../stores/studioStore";
 import { isNativeDesktop, pickNativeFolder } from "../utils/nativeBridge";
+import {
+  loadPrintSocialPrefs,
+  resetPrintSocialPrefs,
+  savePrintSocialPrefs,
+  type PhotoSourceFilter,
+  type PrintInspectorTab,
+} from "../utils/printSocialPrefs";
 
 type PrintMode = "contact_sheet" | "frame" | "collage" | "carousel";
 type FrameStyle =
@@ -432,43 +448,51 @@ function loadSavedPresets(): PrintPresetConfig[] {
 }
 
 export const PrintSocialView: React.FC = () => {
-  const { items, activeId, selectedIds, toggleSelectId } = useStudioStore();
+  const { items, activeId, selectedIds, toggleSelectId, editedThumbById } = useStudioStore();
   const { filmstripHeight, filmstripOpen, setFilmstripHeight, toggleFilmstrip } = useLayoutStore();
 
-  const [printMode, setPrintMode] = useState<PrintMode>("frame");
-  const [useAllPhotos, setUseAllPhotos] = useState(false);
+  const initPrefs = useMemo(() => loadPrintSocialPrefs(), []);
+
+  const [printMode, setPrintMode] = useState<PrintMode>(initPrefs.printMode);
+  const [inspectorTab, setInspectorTab] = useState<PrintInspectorTab>(initPrefs.inspectorTab);
+  const [photoSource, setPhotoSource] = useState<PhotoSourceFilter>(initPrefs.photoSource);
   const [customOrder, setCustomOrder] = useState<string[]>([]);
+  const [pinnedQueue, setPinnedQueue] = useState<string[] | null>(null);
+  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
+  const [copiedImage, setCopiedImage] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [redecodingRaw, setRedecodingRaw] = useState(false);
 
   // Contact Sheet state
-  const [paperSize, setPaperSize] = useState("a4_portrait");
-  const [dpi, setDpi] = useState(200);
-  const [rows, setRows] = useState(3);
-  const [cols, setCols] = useState(3);
-  const [marginPct, setMarginPct] = useState(5.0);
-  const [gutterPct, setGutterPct] = useState(2.5);
-  const [bgColor, setBgColor] = useState("#ffffff");
-  const [headerTitle, setHeaderTitle] = useState("AMEZI LUMINA STUDIO — CONTACT SHEET");
-  const [showFilename, setShowFilename] = useState(true);
-  const [showExif, setShowExif] = useState(true);
-  const [showPageNumber, setShowPageNumber] = useState(true);
-  const [fitMode, setFitMode] = useState<"contain" | "cover">("contain");
-  const [contactFormat, setContactFormat] = useState<"pdf" | "jpeg">("pdf");
+  const [paperSize, setPaperSize] = useState(initPrefs.paperSize);
+  const [dpi, setDpi] = useState(initPrefs.dpi);
+  const [rows, setRows] = useState(initPrefs.rows);
+  const [cols, setCols] = useState(initPrefs.cols);
+  const [marginPct, setMarginPct] = useState(initPrefs.marginPct);
+  const [gutterPct, setGutterPct] = useState(initPrefs.gutterPct);
+  const [bgColor, setBgColor] = useState(initPrefs.bgColor);
+  const [headerTitle, setHeaderTitle] = useState(initPrefs.headerTitle);
+  const [showFilename, setShowFilename] = useState(initPrefs.showFilename);
+  const [showExif, setShowExif] = useState(initPrefs.showExif);
+  const [showPageNumber, setShowPageNumber] = useState(initPrefs.showPageNumber);
+  const [fitMode, setFitMode] = useState<"contain" | "cover">(initPrefs.fitMode);
+  const [contactFormat, setContactFormat] = useState<"pdf" | "jpeg">(initPrefs.contactFormat);
 
   // Frame & Camera EXIF state
-  const [frameStyle, setFrameStyle] = useState<FrameStyle>("camera_exif");
-  const [borderScale, setBorderScale] = useState(1.0);
-  const [caption, setCaption] = useState("AMEZI LUMINA STUDIO");
-  const [aspectTarget, setAspectTarget] = useState<"original" | "4:5" | "1:1" | "9:16">("original");
-  const [frameFormat, setFrameFormat] = useState<"jpeg" | "png">("jpeg");
+  const [frameStyle, setFrameStyle] = useState<FrameStyle>(initPrefs.frameStyle);
+  const [borderScale, setBorderScale] = useState(initPrefs.borderScale);
+  const [caption, setCaption] = useState(initPrefs.caption);
+  const [aspectTarget, setAspectTarget] = useState<"original" | "4:5" | "1:1" | "9:16">(initPrefs.aspectTarget);
+  const [frameFormat, setFrameFormat] = useState<"jpeg" | "png">(initPrefs.frameFormat);
 
   // Social Collage & Story state
-  const [collageTemplate, setCollageTemplate] = useState<CollageTemplate>("four_cut_strip");
-  const [collageAspect, setCollageAspect] = useState<CollageAspect>("9:16");
-  const [collageFormat, setCollageFormat] = useState<"jpeg" | "png">("jpeg");
-  const [collageFitMode, setCollageFitMode] = useState<CollageFitMode>("cover_top");
-  const [collageBgMode, setCollageBgMode] = useState<CollageBgMode>("solid");
-  const [collageHeader, setCollageHeader] = useState("");
-  const [cellBorderPx, setCellBorderPx] = useState(0);
+  const [collageTemplate, setCollageTemplate] = useState<CollageTemplate>(initPrefs.collageTemplate);
+  const [collageAspect, setCollageAspect] = useState<CollageAspect>(initPrefs.collageAspect);
+  const [collageFormat, setCollageFormat] = useState<"jpeg" | "png">(initPrefs.collageFormat);
+  const [collageFitMode, setCollageFitMode] = useState<CollageFitMode>(initPrefs.collageFitMode);
+  const [collageBgMode, setCollageBgMode] = useState<CollageBgMode>(initPrefs.collageBgMode);
+  const [collageHeader, setCollageHeader] = useState(initPrefs.collageHeader);
+  const [cellBorderPx, setCellBorderPx] = useState(initPrefs.cellBorderPx);
   const [collageSlotOffsets, setCollageSlotOffsets] = useState<
     Record<string, { x: number; y: number; zoom: number }>
   >({});
@@ -564,34 +588,35 @@ export const PrintSocialView: React.FC = () => {
   );
 
   // Shared Pro Styling state
-  const [dropShadow, setDropShadow] = useState(true);
-  const [cornerRadius, setCornerRadius] = useState(8);
-  const [fontScale, setFontScale] = useState(1.0);
-  const [accentColor, setAccentColor] = useState("#e11d48");
-  const [exifLayout, setExifLayout] = useState<"split" | "center">("split");
-  const [showCamera, setShowCamera] = useState(true);
-  const [showLens, setShowLens] = useState(true);
-  const [showExposure, setShowExposure] = useState(true);
-  const [showDate, setShowDate] = useState(false);
-  const [customCamera, setCustomCamera] = useState("");
-  const [customLens, setCustomLens] = useState("");
-  const [customDate, setCustomDate] = useState("");
+  const [dropShadow, setDropShadow] = useState(initPrefs.dropShadow);
+  const [cornerRadius, setCornerRadius] = useState(initPrefs.cornerRadius);
+  const [fontScale, setFontScale] = useState(initPrefs.fontScale);
+  const [accentColor, setAccentColor] = useState(initPrefs.accentColor);
+  const [exifLayout, setExifLayout] = useState<"split" | "center">(initPrefs.exifLayout);
+  const [showCamera, setShowCamera] = useState(initPrefs.showCamera);
+  const [showLens, setShowLens] = useState(initPrefs.showLens);
+  const [showExposure, setShowExposure] = useState(initPrefs.showExposure);
+  const [showDate, setShowDate] = useState(initPrefs.showDate);
+  const [customCamera, setCustomCamera] = useState(initPrefs.customCamera);
+  const [customLens, setCustomLens] = useState(initPrefs.customLens);
+  const [customDate, setCustomDate] = useState(initPrefs.customDate);
   const [logoPath, setLogoPath] = useState<string | null>(null);
   const [logoName, setLogoName] = useState<string>("");
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   // IG Seamless Carousel state
-  const [slideCount, setSlideCount] = useState(3);
-  const [slideAspect, setSlideAspect] = useState<"4:5" | "1:1">("4:5");
-  const [carouselLayout, setCarouselLayout] = useState<"panoramic_split" | "multi_strip">("panoramic_split");
-  const [paddingPct, setPaddingPct] = useState(0);
-  const [carouselFormat, setCarouselFormat] = useState<"jpeg" | "png">("jpeg");
+  const [slideCount, setSlideCount] = useState(initPrefs.slideCount);
+  const [slideAspect, setSlideAspect] = useState<"4:5" | "1:1">(initPrefs.slideAspect);
+  const [carouselLayout, setCarouselLayout] = useState<"panoramic_split" | "multi_strip">(initPrefs.carouselLayout);
+  const [paddingPct, setPaddingPct] = useState(initPrefs.paddingPct);
+  const [carouselFormat, setCarouselFormat] = useState<"jpeg" | "png">(initPrefs.carouselFormat);
 
   // Preview Navigation & Zoom
   const [previewPage, setPreviewPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [previewSlide, setPreviewSlide] = useState(0); // 0 = full strip
   const [totalSlides, setTotalSlides] = useState(3);
+  const [previewItemIdx, setPreviewItemIdx] = useState(0);
   const [zoomActual, setZoomActual] = useState(false);
 
   // Saved Custom Print Presets
@@ -599,9 +624,10 @@ export const PrintSocialView: React.FC = () => {
   const [newPresetName, setNewPresetName] = useState("");
 
   // Output & Preview state
-  const [outputName, setOutputName] = useState("AMEZI_Print");
-  const [outputDir, setOutputDir] = useState("");
+  const [outputName, setOutputName] = useState(initPrefs.outputName);
+  const [outputDir, setOutputDir] = useState(initPrefs.outputDir);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const lastPreviewBlobRef = useRef<Blob | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewRev, setPreviewRev] = useState(0);
@@ -615,23 +641,8 @@ export const PrintSocialView: React.FC = () => {
 
   const prevUrlRef = useRef<string | null>(null);
 
-  const baseTargetIds = useMemo(() => {
-    if (items.length === 0) return [];
-    if (useAllPhotos) return items.map((it) => it.id);
-    if (selectedIds.length > 0) return selectedIds;
-    if (activeId) return [activeId];
-    return [items[0].id];
-  }, [items, activeId, selectedIds, useAllPhotos]);
-
-  // Apply custom photo queue order while dropping removed items and appending newly selected ones
-  const targetItemIds = useMemo(() => {
-    if (customOrder.length === 0) return baseTargetIds;
-    const baseSet = new Set(baseTargetIds);
-    const kept = customOrder.filter((id) => baseSet.has(id));
-    const keptSet = new Set(kept);
-    const appended = baseTargetIds.filter((id) => !keptSet.has(id));
-    return [...kept, ...appended];
-  }, [baseTargetIds, customOrder]);
+  const pickedCount = useMemo(() => items.filter((it) => it.pickFlag === "pick").length, [items]);
+  const ratedCount = useMemo(() => items.filter((it) => (it.rating ?? 0) >= 1).length, [items]);
 
   const itemMap = useMemo(() => {
     const m = new Map<string, (typeof items)[number]>();
@@ -639,18 +650,299 @@ export const PrintSocialView: React.FC = () => {
     return m;
   }, [items]);
 
+  const baseTargetIds = useMemo(() => {
+    if (items.length === 0) return [];
+    if (photoSource === "all") return items.map((it) => it.id);
+    if (photoSource === "picked") {
+      const picked = items.filter((it) => it.pickFlag === "pick").map((it) => it.id);
+      return picked.length > 0 ? picked : activeId ? [activeId] : [items[0].id];
+    }
+    if (photoSource === "rated") {
+      const rated = items.filter((it) => (it.rating ?? 0) >= 1).map((it) => it.id);
+      return rated.length > 0 ? rated : activeId ? [activeId] : [items[0].id];
+    }
+    if (selectedIds.length > 0) return selectedIds;
+    if (activeId) return [activeId];
+    return [items[0].id];
+  }, [items, activeId, selectedIds, photoSource]);
+
+  // Apply pinned drag-drop queue OR custom photo queue order
+  const targetItemIds = useMemo(() => {
+    if (pinnedQueue && pinnedQueue.length > 0) {
+      const valid = pinnedQueue.filter((id) => itemMap.has(id));
+      if (valid.length > 0) return valid;
+    }
+    if (customOrder.length === 0) return baseTargetIds;
+    const baseSet = new Set(baseTargetIds);
+    const kept = customOrder.filter((id) => baseSet.has(id));
+    const keptSet = new Set(kept);
+    const appended = baseTargetIds.filter((id) => !keptSet.has(id));
+    return [...kept, ...appended];
+  }, [baseTargetIds, customOrder, pinnedQueue, itemMap]);
+
+  // Auto-persist Print & Social settings across tab switches & restarts
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      savePrintSocialPrefs({
+        printMode,
+        inspectorTab,
+        photoSource,
+        paperSize,
+        dpi,
+        rows,
+        cols,
+        marginPct,
+        gutterPct,
+        bgColor,
+        headerTitle,
+        showFilename,
+        showExif,
+        showPageNumber,
+        fitMode,
+        contactFormat,
+        frameStyle,
+        borderScale,
+        caption,
+        aspectTarget,
+        frameFormat,
+        collageTemplate,
+        collageAspect,
+        collageFormat,
+        collageFitMode,
+        collageBgMode,
+        collageHeader,
+        cellBorderPx,
+        dropShadow,
+        cornerRadius,
+        fontScale,
+        accentColor,
+        exifLayout,
+        showCamera,
+        showLens,
+        showExposure,
+        showDate,
+        customCamera,
+        customLens,
+        customDate,
+        slideCount,
+        slideAspect,
+        carouselLayout,
+        paddingPct,
+        carouselFormat,
+        outputName,
+        outputDir,
+      });
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [
+    printMode,
+    inspectorTab,
+    photoSource,
+    paperSize,
+    dpi,
+    rows,
+    cols,
+    marginPct,
+    gutterPct,
+    bgColor,
+    headerTitle,
+    showFilename,
+    showExif,
+    showPageNumber,
+    fitMode,
+    contactFormat,
+    frameStyle,
+    borderScale,
+    caption,
+    aspectTarget,
+    frameFormat,
+    collageTemplate,
+    collageAspect,
+    collageFormat,
+    collageFitMode,
+    collageBgMode,
+    collageHeader,
+    cellBorderPx,
+    dropShadow,
+    cornerRadius,
+    fontScale,
+    accentColor,
+    exifLayout,
+    showCamera,
+    showLens,
+    showExposure,
+    showDate,
+    customCamera,
+    customLens,
+    customDate,
+    slideCount,
+    slideAspect,
+    carouselLayout,
+    paddingPct,
+    carouselFormat,
+    outputName,
+    outputDir,
+  ]);
+
   const moveQueueItem = (idx: number, delta: -1 | 1) => {
     const next = [...targetItemIds];
     const swap = idx + delta;
     if (swap < 0 || swap >= next.length) return;
     [next[idx], next[swap]] = [next[swap], next[idx]];
-    setCustomOrder(next);
+    if (pinnedQueue) setPinnedQueue(next);
+    else setCustomOrder(next);
+  };
+
+  const removeQueueItem = (idx: number) => {
+    if (targetItemIds.length <= 1) return;
+    const next = targetItemIds.filter((_, i) => i !== idx);
+    setPinnedQueue(next);
+  };
+
+  const assignPhotoToSlot = (slotIdx: number, photoId: string) => {
+    if (!itemMap.has(photoId)) return;
+    const base = targetItemIds.length > 0 ? [...targetItemIds] : [photoId];
+    const needed = Math.max(base.length, slotIdx + 1);
+    const next: string[] = [];
+    for (let i = 0; i < needed; i++) {
+      next.push(base[i % base.length]);
+    }
+    next[slotIdx] = photoId;
+    setPinnedQueue(next);
+    setActiveCollageSlot(slotIdx);
+  };
+
+  const swapCollageSlot = (slotIdx: number, delta: -1 | 1) => {
+    const targetIdx = slotIdx + delta;
+    if (targetIdx < 0 || targetIdx >= activeTemplateSlotCount || targetItemIds.length === 0) return;
+    const needed = Math.max(targetItemIds.length, activeTemplateSlotCount);
+    const next: string[] = [];
+    for (let i = 0; i < needed; i++) {
+      next.push(targetItemIds[i % targetItemIds.length]);
+    }
+    [next[slotIdx], next[targetIdx]] = [next[targetIdx], next[slotIdx]];
+    setPinnedQueue(next);
+    setActiveCollageSlot(targetIdx);
+  };
+
+  const handleCopyPreviewImage = useCallback(async () => {
+    const blob = lastPreviewBlobRef.current;
+    if (!blob) return;
+    try {
+      let pngBlob = blob;
+      if (blob.type !== "image/png") {
+        const bmp = await createImageBitmap(blob);
+        const canvas = document.createElement("canvas");
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        pngBlob = await new Promise<Blob>((resolve, reject) =>
+          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png")
+        );
+      }
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      setCopiedImage(true);
+      window.setTimeout(() => setCopiedImage(false), 1600);
+    } catch (err) {
+      setExportError(err instanceof Error ? `Clipboard copy failed: ${err.message}` : "Clipboard copy failed");
+    }
+  }, []);
+
+  // Ctrl+C shortcut copies current Print & Social rendered image when not typing in an input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.code === "KeyC" && !e.shiftKey && !e.altKey) {
+        const tag = (document.activeElement?.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select") return;
+        const sel = window.getSelection()?.toString();
+        if (sel) return;
+        e.preventDefault();
+        void handleCopyPreviewImage();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleCopyPreviewImage]);
+
+  const handleResetAllDefaults = () => {
+    const d = resetPrintSocialPrefs();
+    setPrintMode(d.printMode);
+    setPhotoSource(d.photoSource);
+    setPaperSize(d.paperSize);
+    setDpi(d.dpi);
+    setRows(d.rows);
+    setCols(d.cols);
+    setMarginPct(d.marginPct);
+    setGutterPct(d.gutterPct);
+    setBgColor(d.bgColor);
+    setHeaderTitle(d.headerTitle);
+    setShowFilename(d.showFilename);
+    setShowExif(d.showExif);
+    setShowPageNumber(d.showPageNumber);
+    setFitMode(d.fitMode);
+    setContactFormat(d.contactFormat);
+    setFrameStyle(d.frameStyle);
+    setBorderScale(d.borderScale);
+    setCaption(d.caption);
+    setAspectTarget(d.aspectTarget);
+    setFrameFormat(d.frameFormat);
+    setCollageTemplate(d.collageTemplate);
+    setCollageAspect(d.collageAspect);
+    setCollageFormat(d.collageFormat);
+    setCollageFitMode(d.collageFitMode);
+    setCollageBgMode(d.collageBgMode);
+    setCollageHeader(d.collageHeader);
+    setCellBorderPx(d.cellBorderPx);
+    setDropShadow(d.dropShadow);
+    setCornerRadius(d.cornerRadius);
+    setFontScale(d.fontScale);
+    setAccentColor(d.accentColor);
+    setExifLayout(d.exifLayout);
+    setShowCamera(d.showCamera);
+    setShowLens(d.showLens);
+    setShowExposure(d.showExposure);
+    setShowDate(d.showDate);
+    setCustomCamera(d.customCamera);
+    setCustomLens(d.customLens);
+    setCustomDate(d.customDate);
+    setSlideCount(d.slideCount);
+    setSlideAspect(d.slideAspect);
+    setCarouselLayout(d.carouselLayout);
+    setPaddingPct(d.paddingPct);
+    setCarouselFormat(d.carouselFormat);
+    setOutputName(d.outputName);
+    setOutputDir(d.outputDir);
+    setPinnedQueue(null);
+    setCustomOrder([]);
+    resetAllSlots();
   };
 
   useEffect(() => {
     setPreviewPage(1);
     setPreviewSlide(0);
   }, [printMode, rows, cols, slideCount]);
+
+  useEffect(() => {
+    if (previewItemIdx >= targetItemIds.length) {
+      setPreviewItemIdx(0);
+    }
+  }, [targetItemIds.length, previewItemIdx]);
+
+  // For single-photo preview modes (Frame & Panoramic Carousel), put the clicked queue photo first for preview only
+  const previewItemIds = useMemo(() => {
+    if (
+      targetItemIds.length <= 1 ||
+      previewItemIdx <= 0 ||
+      previewItemIdx >= targetItemIds.length ||
+      !(printMode === "frame" || (printMode === "carousel" && carouselLayout === "panoramic_split"))
+    ) {
+      return targetItemIds;
+    }
+    const chosen = targetItemIds[previewItemIdx];
+    return [chosen, ...targetItemIds.filter((_, i) => i !== previewItemIdx)];
+  }, [targetItemIds, previewItemIdx, printMode, carouselLayout]);
 
   // Preload developed slot images for zero-latency 60fps real-time pan/zoom in Collage mode
   useEffect(() => {
@@ -823,7 +1115,7 @@ export const PrintSocialView: React.FC = () => {
       setPreviewLoading(true);
       setPreviewError(null);
       studioApi
-        .renderPrintPreview(requestPayload, ctrl.signal)
+        .renderPrintPreview({ ...requestPayload, itemIds: previewItemIds }, ctrl.signal)
         .then(({ blob, totalPages: tp, totalSlides: ts, collageLayout: layout }) => {
           if (ctrl.signal.aborted) return;
           setTotalPages(tp);
@@ -831,6 +1123,7 @@ export const PrintSocialView: React.FC = () => {
           setCollageLayout(layout);
           if (!panDragRef.current.active) setLiveSlotIdx(null);
           if (previewPage > tp) setPreviewPage(tp);
+          lastPreviewBlobRef.current = blob;
           const url = URL.createObjectURL(blob);
           if (prevUrlRef.current) URL.revokeObjectURL(prevUrlRef.current);
           prevUrlRef.current = url;
@@ -849,7 +1142,7 @@ export const PrintSocialView: React.FC = () => {
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [requestPayload, previewRev, targetItemIds.length]);
+  }, [requestPayload, previewItemIds, previewRev, targetItemIds.length]);
 
   useEffect(() => {
     return () => {
@@ -979,10 +1272,59 @@ export const PrintSocialView: React.FC = () => {
     }
   };
 
+  const isRawFileName = (name?: string) =>
+    Boolean(name && /\.(cr2|cr3|nef|nrw|arw|srf|sr2|dng|raf|orf|rw2|pef|srw|3fr|iiq|erf|mef|mrw|raw)$/i.test(name));
+
+  const activeRawIds = useMemo(() => {
+    const scopeIds =
+      printMode === "frame"
+        ? previewItemIds.slice(0, 1)
+        : printMode === "collage"
+        ? targetItemIds.slice(0, activeTemplateSlotCount)
+        : targetItemIds.slice(0, 12);
+    return scopeIds.filter((id) => {
+      const it = itemMap.get(id);
+      return isRawFileName(it?.fileName);
+    });
+  }, [printMode, previewItemIds, targetItemIds, activeTemplateSlotCount, itemMap]);
+
+  const handleRedecodePrintRaw = async () => {
+    if (redecodingRaw || activeRawIds.length === 0) return;
+    setRedecodingRaw(true);
+    setPreviewError(null);
+    try {
+      for (const id of activeRawIds) {
+        const it = itemMap.get(id);
+        if (!it || !isRawFileName(it.fileName)) continue;
+        await studioApi.redecodeRaw(
+          id,
+          it.recipe.raw ?? {
+            profile: "camera_match",
+            profileAmount: 1.0,
+            wbPreset: "as_shot",
+            highlightMode: "blend",
+            chromaticAberration: true,
+            hotPixelClean: true,
+          }
+        );
+      }
+      setPreviewRev((r) => r + 1);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRedecodingRaw(false);
+    }
+  };
+
   const handleBrowseFolder = async () => {
-    if (!isNativeDesktop()) return;
-    const picked = await pickNativeFolder(outputDir || undefined, "Select Print & Social Output Folder");
-    if (picked) setOutputDir(picked);
+    if (isNativeDesktop()) {
+      const picked = await pickNativeFolder(outputDir || undefined, "Select Print & Social Output Folder");
+      if (picked) {
+        setOutputDir(picked);
+        return;
+      }
+    }
+    setFolderPickerOpen(true);
   };
 
   const handleUploadLogo = async (file: File | null) => {
@@ -1061,6 +1403,36 @@ export const PrintSocialView: React.FC = () => {
             </button>
 
             <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
+              {/* Photo-by-Photo Preview Navigation (Frames & Panoramic Carousel when multiple photos queued) */}
+              {(printMode === "frame" || (printMode === "carousel" && carouselLayout === "panoramic_split")) &&
+                targetItemIds.length > 1 && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, fontVariantNumeric: "tabular-nums" }}>
+                    <button
+                      className="btn"
+                      style={{ padding: "3px 6px" }}
+                      onClick={() =>
+                        setPreviewItemIdx((i) => (i <= 0 ? targetItemIds.length - 1 : i - 1))
+                      }
+                      title="Previous Photo"
+                    >
+                      <ChevronLeft size={12} />
+                    </button>
+                    <span style={{ fontSize: 11, color: "var(--text-1)" }}>
+                      Photo {Math.min(previewItemIdx + 1, targetItemIds.length)}/{targetItemIds.length}
+                    </span>
+                    <button
+                      className="btn"
+                      style={{ padding: "3px 6px" }}
+                      onClick={() =>
+                        setPreviewItemIdx((i) => (i >= targetItemIds.length - 1 ? 0 : i + 1))
+                      }
+                      title="Next Photo"
+                    >
+                      <ChevronRight size={12} />
+                    </button>
+                  </div>
+                )}
+
               {/* Multi-Page Navigation (Contact Sheet) */}
               {printMode === "contact_sheet" && totalPages > 1 && (
                 <div style={{ display: "flex", alignItems: "center", gap: 4, fontVariantNumeric: "tabular-nums" }}>
@@ -1121,17 +1493,34 @@ export const PrintSocialView: React.FC = () => {
               )}
 
               <button
-                className={`btn ${!useAllPhotos ? "btn-primary" : ""}`}
+                className={`btn ${photoSource === "selected" ? "btn-primary" : ""}`}
                 style={{ fontSize: 11, padding: "4px 8px" }}
-                onClick={() => setUseAllPhotos(false)}
+                onClick={() => {
+                  setPhotoSource("selected");
+                  setPinnedQueue(null);
+                }}
                 title="Use currently selected filmstrip photos"
               >
                 Selected ({selectedIds.length || (activeId ? 1 : 0)})
               </button>
               <button
-                className={`btn ${useAllPhotos ? "btn-primary" : ""}`}
+                className={`btn ${photoSource === "picked" ? "btn-primary" : ""}`}
                 style={{ fontSize: 11, padding: "4px 8px" }}
-                onClick={() => setUseAllPhotos(true)}
+                onClick={() => {
+                  setPhotoSource("picked");
+                  setPinnedQueue(null);
+                }}
+                title="Use all Picked (P) photos"
+              >
+                <Flag size={11} /> Picked ({pickedCount})
+              </button>
+              <button
+                className={`btn ${photoSource === "all" ? "btn-primary" : ""}`}
+                style={{ fontSize: 11, padding: "4px 8px" }}
+                onClick={() => {
+                  setPhotoSource("all");
+                  setPinnedQueue(null);
+                }}
                 title="Include all photos in the active catalog"
               >
                 All ({items.length})
@@ -1144,6 +1533,18 @@ export const PrintSocialView: React.FC = () => {
               >
                 {zoomActual ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
               </button>
+              {activeRawIds.length > 0 && (
+                <button
+                  className="btn"
+                  style={{ fontSize: 11, padding: "4px 8px" }}
+                  disabled={redecodingRaw}
+                  onClick={() => void handleRedecodePrintRaw()}
+                  title={`Re-decode ${activeRawIds.length} 16-bit RAW photo${activeRawIds.length > 1 ? "s" : ""} for Print & Social`}
+                >
+                  <RefreshCw size={12} className={redecodingRaw ? "spin" : ""} />
+                  {redecodingRaw ? "Re-decoding..." : "Re-decode RAW"}
+                </button>
+              )}
               <button
                 className="btn"
                 style={{ fontSize: 11, padding: "4px 7px" }}
@@ -1280,9 +1681,27 @@ export const PrintSocialView: React.FC = () => {
                           };
                         }
 
+                        const isDragTarget = dragOverSlot === slot.index;
                         return (
                           <div
                             key={slot.index}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = "copy";
+                              if (dragOverSlot !== slot.index) setDragOverSlot(slot.index);
+                            }}
+                            onDragLeave={() =>
+                              setDragOverSlot((cur) => (cur === slot.index ? null : cur))
+                            }
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDragOverSlot(null);
+                              const droppedId = e.dataTransfer.getData("text/amezi-photo-id");
+                              if (droppedId) {
+                                assignPhotoToSlot(slot.index, droppedId);
+                              }
+                            }}
                             onMouseEnter={() => setHoveredCollageSlot(slot.index)}
                             onMouseLeave={() =>
                               setHoveredCollageSlot((cur) => (cur === slot.index ? null : cur))
@@ -1370,13 +1789,35 @@ export const PrintSocialView: React.FC = () => {
                                     ? bgColor
                                     : "#141518"
                                   : "transparent",
-                              boxShadow: isActive
+                              boxShadow: isDragTarget
+                                ? "inset 0 0 0 3px #38bdf8, 0 0 18px rgba(56, 189, 248, 0.55)"
+                                : isActive
                                 ? "inset 0 0 0 2px rgba(56, 189, 248, 0.92)"
                                 : isHovered
                                 ? "inset 0 0 0 1.5px rgba(255, 255, 255, 0.65)"
                                 : "none",
                             }}
                           >
+                            {isDragTarget && (
+                              <div
+                                style={{
+                                  position: "absolute",
+                                  inset: 0,
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  background: "rgba(14, 165, 233, 0.28)",
+                                  color: "#ffffff",
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                  pointerEvents: "none",
+                                  zIndex: 4,
+                                  textShadow: "0 1px 4px rgba(0,0,0,0.8)",
+                                }}
+                              >
+                                Drop into Slot #{slot.index + 1}
+                              </div>
+                            )}
                             {liveImgStyle && slotItemId && (
                               <img
                                 src={studioApi.exportPreviewUrl(slotItemId, 1024)}
@@ -1438,9 +1879,8 @@ export const PrintSocialView: React.FC = () => {
               >
                 <Move size={11} color="var(--accent)" />
                 <span>
-                  Drag slot to pan · Scroll to zoom · <strong>Slot #{activeCollageSlot + 1}</strong> (X{" "}
-                  {Math.round(activeSlotOffset.x * 100)}% · Y {Math.round(activeSlotOffset.y * 100)}% ·{" "}
-                  {activeSlotOffset.zoom.toFixed(2)}×)
+                  Drag photo from Filmstrip onto slot · Drag slot to pan · Scroll to zoom ·{" "}
+                  <strong>Slot #{activeCollageSlot + 1}</strong> ({activeSlotOffset.zoom.toFixed(2)}×)
                 </span>
               </div>
             )}
@@ -1466,929 +1906,851 @@ export const PrintSocialView: React.FC = () => {
           </div>
         </div>
 
-        {/* Right Controls Sidebar */}
-        <aside className="sidebar-right" style={{ width: 340, display: "flex", flexDirection: "column" }}>
-          <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 12 }}>
-            {/* Quick Templates & Saved Presets */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, borderBottom: "1px solid var(--border)", paddingBottom: 10 }}>
-              <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase", display: "flex", alignItems: "center", gap: 5 }}>
-                <Sparkles size={11} color="var(--accent)" /> Quick Templates &amp; Presets
-              </div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
-                {BUILTIN_PRINT_PRESETS.map((p) => (
+        {/* Right Controls Sidebar — 3-Zone Sticky Inspector (Sub-Tabs | Scrollable Body | Copy & Export Footer) */}
+        <aside className="sidebar-right" style={{ width: 356, display: "flex", flexDirection: "column" }}>
+          {/* Sticky Inspector Sub-Tabs (Zero-Scroll Navigation) */}
+          <div style={{ padding: "10px 12px 8px", borderBottom: "1px solid var(--border)", background: "var(--bg-1)", flexShrink: 0 }}>
+            <div className="tether-segmented">
+              {(
+                [
+                  ["layout", "Layout", <LayoutGrid key="l" size={12} />],
+                  ["style", "Style", <Palette key="s" size={12} />],
+                  ["photos", `Photos (${targetItemIds.length})`, <ImageIcon key="p" size={12} />],
+                  ["output", "Output", <Download key="o" size={12} />],
+                ] as Array<[PrintInspectorTab, string, React.ReactNode]>
+              ).map(([tabId, label, icon]) => {
+                const active = inspectorTab === tabId;
+                return (
                   <button
-                    key={p.id}
-                    className="btn"
-                    style={{ fontSize: 10.5, padding: "5px 7px", justifyContent: "flex-start" }}
-                    onClick={() => applyPreset(p)}
+                    key={tabId}
+                    type="button"
+                    onClick={() => setInspectorTab(tabId)}
+                    style={{
+                      flex: 1,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 4,
+                      height: 28,
+                      padding: "0 4px",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      borderRadius: 6,
+                      cursor: "pointer",
+                      border: active ? "1px solid rgba(56,189,248,0.45)" : "1px solid transparent",
+                      background: active ? "rgba(56,189,248,0.16)" : "transparent",
+                      color: active ? "#f0f9ff" : "var(--text-2)",
+                      whiteSpace: "nowrap",
+                    }}
                   >
-                    {p.name}
+                    {icon}
+                    <span>{label}</span>
                   </button>
-                ))}
-              </div>
-              {userPresets.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 2 }}>
-                  {userPresets.map((p) => (
-                    <div key={p.id} style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Scrollable Active Sub-Tab Body */}
+          <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 12 }}>
+            {/* SUB-TAB 1: LAYOUT */}
+            {inspectorTab === "layout" && (
+              <>
+                {/* 1-Click Quick Templates */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, borderBottom: "1px solid var(--border)", paddingBottom: 10 }}>
+                  <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase", display: "flex", alignItems: "center", gap: 5 }}>
+                    <Sparkles size={11} color="var(--accent)" /> Quick Start Presets
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
+                    {BUILTIN_PRINT_PRESETS.map((p) => (
                       <button
+                        key={p.id}
                         className="btn"
-                        style={{ flex: 1, fontSize: 10.5, padding: "4px 8px", justifyContent: "flex-start" }}
+                        style={{ fontSize: 10.5, padding: "5px 7px", justifyContent: "flex-start" }}
                         onClick={() => applyPreset(p)}
                       >
                         {p.name}
                       </button>
-                      <button
-                        className="btn"
-                        style={{ padding: "4px 6px", color: "#f87171" }}
-                        onClick={() => handleDeletePreset(p.id)}
-                        title="Delete saved preset"
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <div style={{ display: "flex", gap: 5, marginTop: 2 }}>
-                <input
-                  className="input"
-                  style={{ flex: 1, fontSize: 11, padding: "4px 7px" }}
-                  value={newPresetName}
-                  onChange={(e) => setNewPresetName(e.target.value)}
-                  placeholder="Save current layout as preset..."
-                />
-                <button
-                  className="btn"
-                  style={{ padding: "4px 8px", fontSize: 11 }}
-                  disabled={!newPresetName.trim()}
-                  onClick={handleSavePreset}
-                  title="Save Print Preset"
-                >
-                  <Save size={12} />
-                </button>
-              </div>
-            </div>
-
-            {/* MODE 1: FRAMES & CAMERA EXIF */}
-            {printMode === "frame" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--accent)", textTransform: "uppercase" }}>
-                  Frames &amp; Camera EXIF Studio
-                </div>
-
-                <div>
-                  <div style={{ fontSize: 11.5, marginBottom: 5 }}>Frame Style ({FRAME_STYLE_CARDS.length} Styles)</div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                    {FRAME_STYLE_CARDS.map((card) => {
-                      const active = frameStyle === card.id;
-                      return (
-                        <button
-                          key={card.id}
-                          type="button"
-                          onClick={() => setFrameStyle(card.id)}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 7,
-                            padding: "5px 7px",
-                            borderRadius: 6,
-                            background: active ? "rgba(56, 189, 248, 0.14)" : "var(--bg-0)",
-                            border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
-                            color: "var(--text-0)",
-                            cursor: "pointer",
-                            textAlign: "left",
-                          }}
-                        >
-                          <span
-                            style={{
-                              position: "relative",
-                              width: 24,
-                              height: 28,
-                              borderRadius: 2,
-                              background: card.outerBg,
-                              border: "1px solid rgba(255,255,255,0.16)",
-                              flexShrink: 0,
-                              overflow: "hidden",
-                            }}
-                          >
-                            <span style={{ position: "absolute", ...card.innerStyle }} />
-                          </span>
-                          <span style={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
-                            <span style={{ fontSize: 11, fontWeight: 600, lineHeight: 1.2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {card.label}
-                            </span>
-                            <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>{card.tag}</span>
-                          </span>
-                        </button>
-                      );
-                    })}
+                    ))}
                   </div>
                 </div>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Social Aspect Pad
-                  <select className="select" value={aspectTarget} onChange={(e) => setAspectTarget(e.target.value as typeof aspectTarget)}>
-                    <option value="original">Original Photo Aspect</option>
-                    <option value="4:5">Instagram Portrait (4:5)</option>
-                    <option value="1:1">Instagram Square (1:1)</option>
-                    <option value="9:16">Instagram Story / Reels (9:16)</option>
-                  </select>
-                </label>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                  Border Thickness ({Math.round(borderScale * 100)}%)
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={1.6}
-                    step={0.05}
-                    value={borderScale}
-                    onChange={(e) => setBorderScale(Number(e.target.value))}
-                  />
-                </label>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Caption / Subtitle
-                  <input
-                    className="input"
-                    value={caption}
-                    onChange={(e) => setCaption(e.target.value)}
-                    placeholder="Optional caption or camera label..."
-                  />
-                </label>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showExif} onChange={(e) => setShowExif(e.target.checked)} />
-                  Stamp Camera &amp; Exposure EXIF (Lens · mm · f/ · Shutter · ISO)
-                </label>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Output Format
-                  <select className="select" value={frameFormat} onChange={(e) => setFrameFormat(e.target.value as "jpeg" | "png")}>
-                    <option value="jpeg">High-Res JPEG (Q94)</option>
-                    <option value="png">Lossless PNG</option>
-                  </select>
-                </label>
-              </div>
-            )}
-
-            {/* MODE 2: SOCIAL COLLAGE & STORY STUDIO */}
-            {printMode === "collage" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--accent)", textTransform: "uppercase" }}>
-                  Social Collage &amp; Story Studio
-                </div>
-
-                <div>
-                  <div style={{ fontSize: 11.5, marginBottom: 5 }}>
-                    Collage Template ({COLLAGE_TEMPLATE_CARDS.length} Layouts)
-                  </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                    {COLLAGE_TEMPLATE_CARDS.map((card) => {
-                      const active = collageTemplate === card.id;
-                      return (
-                        <button
-                          key={card.id}
-                          type="button"
-                          onClick={() => setCollageTemplate(card.id)}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 7,
-                            padding: "5px 7px",
-                            borderRadius: 6,
-                            background: active ? "rgba(56, 189, 248, 0.14)" : "var(--bg-0)",
-                            border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
-                            color: "var(--text-0)",
-                            cursor: "pointer",
-                            textAlign: "left",
-                          }}
-                        >
-                          <span
-                            style={{
-                              position: "relative",
-                              width: 24,
-                              height: 28,
-                              borderRadius: 2,
-                              background: "#1c1f26",
-                              border: "1px solid rgba(255,255,255,0.16)",
-                              flexShrink: 0,
-                              overflow: "hidden",
-                            }}
-                          >
-                            {card.rects.map(([rx, ry, rw, rh], ri) => (
+                {/* MODE 1: FRAMES LAYOUT */}
+                {printMode === "frame" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
+                        Frame Style ({FRAME_STYLE_CARDS.length} Styles)
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                        {FRAME_STYLE_CARDS.map((card) => {
+                          const active = frameStyle === card.id;
+                          return (
+                            <button
+                              key={card.id}
+                              type="button"
+                              onClick={() => setFrameStyle(card.id)}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 7,
+                                padding: "5px 7px",
+                                borderRadius: 6,
+                                background: active ? "rgba(56, 189, 248, 0.14)" : "var(--bg-0)",
+                                border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                                color: "var(--text-0)",
+                                cursor: "pointer",
+                                textAlign: "left",
+                              }}
+                            >
                               <span
-                                key={ri}
                                 style={{
-                                  position: "absolute",
-                                  left: `${rx}%`,
-                                  top: `${ry}%`,
-                                  width: `${rw}%`,
-                                  height: `${rh}%`,
-                                  background:
-                                    card.id === "editorial_overlap" && ri === 0
-                                      ? "rgba(148, 163, 184, 0.35)"
-                                      : active
-                                      ? "#38bdf8"
-                                      : "#94a3b8",
-                                  borderRadius: 1,
-                                  border:
-                                    card.id === "editorial_overlap" && ri > 0
-                                      ? "1px solid #ffffff"
-                                      : undefined,
+                                  position: "relative",
+                                  width: 24,
+                                  height: 28,
+                                  borderRadius: 2,
+                                  background: card.outerBg,
+                                  border: "1px solid rgba(255,255,255,0.16)",
+                                  flexShrink: 0,
+                                  overflow: "hidden",
                                 }}
-                              />
-                            ))}
-                          </span>
-                          <span style={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
-                            <span style={{ fontSize: 11, fontWeight: 600, lineHeight: 1.2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {card.label}
-                            </span>
-                            <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>{card.tag}</span>
-                          </span>
-                        </button>
-                      );
-                    })}
+                              >
+                                <span style={{ position: "absolute", ...card.innerStyle }} />
+                              </span>
+                              <span style={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
+                                <span style={{ fontSize: 11, fontWeight: 600, lineHeight: 1.2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {card.label}
+                                </span>
+                                <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>{card.tag}</span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                      Social Aspect Pad
+                      <select className="select" value={aspectTarget} onChange={(e) => setAspectTarget(e.target.value as typeof aspectTarget)}>
+                        <option value="original">Original Photo Aspect</option>
+                        <option value="4:5">Instagram Portrait (4:5)</option>
+                        <option value="1:1">Instagram Square (1:1)</option>
+                        <option value="9:16">Instagram Story / Reels (9:16)</option>
+                      </select>
+                    </label>
+
+                    <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                      Border Thickness ({Math.round(borderScale * 100)}%)
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={1.6}
+                        step={0.05}
+                        value={borderScale}
+                        onChange={(e) => setBorderScale(Number(e.target.value))}
+                      />
+                    </label>
                   </div>
-                </div>
+                )}
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Canvas Ratio
-                    <select
-                      className="select"
-                      value={collageAspect}
-                      onChange={(e) => setCollageAspect(e.target.value as CollageAspect)}
-                    >
-                      <option value="9:16">9:16 IG Story / Reels</option>
-                      <option value="4:5">4:5 IG Portrait Feed</option>
-                      <option value="1:1">1:1 Square Feed</option>
-                      <option value="16:9">16:9 Widescreen</option>
-                      <option value="4:6">4:6 (4×6&quot; Print Strip)</option>
-                      <option value="6:4">6:4 (6×4&quot; Postcard)</option>
-                    </select>
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Photo Framing
-                    <select
-                      className="select"
-                      value={collageFitMode}
-                      onChange={(e) => setCollageFitMode(e.target.value as CollageFitMode)}
-                    >
-                      <option value="cover_top">Fill · Top-Safe (Faces)</option>
-                      <option value="cover_center">Fill · Center Crop</option>
-                      <option value="contain">Fit Whole Photo</option>
-                    </select>
-                  </label>
-                </div>
+                {/* MODE 2: COLLAGE LAYOUT */}
+                {printMode === "collage" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, marginBottom: 6 }}>
+                        Collage Template ({COLLAGE_TEMPLATE_CARDS.length} Layouts)
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                        {COLLAGE_TEMPLATE_CARDS.map((card) => {
+                          const active = collageTemplate === card.id;
+                          return (
+                            <button
+                              key={card.id}
+                              type="button"
+                              onClick={() => setCollageTemplate(card.id)}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 7,
+                                padding: "5px 7px",
+                                borderRadius: 6,
+                                background: active ? "rgba(56, 189, 248, 0.14)" : "var(--bg-0)",
+                                border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                                color: "var(--text-0)",
+                                cursor: "pointer",
+                                textAlign: "left",
+                              }}
+                            >
+                              <span
+                                style={{
+                                  position: "relative",
+                                  width: 24,
+                                  height: 28,
+                                  borderRadius: 2,
+                                  background: "#1c1f26",
+                                  border: "1px solid rgba(255,255,255,0.16)",
+                                  flexShrink: 0,
+                                  overflow: "hidden",
+                                }}
+                              >
+                                {card.rects.map(([rx, ry, rw, rh], ri) => (
+                                  <span
+                                    key={ri}
+                                    style={{
+                                      position: "absolute",
+                                      left: `${rx}%`,
+                                      top: `${ry}%`,
+                                      width: `${rw}%`,
+                                      height: `${rh}%`,
+                                      background:
+                                        card.id === "editorial_overlap" && ri === 0
+                                          ? "rgba(148, 163, 184, 0.35)"
+                                          : active
+                                          ? "#38bdf8"
+                                          : "#94a3b8",
+                                      borderRadius: 1,
+                                      border:
+                                        card.id === "editorial_overlap" && ri > 0
+                                          ? "1px solid #ffffff"
+                                          : undefined,
+                                    }}
+                                  />
+                                ))}
+                              </span>
+                              <span style={{ minWidth: 0, display: "flex", flexDirection: "column" }}>
+                                <span style={{ fontSize: 11, fontWeight: 600, lineHeight: 1.2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  {card.label}
+                                </span>
+                                <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>{card.tag}</span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
 
-                {/* Per-Slot Photo Position (Pan X/Y) & Zoom */}
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 7,
-                    padding: "8px 9px",
-                    borderRadius: 7,
-                    background: "var(--bg-0)",
-                    border: "1px solid var(--border)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <span
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                        Canvas Ratio
+                        <select
+                          className="select"
+                          value={collageAspect}
+                          onChange={(e) => setCollageAspect(e.target.value as CollageAspect)}
+                        >
+                          <option value="9:16">9:16 IG Story / Reels</option>
+                          <option value="4:5">4:5 IG Portrait Feed</option>
+                          <option value="1:1">1:1 Square Feed</option>
+                          <option value="16:9">16:9 Widescreen</option>
+                          <option value="4:6">4:6 (4×6&quot; Print Strip)</option>
+                          <option value="6:4">6:4 (6×4&quot; Postcard)</option>
+                        </select>
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                        Photo Framing
+                        <select
+                          className="select"
+                          value={collageFitMode}
+                          onChange={(e) => setCollageFitMode(e.target.value as CollageFitMode)}
+                        >
+                          <option value="cover_top">Fill · Top-Safe (Faces)</option>
+                          <option value="cover_center">Fill · Center Crop</option>
+                          <option value="contain">Fit Whole Photo</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    {/* Per-Slot Photo Position (Pan X/Y), Zoom & 1-Click Swap */}
+                    <div
                       style={{
                         display: "flex",
-                        alignItems: "center",
-                        gap: 5,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        color: "var(--text-1)",
+                        flexDirection: "column",
+                        gap: 7,
+                        padding: "8px 9px",
+                        borderRadius: 7,
+                        background: "var(--bg-0)",
+                        border: "1px solid var(--border)",
                       }}
                     >
-                      <Move size={11} color="var(--accent)" /> Slot Position &amp; Zoom
-                    </span>
-                    <div style={{ display: "flex", gap: 4 }}>
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ fontSize: 10, padding: "2px 6px" }}
-                        onClick={resetActiveSlot}
-                        disabled={
-                          Math.abs(activeSlotOffset.x) < 0.001 &&
-                          Math.abs(activeSlotOffset.y) < 0.001 &&
-                          Math.abs(activeSlotOffset.zoom - 1) < 0.001
-                        }
-                        title="Reset active slot position & zoom"
-                      >
-                        <RotateCcw size={9} /> Slot #{activeCollageSlot + 1}
-                      </button>
-                      {hasAnySlotOffset && (
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ fontSize: 10, padding: "2px 6px" }}
-                          onClick={resetAllSlots}
-                          title="Reset all slots"
-                        >
-                          All
-                        </button>
-                      )}
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 700, color: "var(--text-1)" }}>
+                          <Move size={11} color="var(--accent)" /> Slot #{activeCollageSlot + 1} Position &amp; Swap
+                        </span>
+                        <div style={{ display: "flex", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: 10, padding: "2px 6px" }}
+                            disabled={activeCollageSlot <= 0}
+                            onClick={() => swapCollageSlot(activeCollageSlot, -1)}
+                            title="Swap with previous slot"
+                          >
+                            <ArrowLeftRight size={9} /> Prev
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: 10, padding: "2px 6px" }}
+                            disabled={activeCollageSlot >= activeTemplateSlotCount - 1}
+                            onClick={() => swapCollageSlot(activeCollageSlot, 1)}
+                            title="Swap with next slot"
+                          >
+                            Next
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ fontSize: 10, padding: "2px 6px" }}
+                            onClick={resetActiveSlot}
+                            disabled={
+                              Math.abs(activeSlotOffset.x) < 0.001 &&
+                              Math.abs(activeSlotOffset.y) < 0.001 &&
+                              Math.abs(activeSlotOffset.zoom - 1) < 0.001
+                            }
+                            title="Reset active slot position & zoom"
+                          >
+                            <RotateCcw size={9} />
+                          </button>
+                          {hasAnySlotOffset && (
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ fontSize: 10, padding: "2px 6px" }}
+                              onClick={resetAllSlots}
+                              title="Reset all slots"
+                            >
+                              All
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                        {Array.from({ length: activeTemplateSlotCount }, (_, idx) => {
+                          const active = activeCollageSlot === idx;
+                          const off = getSlotOffset(idx);
+                          const modified =
+                            Math.abs(off.x) > 0.001 || Math.abs(off.y) > 0.001 || Math.abs(off.zoom - 1) > 0.001;
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setActiveCollageSlot(idx)}
+                              style={{
+                                position: "relative",
+                                minWidth: 32,
+                                padding: "3px 7px",
+                                borderRadius: 5,
+                                fontSize: 11,
+                                fontWeight: active ? 700 : 500,
+                                fontVariantNumeric: "tabular-nums",
+                                cursor: "pointer",
+                                background: active ? "rgba(56, 189, 248, 0.18)" : "var(--bg-1)",
+                                border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
+                                color: active ? "var(--accent)" : "var(--text-1)",
+                              }}
+                            >
+                              #{idx + 1}
+                              {modified && (
+                                <span
+                                  style={{
+                                    position: "absolute",
+                                    top: 2,
+                                    right: 2,
+                                    width: 4,
+                                    height: 4,
+                                    borderRadius: "50%",
+                                    background: "var(--accent)",
+                                  }}
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11 }}>
+                          <span>Pan X ({Math.round(activeSlotOffset.x * 100)}%)</span>
+                          <input
+                            type="range"
+                            min={-1}
+                            max={1}
+                            step={0.01}
+                            value={activeSlotOffset.x}
+                            onPointerDown={() => setLiveSlotIdx(activeCollageSlot)}
+                            onChange={(e) => {
+                              setLiveSlotIdx(activeCollageSlot);
+                              updateSlotOffset(activeCollageSlot, { x: Number(e.target.value) }, false);
+                            }}
+                            onPointerUp={() => commitSlotOffsetsNow()}
+                            onKeyUp={() => commitSlotOffsetsNow()}
+                            onDoubleClick={() => updateSlotOffset(activeCollageSlot, { x: 0 }, true)}
+                          />
+                        </label>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11 }}>
+                          <span>Pan Y ({Math.round(activeSlotOffset.y * 100)}%)</span>
+                          <input
+                            type="range"
+                            min={-1}
+                            max={1}
+                            step={0.01}
+                            value={activeSlotOffset.y}
+                            onPointerDown={() => setLiveSlotIdx(activeCollageSlot)}
+                            onChange={(e) => {
+                              setLiveSlotIdx(activeCollageSlot);
+                              updateSlotOffset(activeCollageSlot, { y: Number(e.target.value) }, false);
+                            }}
+                            onPointerUp={() => commitSlotOffsetsNow()}
+                            onKeyUp={() => commitSlotOffsetsNow()}
+                            onDoubleClick={() => updateSlotOffset(activeCollageSlot, { y: 0 }, true)}
+                          />
+                        </label>
+                      </div>
+
+                      <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11 }}>
+                        <span>Zoom ({activeSlotOffset.zoom.toFixed(2)}×)</span>
+                        <input
+                          type="range"
+                          min={1}
+                          max={2.5}
+                          step={0.02}
+                          value={activeSlotOffset.zoom}
+                          onPointerDown={() => setLiveSlotIdx(activeCollageSlot)}
+                          onChange={(e) => {
+                            setLiveSlotIdx(activeCollageSlot);
+                            updateSlotOffset(activeCollageSlot, { zoom: Number(e.target.value) }, false);
+                          }}
+                          onPointerUp={() => commitSlotOffsetsNow()}
+                          onKeyUp={() => commitSlotOffsetsNow()}
+                          onDoubleClick={() => updateSlotOffset(activeCollageSlot, { zoom: 1.0 }, true)}
+                        />
+                      </label>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Margin ({marginPct.toFixed(1)}%)
+                        <input type="range" min={1} max={14} step={0.5} value={marginPct} onChange={(e) => setMarginPct(Number(e.target.value))} />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Gutter ({gutterPct.toFixed(1)}%)
+                        <input type="range" min={0} max={8} step={0.5} value={gutterPct} onChange={(e) => setGutterPct(Number(e.target.value))} />
+                      </label>
                     </div>
                   </div>
+                )}
 
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                    {Array.from({ length: activeTemplateSlotCount }, (_, idx) => {
-                      const active = activeCollageSlot === idx;
-                      const off = getSlotOffset(idx);
-                      const modified =
-                        Math.abs(off.x) > 0.001 || Math.abs(off.y) > 0.001 || Math.abs(off.zoom - 1) > 0.001;
-                      return (
-                        <button
-                          key={idx}
-                          type="button"
-                          onClick={() => setActiveCollageSlot(idx)}
-                          style={{
-                            position: "relative",
-                            minWidth: 32,
-                            padding: "3px 7px",
-                            borderRadius: 5,
-                            fontSize: 11,
-                            fontWeight: active ? 700 : 500,
-                            fontVariantNumeric: "tabular-nums",
-                            cursor: "pointer",
-                            background: active ? "rgba(56, 189, 248, 0.18)" : "var(--bg-1)",
-                            border: active ? "1px solid var(--accent)" : "1px solid var(--border)",
-                            color: active ? "var(--accent)" : "var(--text-1)",
-                          }}
-                        >
-                          #{idx + 1}
-                          {modified && (
-                            <span
-                              style={{
-                                position: "absolute",
-                                top: 2,
-                                right: 2,
-                                width: 4,
-                                height: 4,
-                                borderRadius: "50%",
-                                background: "var(--accent)",
-                              }}
-                            />
-                          )}
-                        </button>
-                      );
-                    })}
+                {/* MODE 3: CONTACT SHEET LAYOUT */}
+                {printMode === "contact_sheet" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                        Paper Size
+                        <select className="select" value={paperSize} onChange={(e) => setPaperSize(e.target.value)}>
+                          <option value="a4_portrait">A4 Portrait</option>
+                          <option value="a4_landscape">A4 Landscape</option>
+                          <option value="letter_portrait">US Letter Portrait</option>
+                          <option value="letter_landscape">US Letter Landscape</option>
+                          <option value="square">Square 10×10&quot;</option>
+                        </select>
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                        Print DPI
+                        <select className="select" value={dpi} onChange={(e) => setDpi(Number(e.target.value))}>
+                          <option value={150}>150 DPI (Fast Proof)</option>
+                          <option value={200}>200 DPI (Standard)</option>
+                          <option value={300}>300 DPI (Pro Print)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Rows ({rows})
+                        <input type="range" min={1} max={8} value={rows} onChange={(e) => setRows(Number(e.target.value))} />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Columns ({cols})
+                        <input type="range" min={1} max={6} value={cols} onChange={(e) => setCols(Number(e.target.value))} />
+                      </label>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Margin ({marginPct.toFixed(1)}%)
+                        <input type="range" min={1} max={15} step={0.5} value={marginPct} onChange={(e) => setMarginPct(Number(e.target.value))} />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Gutter ({gutterPct.toFixed(1)}%)
+                        <input type="range" min={0} max={8} step={0.5} value={gutterPct} onChange={(e) => setGutterPct(Number(e.target.value))} />
+                      </label>
+                    </div>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                      Image Fit
+                      <select className="select" value={fitMode} onChange={(e) => setFitMode(e.target.value as "contain" | "cover")}>
+                        <option value="contain">Fit Whole Photo</option>
+                        <option value="cover">Fill Cell (Crop)</option>
+                      </select>
+                    </label>
                   </div>
+                )}
 
+                {/* MODE 4: IG CAROUSEL LAYOUT */}
+                {printMode === "carousel" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                      Carousel Layout
+                      <select
+                        className="select"
+                        value={carouselLayout}
+                        onChange={(e) => setCarouselLayout(e.target.value as "panoramic_split" | "multi_strip")}
+                      >
+                        <option value="panoramic_split">Panoramic Single Photo Split</option>
+                        <option value="multi_strip">Multi-Photo Seamless Story Strip</option>
+                      </select>
+                    </label>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                        Slides ({slideCount})
+                        <input type="range" min={2} max={6} value={slideCount} onChange={(e) => setSlideCount(Number(e.target.value))} />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                        Slide Ratio
+                        <select className="select" value={slideAspect} onChange={(e) => setSlideAspect(e.target.value as "4:5" | "1:1")}>
+                          <option value="4:5">4:5 (1080×1350)</option>
+                          <option value="1:1">1:1 (1080×1080)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                      Border Padding ({paddingPct.toFixed(1)}%)
+                      <input type="range" min={0} max={14} step={0.5} value={paddingPct} onChange={(e) => setPaddingPct(Number(e.target.value))} />
+                    </label>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* SUB-TAB 2: STYLE & EXIF */}
+            {inspectorTab === "style" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {printMode === "collage" && (
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11 }}>
-                      <span>Pan X ({Math.round(activeSlotOffset.x * 100)}%)</span>
-                      <input
-                        type="range"
-                        min={-1}
-                        max={1}
-                        step={0.01}
-                        value={activeSlotOffset.x}
-                        onPointerDown={() => setLiveSlotIdx(activeCollageSlot)}
-                        onChange={(e) => {
-                          setLiveSlotIdx(activeCollageSlot);
-                          updateSlotOffset(activeCollageSlot, { x: Number(e.target.value) }, false);
-                        }}
-                        onPointerUp={() => commitSlotOffsetsNow()}
-                        onKeyUp={() => commitSlotOffsetsNow()}
-                        onDoubleClick={() => updateSlotOffset(activeCollageSlot, { x: 0 }, true)}
-                        title="Double-click to center X"
-                      />
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                      Background Mode
+                      <select className="select" value={collageBgMode} onChange={(e) => setCollageBgMode(e.target.value as CollageBgMode)}>
+                        <option value="solid">Solid Color</option>
+                        <option value="glass_blur">Glass Blur (Hero)</option>
+                        <option value="ambient">Ambient Auto Color</option>
+                      </select>
                     </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11 }}>
-                      <span>Pan Y ({Math.round(activeSlotOffset.y * 100)}%)</span>
-                      <input
-                        type="range"
-                        min={-1}
-                        max={1}
-                        step={0.01}
-                        value={activeSlotOffset.y}
-                        onPointerDown={() => setLiveSlotIdx(activeCollageSlot)}
-                        onChange={(e) => {
-                          setLiveSlotIdx(activeCollageSlot);
-                          updateSlotOffset(activeCollageSlot, { y: Number(e.target.value) }, false);
-                        }}
-                        onPointerUp={() => commitSlotOffsetsNow()}
-                        onKeyUp={() => commitSlotOffsetsNow()}
-                        onDoubleClick={() => updateSlotOffset(activeCollageSlot, { y: 0 }, true)}
-                        title="Double-click to center Y"
-                      />
+                    <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
+                      Cell Border ({cellBorderPx}px)
+                      <input type="range" min={0} max={8} step={1} value={cellBorderPx} onChange={(e) => setCellBorderPx(Number(e.target.value))} />
                     </label>
                   </div>
+                )}
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11 }}>
-                    <span>Zoom ({activeSlotOffset.zoom.toFixed(2)}×)</span>
-                    <input
-                      type="range"
-                      min={1}
-                      max={2.5}
-                      step={0.02}
-                      value={activeSlotOffset.zoom}
-                      onPointerDown={() => setLiveSlotIdx(activeCollageSlot)}
-                      onChange={(e) => {
-                        setLiveSlotIdx(activeCollageSlot);
-                        updateSlotOffset(activeCollageSlot, { zoom: Number(e.target.value) }, false);
-                      }}
-                      onPointerUp={() => commitSlotOffsetsNow()}
-                      onKeyUp={() => commitSlotOffsetsNow()}
-                      onDoubleClick={() => updateSlotOffset(activeCollageSlot, { zoom: 1.0 }, true)}
-                      title="Double-click to reset Zoom to 1.00×"
-                    />
-                  </label>
-                </div>
+                {!(printMode === "frame" && SELF_BG_FRAMES.has(frameStyle)) &&
+                  !(printMode === "collage" && collageBgMode !== "solid") && (
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--text-1)", marginBottom: 5 }}>Background Color</div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      {BG_SWATCHES.map((sw) => (
+                        <button
+                          key={sw.hex}
+                          title={sw.label}
+                          onClick={() => setBgColor(sw.hex)}
+                          style={{
+                            width: 24,
+                            height: 22,
+                            borderRadius: 5,
+                            background: sw.hex,
+                            border: bgColor.toLowerCase() === sw.hex ? "2px solid var(--accent)" : "1px solid var(--border)",
+                            cursor: "pointer",
+                          }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={bgColor}
+                        onChange={(e) => setBgColor(e.target.value)}
+                        style={{ width: 28, height: 22, padding: 0, border: "1px solid var(--border)", borderRadius: 4, background: "transparent", cursor: "pointer" }}
+                        title="Custom background color"
+                      />
+                      <span style={{ fontSize: 10.5, color: "var(--text-2)", fontFamily: "monospace" }}>{bgColor}</span>
+                    </div>
+                  </div>
+                )}
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Background Mode
-                    <select
-                      className="select"
-                      value={collageBgMode}
-                      onChange={(e) => setCollageBgMode(e.target.value as CollageBgMode)}
-                    >
-                      <option value="solid">Solid Color</option>
-                      <option value="glass_blur">Glass Blur (Hero Photo)</option>
-                      <option value="ambient">Ambient Auto Color</option>
-                    </select>
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Cell Border ({cellBorderPx}px)
-                    <input
-                      type="range"
-                      min={0}
-                      max={8}
-                      step={1}
-                      value={cellBorderPx}
-                      onChange={(e) => setCellBorderPx(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
+                {(printMode === "frame" || printMode === "collage") && (
+                  <>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
+                        Corner Radius ({cornerRadius}px)
+                        <input type="range" min={0} max={48} step={2} value={cornerRadius} onChange={(e) => setCornerRadius(Number(e.target.value))} />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
+                        Font Scale ({Math.round(fontScale * 100)}%)
+                        <input type="range" min={0.8} max={1.4} step={0.05} value={fontScale} onChange={(e) => setFontScale(Number(e.target.value))} />
+                      </label>
+                    </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Margin ({marginPct.toFixed(1)}%)
-                    <input
-                      type="range"
-                      min={1}
-                      max={14}
-                      step={0.5}
-                      value={marginPct}
-                      onChange={(e) => setMarginPct(Number(e.target.value))}
-                    />
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Gutter ({gutterPct.toFixed(1)}%)
-                    <input
-                      type="range"
-                      min={0}
-                      max={8}
-                      step={0.5}
-                      value={gutterPct}
-                      onChange={(e) => setGutterPct(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
+                    <label className="tether-check">
+                      <input type="checkbox" checked={dropShadow} onChange={(e) => setDropShadow(e.target.checked)} />
+                      Soft Drop Shadow behind photo(s)
+                    </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Top Header Title (optional)
-                  <input
-                    className="input"
-                    value={collageHeader}
-                    onChange={(e) => setCollageHeader(e.target.value)}
-                    placeholder="e.g. COSPLAY FEST 2026"
-                  />
-                </label>
+                    {printMode === "collage" && (
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                        Top Header Title (optional)
+                        <input className="input" value={collageHeader} onChange={(e) => setCollageHeader(e.target.value)} placeholder="e.g. COSPLAY FEST 2026" />
+                      </label>
+                    )}
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Footer Caption
-                  <input
-                    className="input"
-                    value={caption}
-                    onChange={(e) => setCaption(e.target.value)}
-                    placeholder="AMEZI LUMINA STUDIO"
-                  />
-                </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                      Caption / Subtitle
+                      <input className="input" value={caption} onChange={(e) => setCaption(e.target.value)} placeholder="Optional caption or studio label..." />
+                    </label>
 
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
-                  <input type="checkbox" checked={showExif} onChange={(e) => setShowExif(e.target.checked)} />
-                  Show EXIF Info under Collage footer
-                </label>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <button className="btn" style={{ flex: 1, fontSize: 11, height: 30 }} onClick={() => logoInputRef.current?.click()}>
+                        <ImagePlus size={12} /> {logoName ? `Logo: ${logoName}` : "Add Studio PNG Logo..."}
+                      </button>
+                      {logoPath && (
+                        <button
+                          className="btn"
+                          style={{ height: 30, padding: "0 8px", color: "#f87171" }}
+                          onClick={() => {
+                            setLogoPath(null);
+                            setLogoName("");
+                          }}
+                          title="Remove Studio Logo"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                      <input
+                        ref={logoInputRef}
+                        type="file"
+                        accept="image/png,image/webp,image/svg+xml"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          void handleUploadLogo(e.target.files?.[0] ?? null);
+                          e.target.value = "";
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Output Format
-                  <select
-                    className="select"
-                    value={collageFormat}
-                    onChange={(e) => setCollageFormat(e.target.value as "jpeg" | "png")}
-                  >
-                    <option value="jpeg">High-Res JPEG (Q95)</option>
-                    <option value="png">Lossless PNG</option>
-                  </select>
-                </label>
-              </div>
-            )}
+                {printMode === "contact_sheet" && (
+                  <>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                      Header Title
+                      <input className="input" value={headerTitle} onChange={(e) => setHeaderTitle(e.target.value)} />
+                    </label>
+                    <label className="tether-check">
+                      <input type="checkbox" checked={showFilename} onChange={(e) => setShowFilename(e.target.checked)} />
+                      Show Filename under each cell
+                    </label>
+                    <label className="tether-check">
+                      <input type="checkbox" checked={showPageNumber} onChange={(e) => setShowPageNumber(e.target.checked)} />
+                      Show Page Numbers (Page 1 / N)
+                    </label>
+                  </>
+                )}
 
-            {/* MODE 3: CONTACT SHEET */}
-            {printMode === "contact_sheet" && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--accent)", textTransform: "uppercase" }}>
-                  Contact Sheet Settings
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Paper Size
-                    <select className="select" value={paperSize} onChange={(e) => setPaperSize(e.target.value)}>
-                      <option value="a4_portrait">A4 Portrait</option>
-                      <option value="a4_landscape">A4 Landscape</option>
-                      <option value="letter_portrait">US Letter Portrait</option>
-                      <option value="letter_landscape">US Letter Landscape</option>
-                      <option value="square">Square 10×10&quot;</option>
-                    </select>
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Print DPI
-                    <select className="select" value={dpi} onChange={(e) => setDpi(Number(e.target.value))}>
-                      <option value={150}>150 DPI (Fast Proof)</option>
-                      <option value={200}>200 DPI (Standard)</option>
-                      <option value={300}>300 DPI (Pro Print)</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Rows ({rows})
-                    <input type="range" min={1} max={8} value={rows} onChange={(e) => setRows(Number(e.target.value))} />
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Columns ({cols})
-                    <input type="range" min={1} max={6} value={cols} onChange={(e) => setCols(Number(e.target.value))} />
-                  </label>
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Margin ({marginPct.toFixed(1)}%)
-                    <input
-                      type="range"
-                      min={1}
-                      max={15}
-                      step={0.5}
-                      value={marginPct}
-                      onChange={(e) => setMarginPct(Number(e.target.value))}
-                    />
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Gutter ({gutterPct.toFixed(1)}%)
-                    <input
-                      type="range"
-                      min={0}
-                      max={8}
-                      step={0.5}
-                      value={gutterPct}
-                      onChange={(e) => setGutterPct(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Header Title
-                  <input className="input" value={headerTitle} onChange={(e) => setHeaderTitle(e.target.value)} />
-                </label>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Image Fit
-                    <select className="select" value={fitMode} onChange={(e) => setFitMode(e.target.value as "contain" | "cover")}>
-                      <option value="contain">Fit Whole Photo</option>
-                      <option value="cover">Fill Cell (Crop)</option>
-                    </select>
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Output Format
-                    <select className="select" value={contactFormat} onChange={(e) => setContactFormat(e.target.value as "pdf" | "jpeg")}>
-                      <option value="pdf">Multi-Page PDF</option>
-                      <option value="jpeg">JPEG Pages</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 11.5 }}>
-                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                    <input type="checkbox" checked={showFilename} onChange={(e) => setShowFilename(e.target.checked)} />
-                    Show Filename under each cell
-                  </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                {/* EXIF Stamp & Overrides */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                  <label className="tether-check" style={{ fontWeight: 600 }}>
                     <input type="checkbox" checked={showExif} onChange={(e) => setShowExif(e.target.checked)} />
-                    Show EXIF (Focal · Aperture · Shutter · ISO)
+                    Stamp Camera &amp; Exposure EXIF
                   </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                    <input type="checkbox" checked={showPageNumber} onChange={(e) => setShowPageNumber(e.target.checked)} />
-                    Show Page Numbers (Page 1 / N)
-                  </label>
+
+                  {(printMode === "frame" || printMode === "collage") && showExif && (
+                    <>
+                      {printMode === "frame" && frameStyle === "camera_exif" && (
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                          <button
+                            className={`btn ${exifLayout === "split" ? "btn-primary" : ""}`}
+                            style={{ fontSize: 11, height: 28, justifyContent: "center" }}
+                            onClick={() => setExifLayout("split")}
+                          >
+                            Leica Split (L/R)
+                          </button>
+                          <button
+                            className={`btn ${exifLayout === "center" ? "btn-primary" : ""}`}
+                            style={{ fontSize: 11, height: 28, justifyContent: "center" }}
+                            onClick={() => setExifLayout("center")}
+                          >
+                            Minimal Center
+                          </button>
+                        </div>
+                      )}
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                        <label className="tether-check">
+                          <input type="checkbox" checked={showCamera} onChange={(e) => setShowCamera(e.target.checked)} />
+                          Camera Model
+                        </label>
+                        <label className="tether-check">
+                          <input type="checkbox" checked={showLens} onChange={(e) => setShowLens(e.target.checked)} />
+                          Lens Model
+                        </label>
+                        <label className="tether-check">
+                          <input type="checkbox" checked={showExposure} onChange={(e) => setShowExposure(e.target.checked)} />
+                          mm · f/ · s · ISO
+                        </label>
+                        <label className="tether-check">
+                          <input type="checkbox" checked={showDate} onChange={(e) => setShowDate(e.target.checked)} />
+                          Capture Date
+                        </label>
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                        <input className="input" style={{ fontSize: 11 }} value={customCamera} onChange={(e) => setCustomCamera(e.target.value)} placeholder="Override Camera..." />
+                        <input className="input" style={{ fontSize: 11 }} value={customLens} onChange={(e) => setCustomLens(e.target.value)} placeholder="Override Lens..." />
+                      </div>
+                      {showDate && (
+                        <input className="input" style={{ fontSize: 11 }} value={customDate} onChange={(e) => setCustomDate(e.target.value)} placeholder="Override Date (e.g. 2026.12.08)..." />
+                      )}
+                    </>
+                  )}
                 </div>
               </div>
             )}
 
-            {/* MODE 4: IG SEAMLESS CAROUSEL */}
-            {printMode === "carousel" && (
+            {/* SUB-TAB 3: PHOTOS & QUEUE */}
+            {inspectorTab === "photos" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--accent)", textTransform: "uppercase" }}>
-                  IG Seamless Carousel Slicer
-                </div>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Carousel Layout
-                  <select
-                    className="select"
-                    value={carouselLayout}
-                    onChange={(e) => setCarouselLayout(e.target.value as "panoramic_split" | "multi_strip")}
-                  >
-                    <option value="panoramic_split">Panoramic Single Photo Split</option>
-                    <option value="multi_strip">Multi-Photo Seamless Story Strip</option>
-                  </select>
-                </label>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                    Slides ({slideCount})
-                    <input type="range" min={2} max={6} value={slideCount} onChange={(e) => setSlideCount(Number(e.target.value))} />
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                    Slide Ratio
-                    <select className="select" value={slideAspect} onChange={(e) => setSlideAspect(e.target.value as "4:5" | "1:1")}>
-                      <option value="4:5">4:5 (1080×1350)</option>
-                      <option value="1:1">1:1 (1080×1080)</option>
-                    </select>
-                  </label>
-                </div>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5 }}>
-                  Border Padding ({paddingPct.toFixed(1)}%)
-                  <input
-                    type="range"
-                    min={0}
-                    max={14}
-                    step={0.5}
-                    value={paddingPct}
-                    onChange={(e) => setPaddingPct(Number(e.target.value))}
-                  />
-                </label>
-
-                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                  Slide Output Format
-                  <select className="select" value={carouselFormat} onChange={(e) => setCarouselFormat(e.target.value as "jpeg" | "png")}>
-                    <option value="jpeg">JPEG (Q95 · IG Optimal)</option>
-                    <option value="png">Lossless PNG</option>
-                  </select>
-                </label>
-              </div>
-            )}
-
-            {/* EXIF Display & Custom Override Controls (Frame & Collage) */}
-            {(printMode === "frame" || printMode === "collage") && showExif && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 7, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                  EXIF Display &amp; Override
-                </div>
-
-                {printMode === "frame" && frameStyle === "camera_exif" && (
+                <div>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase", marginBottom: 6 }}>
+                    Quick Photo Source
+                  </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
                     <button
-                      className={`btn ${exifLayout === "split" ? "btn-primary" : ""}`}
-                      style={{ fontSize: 11, padding: "4px 6px", justifyContent: "center" }}
-                      onClick={() => setExifLayout("split")}
-                    >
-                      Leica Split (L/R)
-                    </button>
-                    <button
-                      className={`btn ${exifLayout === "center" ? "btn-primary" : ""}`}
-                      style={{ fontSize: 11, padding: "4px 6px", justifyContent: "center" }}
-                      onClick={() => setExifLayout("center")}
-                    >
-                      Minimal Center
-                    </button>
-                  </div>
-                )}
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, fontSize: 11.5 }}>
-                  <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={showCamera} onChange={(e) => setShowCamera(e.target.checked)} />
-                    Camera Model
-                  </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={showLens} onChange={(e) => setShowLens(e.target.checked)} />
-                    Lens Model
-                  </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={showExposure} onChange={(e) => setShowExposure(e.target.checked)} />
-                    mm · f/ · s · ISO
-                  </label>
-                  <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={showDate} onChange={(e) => setShowDate(e.target.checked)} />
-                    Capture Date
-                  </label>
-                </div>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <input
-                    className="input"
-                    style={{ fontSize: 11, padding: "4px 7px" }}
-                    value={customCamera}
-                    onChange={(e) => setCustomCamera(e.target.value)}
-                    placeholder="Override Camera..."
-                  />
-                  <input
-                    className="input"
-                    style={{ fontSize: 11, padding: "4px 7px" }}
-                    value={customLens}
-                    onChange={(e) => setCustomLens(e.target.value)}
-                    placeholder="Override Lens..."
-                  />
-                </div>
-                {showDate && (
-                  <input
-                    className="input"
-                    style={{ fontSize: 11, padding: "4px 7px" }}
-                    value={customDate}
-                    onChange={(e) => setCustomDate(e.target.value)}
-                    placeholder="Override Date (e.g. 2026.12.08)..."
-                  />
-                )}
-              </div>
-            )}
-
-            {/* Shared Custom Styling (Color Picker, Drop Shadow, Corner Radius, Font Scale, Studio Logo) */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-              <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                Background &amp; Styling
-              </div>
-
-              {!(printMode === "frame" && SELF_BG_FRAMES.has(frameStyle)) &&
-                !(printMode === "collage" && collageBgMode !== "solid") && (
-                <div>
-                  <div style={{ fontSize: 11, color: "var(--text-1)", marginBottom: 4 }}>Background Color</div>
-                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                    {BG_SWATCHES.map((sw) => (
-                      <button
-                        key={sw.hex}
-                        title={sw.label}
-                        onClick={() => setBgColor(sw.hex)}
-                        style={{
-                          width: 24,
-                          height: 22,
-                          borderRadius: 5,
-                          background: sw.hex,
-                          border: bgColor.toLowerCase() === sw.hex ? "2px solid var(--accent)" : "1px solid var(--border)",
-                          cursor: "pointer",
-                        }}
-                      />
-                    ))}
-                    <input
-                      type="color"
-                      value={bgColor}
-                      onChange={(e) => setBgColor(e.target.value)}
-                      style={{ width: 28, height: 22, padding: 0, border: "1px solid var(--border)", borderRadius: 4, background: "transparent", cursor: "pointer" }}
-                      title="Custom background color"
-                    />
-                    <span style={{ fontSize: 10.5, color: "var(--text-2)", fontFamily: "monospace" }}>{bgColor}</span>
-                  </div>
-                </div>
-              )}
-
-              {(printMode === "frame" || printMode === "collage") && (
-                <>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
-                      Corner Radius ({cornerRadius}px)
-                      <input
-                        type="range"
-                        min={0}
-                        max={48}
-                        step={2}
-                        value={cornerRadius}
-                        onChange={(e) => setCornerRadius(Number(e.target.value))}
-                      />
-                    </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11 }}>
-                      Font Scale ({Math.round(fontScale * 100)}%)
-                      <input
-                        type="range"
-                        min={0.8}
-                        max={1.4}
-                        step={0.05}
-                        value={fontScale}
-                        onChange={(e) => setFontScale(Number(e.target.value))}
-                      />
-                    </label>
-                  </div>
-
-                  <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={dropShadow} onChange={(e) => setDropShadow(e.target.checked)} />
-                    Soft Drop Shadow behind photo(s)
-                  </label>
-
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <button
-                      className="btn"
-                      style={{ flex: 1, fontSize: 11, padding: "5px 8px" }}
-                      onClick={() => logoInputRef.current?.click()}
-                    >
-                      <ImagePlus size={12} /> {logoName ? `Logo: ${logoName}` : "Add Studio PNG Logo..."}
-                    </button>
-                    {logoPath && (
-                      <button
-                        className="btn"
-                        style={{ padding: "5px 7px", color: "#f87171" }}
-                        onClick={() => {
-                          setLogoPath(null);
-                          setLogoName("");
-                        }}
-                        title="Remove Studio Logo"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    )}
-                    <input
-                      ref={logoInputRef}
-                      type="file"
-                      accept="image/png,image/webp,image/svg+xml"
-                      style={{ display: "none" }}
-                      onChange={(e) => {
-                        void handleUploadLogo(e.target.files?.[0] ?? null);
-                        e.target.value = "";
+                      className={`btn ${photoSource === "selected" ? "btn-primary" : ""}`}
+                      style={{ height: 30, fontSize: 11, justifyContent: "center" }}
+                      onClick={() => {
+                        setPhotoSource("selected");
+                        setPinnedQueue(null);
                       }}
-                    />
+                    >
+                      Selected ({selectedIds.length || (activeId ? 1 : 0)})
+                    </button>
+                    <button
+                      className={`btn ${photoSource === "picked" ? "btn-primary" : ""}`}
+                      style={{ height: 30, fontSize: 11, justifyContent: "center" }}
+                      onClick={() => {
+                        setPhotoSource("picked");
+                        setPinnedQueue(null);
+                      }}
+                    >
+                      <Flag size={11} /> Picked ({pickedCount})
+                    </button>
+                    <button
+                      className={`btn ${photoSource === "rated" ? "btn-primary" : ""}`}
+                      style={{ height: 30, fontSize: 11, justifyContent: "center" }}
+                      onClick={() => {
+                        setPhotoSource("rated");
+                        setPinnedQueue(null);
+                      }}
+                    >
+                      <Star size={11} /> ★ Rated ({ratedCount})
+                    </button>
+                    <button
+                      className={`btn ${photoSource === "all" ? "btn-primary" : ""}`}
+                      style={{ height: 30, fontSize: 11, justifyContent: "center" }}
+                      onClick={() => {
+                        setPhotoSource("all");
+                        setPinnedQueue(null);
+                      }}
+                    >
+                      All Catalog ({items.length})
+                    </button>
                   </div>
-                </>
-              )}
-            </div>
+                </div>
 
-            {/* Photo Order Queue (for multi-photo layouts) */}
-            {targetItemIds.length > 1 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                {printMode === "collage" && (
+                  <div style={{ fontSize: 11, color: "var(--text-2)", background: "var(--bg-0)", border: "1px solid var(--border)", borderRadius: 6, padding: "7px 9px", lineHeight: 1.45 }}>
+                    <b style={{ color: "var(--accent)" }}>Tip:</b> Drag any photo directly from the bottom <b>Filmstrip</b> and drop it onto any <b>Collage Slot (#1–#{activeTemplateSlotCount})</b> to replace it instantly.
+                  </div>
+                )}
+
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                   <span style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                    Photo Order ({targetItemIds.length})
+                    Photo Queue ({targetItemIds.length})
                   </span>
-                  {customOrder.length > 0 && (
+                  {(customOrder.length > 0 || pinnedQueue !== null) && (
                     <button
                       className="btn"
-                      style={{ fontSize: 10, padding: "2px 6px" }}
-                      onClick={() => setCustomOrder([])}
-                      title="Reset photo order"
+                      style={{ fontSize: 10.5, padding: "2px 7px" }}
+                      onClick={() => {
+                        setCustomOrder([]);
+                        setPinnedQueue(null);
+                      }}
                     >
-                      <RotateCcw size={10} /> Reset
+                      <RotateCcw size={10} /> Reset Queue
                     </button>
                   )}
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 140, overflowY: "auto" }}>
-                  {targetItemIds.slice(0, 12).map((id, idx) => {
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                  {targetItemIds.slice(0, 48).map((id, idx) => {
                     const it = itemMap.get(id);
                     if (!it) return null;
+                    const isRowActive =
+                      printMode === "collage"
+                        ? activeCollageSlot === idx
+                        : printMode === "contact_sheet"
+                        ? Math.floor(idx / Math.max(1, rows * cols)) + 1 === previewPage
+                        : previewItemIdx === idx;
                     return (
                       <div
-                        key={id}
+                        key={`${id}_${idx}`}
+                        onClick={() => {
+                          setPreviewItemIdx(idx);
+                          if (printMode === "collage" && idx < activeTemplateSlotCount) {
+                            setActiveCollageSlot(idx);
+                          } else if (printMode === "contact_sheet") {
+                            const perPage = Math.max(1, rows * cols);
+                            setPreviewPage(Math.floor(idx / perPage) + 1);
+                          }
+                        }}
+                        title="Click to preview this photo"
                         style={{
                           display: "flex",
                           alignItems: "center",
-                          gap: 6,
-                          padding: "3px 6px",
-                          borderRadius: 5,
-                          background: "var(--bg-0)",
-                          border: "1px solid var(--border)",
+                          gap: 7,
+                          padding: "4px 6px",
+                          borderRadius: 6,
+                          background: isRowActive ? "rgba(56,189,248,0.14)" : "var(--bg-0)",
+                          border: isRowActive ? "1px solid var(--accent)" : "1px solid var(--border)",
                           fontSize: 11,
+                          cursor: "pointer",
                         }}
                       >
-                        <span style={{ color: "var(--text-2)", width: 16, fontVariantNumeric: "tabular-nums" }}>
+                        <img
+                          src={editedThumbById[id] || studioApi.thumbUrl(id)}
+                          alt=""
+                          style={{ width: 28, height: 28, borderRadius: 4, objectFit: "cover", flexShrink: 0, background: "#0d0f13" }}
+                        />
+                        <span style={{ color: isRowActive ? "var(--accent)" : "var(--text-2)", fontWeight: 700, width: 20, fontVariantNumeric: "tabular-nums" }}>
                           #{idx + 1}
                         </span>
                         <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {it.fileName}
                         </span>
-                        <button
-                          className="btn"
-                          style={{ padding: "2px 4px" }}
-                          disabled={idx === 0}
-                          onClick={() => moveQueueItem(idx, -1)}
-                          title="Move Up"
-                        >
+                        <button className="btn" style={{ padding: "2px 4px" }} disabled={idx === 0} onClick={(e) => { e.stopPropagation(); moveQueueItem(idx, -1); }} title="Move Up">
                           <ArrowUp size={10} />
                         </button>
-                        <button
-                          className="btn"
-                          style={{ padding: "2px 4px" }}
-                          disabled={idx === targetItemIds.length - 1}
-                          onClick={() => moveQueueItem(idx, 1)}
-                          title="Move Down"
-                        >
+                        <button className="btn" style={{ padding: "2px 4px" }} disabled={idx === targetItemIds.length - 1} onClick={(e) => { e.stopPropagation(); moveQueueItem(idx, 1); }} title="Move Down">
                           <ArrowDown size={10} />
                         </button>
+                        {targetItemIds.length > 1 && (
+                          <button className="btn" style={{ padding: "2px 4px", color: "#f87171" }} onClick={(e) => { e.stopPropagation(); removeQueueItem(idx); }} title="Remove from queue">
+                            <X size={10} />
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -2396,94 +2758,166 @@ export const PrintSocialView: React.FC = () => {
               </div>
             )}
 
-            {/* Output Destination */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-              <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
-                Export Destination
-              </div>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                Filename Prefix
-                <input className="input" value={outputName} onChange={(e) => setOutputName(e.target.value)} />
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
-                Output Folder (blank = default exports/print_studio)
-                <div style={{ display: "flex", gap: 5 }}>
-                  <input
-                    className="input"
-                    style={{ flex: 1 }}
-                    value={outputDir}
-                    onChange={(e) => setOutputDir(e.target.value)}
-                    placeholder="C:\Users\...\Pictures\PrintStudio"
-                  />
-                  {isNativeDesktop() && (
+            {/* SUB-TAB 4: OUTPUT & PRESETS */}
+            {inspectorTab === "output" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                  Output Format
+                  {printMode === "contact_sheet" ? (
+                    <select className="select" value={contactFormat} onChange={(e) => setContactFormat(e.target.value as "pdf" | "jpeg")}>
+                      <option value="pdf">Multi-Page PDF</option>
+                      <option value="jpeg">JPEG Pages</option>
+                    </select>
+                  ) : printMode === "frame" ? (
+                    <select className="select" value={frameFormat} onChange={(e) => setFrameFormat(e.target.value as "jpeg" | "png")}>
+                      <option value="jpeg">High-Res JPEG (Q94)</option>
+                      <option value="png">Lossless PNG</option>
+                    </select>
+                  ) : printMode === "collage" ? (
+                    <select className="select" value={collageFormat} onChange={(e) => setCollageFormat(e.target.value as "jpeg" | "png")}>
+                      <option value="jpeg">High-Res JPEG (Q95)</option>
+                      <option value="png">Lossless PNG</option>
+                    </select>
+                  ) : (
+                    <select className="select" value={carouselFormat} onChange={(e) => setCarouselFormat(e.target.value as "jpeg" | "png")}>
+                      <option value="jpeg">JPEG (Q95 · IG Optimal)</option>
+                      <option value="png">Lossless PNG</option>
+                    </select>
+                  )}
+                </label>
+
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                  Filename Prefix
+                  <input className="input" value={outputName} onChange={(e) => setOutputName(e.target.value)} />
+                </label>
+
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5 }}>
+                  Output Folder (blank = default exports/print_studio)
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={outputDir}
+                      onChange={(e) => setOutputDir(e.target.value)}
+                      placeholder="C:\Users\...\Pictures\PrintStudio"
+                    />
                     <button
+                      type="button"
                       className="btn"
-                      style={{ padding: "5px 9px", fontSize: 11, flexShrink: 0 }}
+                      style={{ height: 32, padding: "0 10px", fontSize: 11, flexShrink: 0 }}
                       onClick={() => void handleBrowseFolder()}
-                      title="Browse Windows folder"
+                      title="Choose output folder"
                     >
                       <FolderOpen size={12} /> Browse
                     </button>
-                  )}
-                </div>
-              </label>
+                  </div>
+                </label>
 
-              {exportError && (
-                <div style={{ fontSize: 11.5, color: "#f87171", background: "rgba(239,68,68,0.12)", padding: "6px 8px", borderRadius: 6 }}>
-                  {exportError}
-                </div>
-              )}
+                {exportError && (
+                  <div style={{ fontSize: 11.5, color: "#f87171", background: "rgba(239,68,68,0.12)", padding: "6px 8px", borderRadius: 6 }}>
+                    {exportError}
+                  </div>
+                )}
 
-              {exportResult && (
-                <div
-                  style={{
-                    fontSize: 11,
-                    color: "#86efac",
-                    background: "rgba(34,197,94,0.12)",
-                    border: "1px solid rgba(34,197,94,0.3)",
-                    padding: "8px 10px",
-                    borderRadius: 6,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 5,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <span style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 700 }}>
-                      <CheckCircle2 size={13} /> Exported {exportResult.count} file{exportResult.count > 1 ? "s" : ""}
-                    </span>
-                    <button
-                      className="btn"
-                      style={{ fontSize: 10.5, padding: "3px 7px" }}
-                      onClick={() => void studioApi.openExportFolder(exportResult.outputDir)}
-                    >
-                      <FolderOpen size={11} /> Open Folder
+                {exportResult && (
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: "#86efac",
+                      background: "rgba(34,197,94,0.12)",
+                      border: "1px solid rgba(34,197,94,0.3)",
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <span style={{ display: "flex", alignItems: "center", gap: 5, fontWeight: 700 }}>
+                        <CheckCircle2 size={13} /> Exported {exportResult.count} file{exportResult.count > 1 ? "s" : ""}
+                      </span>
+                      <button className="btn" style={{ fontSize: 10.5, padding: "3px 7px" }} onClick={() => void studioApi.openExportFolder(exportResult.outputDir)}>
+                        <FolderOpen size={11} /> Open Folder
+                      </button>
+                    </div>
+                    <div style={{ color: "var(--text-1)", wordBreak: "break-all" }}>{exportResult.outputDir}</div>
+                  </div>
+                )}
+
+                {/* Saved Custom Presets */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-2)", textTransform: "uppercase" }}>
+                    My Saved Presets ({userPresets.length})
+                  </div>
+                  <div style={{ display: "flex", gap: 5 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, fontSize: 11 }}
+                      value={newPresetName}
+                      onChange={(e) => setNewPresetName(e.target.value)}
+                      placeholder="Save current layout as preset..."
+                    />
+                    <button className="btn" style={{ height: 32, padding: "0 10px" }} disabled={!newPresetName.trim()} onClick={handleSavePreset} title="Save Print Preset">
+                      <Save size={12} />
                     </button>
                   </div>
-                  <div style={{ color: "var(--text-1)", wordBreak: "break-all" }}>{exportResult.outputDir}</div>
+                  {userPresets.map((p) => (
+                    <div key={p.id} style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                      <button className="btn" style={{ flex: 1, fontSize: 11, padding: "4px 8px", justifyContent: "flex-start" }} onClick={() => applyPreset(p)}>
+                        {p.name}
+                      </button>
+                      <button className="btn" style={{ padding: "4px 6px", color: "#f87171" }} onClick={() => handleDeletePreset(p.id)} title="Delete saved preset">
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              )}
-            </div>
+
+                <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                  <button className="btn" style={{ width: "100%", justifyContent: "center", fontSize: 11 }} onClick={handleResetAllDefaults}>
+                    <RotateCcw size={12} /> Reset Print &amp; Social Defaults
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Sticky Export CTA */}
-          <div style={{ padding: 12, borderTop: "1px solid var(--border)", background: "var(--bg-1)" }}>
+          {/* Sticky Bottom Footer: Copy Image (Ctrl+C) + Export */}
+          <div style={{ padding: 12, borderTop: "1px solid var(--border)", background: "var(--bg-1)", display: "flex", gap: 6, flexShrink: 0 }}>
+            <button
+              className="btn"
+              style={{
+                padding: "9px 11px",
+                fontSize: 11.5,
+                fontWeight: 600,
+                flexShrink: 0,
+                color: copiedImage ? "#34d399" : undefined,
+                borderColor: copiedImage ? "rgba(52,211,153,0.45)" : undefined,
+              }}
+              disabled={!previewUrl}
+              onClick={() => void handleCopyPreviewImage()}
+              title="Copy rendered image to Windows Clipboard (Ctrl+C)"
+            >
+              {copiedImage ? <Check size={14} /> : <Copy size={14} />}
+              {copiedImage ? "Copied" : "Copy"}
+            </button>
             <button
               className="btn btn-primary"
-              style={{ width: "100%", justifyContent: "center", padding: "9px 12px", fontSize: 12.5, fontWeight: 700 }}
+              style={{ flex: 1, justifyContent: "center", padding: "9px 12px", fontSize: 12, fontWeight: 700 }}
               disabled={exporting || targetItemIds.length === 0}
               onClick={() => void handleExport()}
             >
               {printMode === "contact_sheet" ? <Printer size={14} /> : <Download size={14} />}
               {exporting
-                ? "Rendering High-Res Output..."
+                ? "Rendering..."
                 : printMode === "contact_sheet"
-                ? `Export Contact Sheet (${targetItemIds.length} photos)`
+                ? `Export Contact (${targetItemIds.length})`
                 : printMode === "frame"
-                ? `Export ${targetItemIds.length} Framed Photo${targetItemIds.length > 1 ? "s" : ""}`
+                ? `Export ${targetItemIds.length} Frame${targetItemIds.length > 1 ? "s" : ""}`
                 : printMode === "collage"
-                ? `Export Social Collage (${collageAspect})`
-                : `Export ${slideCount} IG Carousel Slides`}
+                ? `Export Collage (${collageAspect})`
+                : `Export ${slideCount} Slides`}
             </button>
           </div>
         </aside>
@@ -2509,6 +2943,15 @@ export const PrintSocialView: React.FC = () => {
           }}
         />
       )}
+      <FolderPickerModal
+        open={folderPickerOpen}
+        initialPath={outputDir}
+        onClose={() => setFolderPickerOpen(false)}
+        onSelect={(path) => {
+          setOutputDir(path);
+          setFolderPickerOpen(false);
+        }}
+      />
     </div>
   );
 };

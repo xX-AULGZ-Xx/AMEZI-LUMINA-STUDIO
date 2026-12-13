@@ -369,7 +369,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
 
               {wm.mode !== "off" && (
                 <>
-                  <WatermarkPreviewCanvas previewUrl={photos[0]?.previewUrl} watermark={wm} maxHeight={170} />
+                  <WatermarkPreviewCanvas
+                    previewUrl={photos[0]?.previewUrl}
+                    watermark={wm}
+                    maxHeight={170}
+                    onOffsetChange={(offsetXPct, offsetYPct) =>
+                      updateExportSettings({ watermark: { ...wm, offsetXPct, offsetYPct } })
+                    }
+                  />
                   <Stack direction="row" spacing={1.5} alignItems="center">
                     <Typography variant="caption" color="text.secondary" sx={{ width: 64 }}>
                       Position
@@ -379,7 +386,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
                         <Button
                           key={pos}
                           variant={wm.position === pos ? "contained" : "outlined"}
-                          onClick={() => updateExportSettings({ watermark: { ...wm, position: pos } })}
+                          onClick={() =>
+                            updateExportSettings({
+                              watermark: { ...wm, position: pos, offsetXPct: 0, offsetYPct: 0 },
+                            })
+                          }
                           title={pos}
                           sx={{ minWidth: 30, width: 30, height: 24, p: 0, fontSize: 12 }}
                         >
@@ -418,6 +429,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
                     defaultValue={3}
                     formatValue={(v) => `${Math.round(v)}%`}
                     onChange={(v) => updateExportSettings({ watermark: { ...wm, marginPct: v } })}
+                  />
+                  <StudioSlider
+                    label="Position X"
+                    value={wm.offsetXPct ?? 0}
+                    min={-50}
+                    max={50}
+                    step={1}
+                    defaultValue={0}
+                    formatValue={(v) => `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}%`}
+                    onChange={(v) => updateExportSettings({ watermark: { ...wm, offsetXPct: v } })}
+                  />
+                  <StudioSlider
+                    label="Position Y"
+                    value={wm.offsetYPct ?? 0}
+                    min={-50}
+                    max={50}
+                    step={1}
+                    defaultValue={0}
+                    formatValue={(v) => `${v > 0 ? `+${Math.round(v)}` : Math.round(v)}%`}
+                    onChange={(v) => updateExportSettings({ watermark: { ...wm, offsetYPct: v } })}
                   />
                   <FormControlLabel
                     control={

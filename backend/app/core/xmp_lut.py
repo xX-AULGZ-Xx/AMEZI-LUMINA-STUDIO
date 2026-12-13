@@ -176,6 +176,7 @@ def _populate_recipe_from_attrs(
     # Detail
     recipe.detail.sharpening = _clamp(_get_float(attrs, "Sharpness", 0.0), 0.0, 100.0)
     recipe.detail.noiseReduction = _clamp(_get_float(attrs, "LuminanceSmoothing", 0.0), 0.0, 100.0)
+    recipe.detail.noiseReductionDetail = _clamp(_get_float(attrs, "LuminanceNoiseReductionDetail", 50.0), 0.0, 100.0)
     recipe.detail.colorNoiseReduction = _clamp(_get_float(attrs, "ColorNoiseReduction", 0.0), 0.0, 100.0)
 
     # Camera Calibration (Lightroom Process Version 5 / 6)
@@ -329,6 +330,7 @@ def export_recipe_to_xmp(
         ("crs:Saturation", f"{b.saturation:.0f}"),
         ("crs:Sharpness", f"{det.sharpening:.0f}"),
         ("crs:LuminanceSmoothing", f"{det.noiseReduction:.0f}"),
+        ("crs:LuminanceNoiseReductionDetail", f"{det.noiseReductionDetail:.0f}"),
         ("crs:ColorNoiseReduction", f"{det.colorNoiseReduction:.0f}"),
         # Color Grading / Split Toning
         ("crs:SplitToningShadowHue", f"{cg.shadows.hue:.0f}"),

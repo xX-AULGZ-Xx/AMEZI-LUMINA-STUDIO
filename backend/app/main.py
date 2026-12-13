@@ -102,6 +102,7 @@ from app.core.fs_browser import (
 )
 from app.core.print_studio import (
     format_exif_stamp,
+    invalidate_print_graded_cache,
     render_contact_sheet_pages,
     render_framed_photo,
     render_graded_pil,
@@ -1331,6 +1332,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     # --- Phase 32: Studio System Settings, WAL-Safe Catalog Backup & Diagnostics ---
     settings_file = root_dir / "settings.json"
+    from app.core.raw_loader import set_default_demosaic_quality
+    set_default_demosaic_quality(load_studio_settings(settings_file).rawDemosaicQuality)
 
     def _build_settings_response() -> dict[str, Any]:
         st = load_studio_settings(settings_file)
@@ -1359,12 +1362,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.put("/api/system/settings")
     def put_system_settings(body: dict[str, Any]) -> dict[str, Any]:
-        merge_and_save_studio_settings(settings_file, body or {})
+        saved_st = merge_and_save_studio_settings(settings_file, body or {})
+        set_default_demosaic_quality(saved_st.rawDemosaicQuality)
         return _build_settings_response()
 
     @app.post("/api/system/settings/reset")
     def post_reset_system_settings() -> dict[str, Any]:
-        reset_studio_settings(settings_file)
+        reset_st = reset_studio_settings(settings_file)
+        set_default_demosaic_quality(reset_st.rawDemosaicQuality)
         return _build_settings_response()
 
     @app.post("/api/system/catalog/backup")
@@ -1475,15 +1480,28 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 continue
             ref_proxy = load_image_float32(Path(it["thumbPath"]), max_edge=128)
             aligned = align_embedded_to_raw(ref_proxy, embedded)
-            th, tw = aligned.shape[:2]
-            if max(th, tw) > 320:
-                scale = 320.0 / float(max(th, tw))
-                aligned = _cv2.resize(
+            ah, aw = aligned.shape[:2]
+            proxy_p = Path(it["proxyPath"])
+            proxy_img = aligned
+            if max(ah, aw) > 2048:
+                ps = 2048.0 / float(max(ah, aw))
+                proxy_img = _cv2.resize(
                     aligned,
-                    (max(1, int(round(tw * scale))), max(1, int(round(th * scale)))),
+                    (max(1, int(round(aw * ps))), max(1, int(round(ah * ps)))),
                     interpolation=_cv2.INTER_AREA,
                 )
-            u8 = np.clip(aligned * 255.0, 0, 255).astype(np.uint8)
+            u8_proxy = np.clip(proxy_img * 255.0, 0, 255).astype(np.uint8)
+            Image.fromarray(u8_proxy, mode="RGB").save(proxy_p, format="JPEG", quality=88)
+
+            thumb_img = aligned
+            if max(ah, aw) > 320:
+                scale = 320.0 / float(max(ah, aw))
+                thumb_img = _cv2.resize(
+                    aligned,
+                    (max(1, int(round(aw * scale))), max(1, int(round(ah * scale)))),
+                    interpolation=_cv2.INTER_AREA,
+                )
+            u8 = np.clip(thumb_img * 255.0, 0, 255).astype(np.uint8)
             Image.fromarray(u8, mode="RGB").save(Path(it["thumbPath"]), format="JPEG", quality=88, subsampling=0)
             updated += 1
         return {"updated": updated}
@@ -1681,6 +1699,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raw_settings=raw_settings,
             force_redecode=True,
         )
+        invalidate_print_graded_cache(vc_id)
         return {"ok": True, "proxyPath": str(proxy16_path), "width": w, "height": h}
 
     @app.post("/api/develop/batch-redecode-raw")
@@ -2409,11 +2428,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/export/preview/{vc_id}")
     def export_edited_preview(
         vc_id: str,
-        maxEdge: int = Query(default=1200, ge=320, le=2048),
+        maxEdge: int = Query(default=1200, ge=240, le=2048),
+        saveThumb: bool = Query(default=False),
     ) -> Response:
-        """Render a fast WYSIWYG edited preview matching the exact 16-bit Batch Export pipeline."""
-        from app.pipeline.local_masks import apply_local_masks
-
+        """Render a fast WYSIWYG edited preview matching the exact 16-bit Develop & Batch Export pipeline
+        (shared 32-slot RAM LRU cache). Optional saveThumb=True persists a 320px edited thumbnail on disk."""
         try:
             item = catalog.get_virtual_copy(vc_id)
         except KeyError as exc:
@@ -2423,78 +2442,29 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if not src_path.exists():
             raise HTTPException(status_code=404, detail="Source file not found")
 
-        recipe = EditRecipe.model_validate(item["recipe"])
         st = load_studio_settings(settings_file)
-
-        if is_raw_file(src_path):
-            import cv2 as _cv2
-
-            lin_cache = linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048)
-            if lin_cache.exists():
-                img = np.load(lin_cache).astype(np.float32)
-                h, w = img.shape[:2]
-                if max(h, w) > maxEdge:
-                    scale = maxEdge / float(max(h, w))
-                    img = _cv2.resize(
-                        img,
-                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                        interpolation=_cv2.INTER_AREA,
-                    )
-            else:
-                img = load_raw_linear_scene(src_path, max_edge=maxEdge, raw_settings=recipe.raw)
-            ctx = PipelineContext(
-                image_hash=item["fileHash"],
-                metadata={
-                    "src_path": str(src_path),
-                    "cache_dir": str(catalog.cache_dir),
-                    "is_linear_raw": True,
-                    "auto_raw_capture_sharpening": st.autoRawCaptureSharpening,
-                    "lens_model": item.get("lensModel"),
-                    "camera_model": item.get("cameraModel"),
-                    "focal_length": item.get("focalLength"),
-                    "aperture": item.get("aperture"),
-                },
-            )
-            out = stage_registry._stages["spot_heal"].run(img, recipe, ctx)
-            out = stage_registry._stages["geometry"].run(out, recipe, ctx)
-            out = stage_registry._stages["color_tone"].run(out, recipe, ctx)
-            ctx.metadata["is_linear_raw"] = False
-            out = stage_registry._stages["ai_denoise"].run(out, recipe, ctx)
-            out = stage_registry._stages["face_parse"].run(out, recipe, ctx)
-            out = stage_registry._stages["face_reshape"].run(out, recipe, ctx)
-            out = stage_registry._stages["body_reshape"].run(out, recipe, ctx)
-            out = stage_registry._stages["skin_retouch"].run(out, recipe, ctx)
-            out = stage_registry._stages["makeup"].run(out, recipe, ctx)
-            out = stage_registry._stages["backdrop_replace"].run(out, recipe, ctx)
-            out = stage_registry._stages["sky_replace"].run(out, recipe, ctx)
-            out = stage_registry._stages["relighting"].run(out, recipe, ctx)
-            out = stage_registry._stages["lens_blur"].run(out, recipe, ctx)
-            out = stage_registry._stages["color_transfer"].run(out, recipe, ctx)
-            if recipe.masks:
-                out = apply_local_masks(out, recipe.masks, ctx.masks)
-        else:
-            img = load_image_float32(src_path, max_edge=maxEdge, raw_settings=recipe.raw)
-            ctx = PipelineContext(
-                image_hash=item["fileHash"],
-                metadata={
-                    "src_path": str(src_path),
-                    "cache_dir": str(catalog.cache_dir),
-                    "is_linear_raw": False,
-                    "lens_model": item.get("lensModel"),
-                    "camera_model": item.get("cameraModel"),
-                    "focal_length": item.get("focalLength"),
-                    "aperture": item.get("aperture"),
-                },
-            )
-            out = stage_registry.run_all(img, recipe, ctx)
-            if recipe.masks:
-                out = apply_local_masks(out, recipe.masks, ctx.masks)
-
-        u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
+        pil_out = render_graded_pil(
+            item,
+            max_edge=maxEdge,
+            use_proxy=False,
+            cache_dir=catalog.cache_dir,
+            stage_registry=stage_registry,
+            auto_raw_capture_sharpening=bool(st.autoRawCaptureSharpening),
+        )
         buf = io.BytesIO()
-        Image.fromarray(u8, mode="RGB").save(buf, format="JPEG", quality=90, subsampling=0)
+        pil_out.save(buf, format="JPEG", quality=90 if maxEdge > 400 else 84, subsampling=0)
+        jpeg_bytes = buf.getvalue()
+
+        if saveThumb and maxEdge <= 400:
+            try:
+                safe_vc = re.sub(r"[^a-zA-Z0-9_-]", "_", vc_id)
+                thumb_file = catalog.cache_dir / f"{safe_vc}_edited_thumb.jpg"
+                thumb_file.write_bytes(jpeg_bytes)
+            except Exception:
+                pass
+
         return Response(
-            content=buf.getvalue(),
+            content=jpeg_bytes,
             media_type="image/jpeg",
             headers={"Cache-Control": "private, max-age=120"},
         )
@@ -3183,11 +3153,13 @@ connect();
                 fit_mode=body.fitMode,
                 preview=True,
                 page_index=page_idx,
+                cache_dir=catalog.cache_dir,
+                stage_registry=stage_registry,
             )
             preview_img = pages[0]
             headers["X-Print-Total-Pages"] = str(total_pages)
         elif body.mode == "frame":
-            hero = render_graded_pil(items[0], max_edge=960, use_proxy=True)
+            hero = render_graded_pil(items[0], max_edge=960, use_proxy=True, cache_dir=catalog.cache_dir, stage_registry=stage_registry)
             preview_img = render_framed_photo(
                 hero,
                 items[0],
@@ -3213,7 +3185,7 @@ connect();
                 custom_date=body.customDate,
             )
         elif body.mode == "collage":
-            imgs = [render_graded_pil(it, max_edge=960, use_proxy=True) for it in items[:9]]
+            imgs = [render_graded_pil(it, max_edge=960, use_proxy=True, cache_dir=catalog.cache_dir, stage_registry=stage_registry) for it in items[:9]]
             collage_exif = (
                 format_exif_stamp(
                     items[0],
@@ -3254,7 +3226,7 @@ connect();
                 headers["X-Print-Collage-Layout"] = json.dumps(collage_layout, separators=(",", ":"))
         else:
             src_items = items[:6] if body.carouselLayout == "multi_strip" else items[:1]
-            imgs = [render_graded_pil(it, max_edge=1200, use_proxy=True) for it in src_items]
+            imgs = [render_graded_pil(it, max_edge=1200, use_proxy=True, cache_dir=catalog.cache_dir, stage_registry=stage_registry) for it in src_items]
             slides, guide_img = render_instagram_carousel_slides(
                 imgs,
                 slide_count=body.slideCount,
@@ -3301,6 +3273,8 @@ connect();
                 show_page_number=body.showPageNumber,
                 fit_mode=body.fitMode,
                 preview=False,
+                cache_dir=catalog.cache_dir,
+                stage_registry=stage_registry,
             )
             if body.contactFormat == "pdf":
                 pdf_path = out_dir / f"{safe_prefix}_ContactSheet.pdf"
@@ -3324,7 +3298,7 @@ connect();
             ext = "png" if body.frameFormat == "png" else "jpg"
             fmt = "PNG" if ext == "png" else "JPEG"
             for idx, it in enumerate(items, start=1):
-                pil_img = render_graded_pil(it, max_edge=2600, use_proxy=False, color_stage=c_stage, geo_stage=g_stage)
+                pil_img = render_graded_pil(it, max_edge=2600, use_proxy=False, cache_dir=catalog.cache_dir, stage_registry=stage_registry, color_stage=c_stage, geo_stage=g_stage)
                 framed = render_framed_photo(
                     pil_img,
                     it,
@@ -3361,7 +3335,7 @@ connect();
             c_stage = ColorToneStage()
             g_stage = GeometryStage()
             imgs = [
-                render_graded_pil(it, max_edge=2200, use_proxy=False, color_stage=c_stage, geo_stage=g_stage)
+                render_graded_pil(it, max_edge=2200, use_proxy=False, cache_dir=catalog.cache_dir, stage_registry=stage_registry, color_stage=c_stage, geo_stage=g_stage)
                 for it in items[:9]
             ]
             collage_exif = (
@@ -3412,7 +3386,7 @@ connect();
             c_stage = ColorToneStage()
             g_stage = GeometryStage()
             imgs = [
-                render_graded_pil(it, max_edge=3200, use_proxy=False, color_stage=c_stage, geo_stage=g_stage)
+                render_graded_pil(it, max_edge=3200, use_proxy=False, cache_dir=catalog.cache_dir, stage_registry=stage_registry, color_stage=c_stage, geo_stage=g_stage)
                 for it in src_items
             ]
             slides, _ = render_instagram_carousel_slides(

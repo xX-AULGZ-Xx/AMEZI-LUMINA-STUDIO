@@ -220,9 +220,10 @@ vec3 pivotedPowerSCurve3(vec3 c, float p, float k) {
 }
 
 vec3 filmicToSrgb(vec3 lin) {
-  float knee = 0.78;
+  float knee = 0.74;
+  float span = 1.0 - knee;
   vec3 over = max(lin - vec3(knee), vec3(0.0));
-  vec3 softLin = vec3(knee) + (1.0 - knee) * (1.0 - exp(-over / (1.0 - knee)));
+  vec3 softLin = vec3(knee) + span * (over / (over + vec3(span)));
   vec3 mapped = mix(lin, softLin, step(vec3(knee), lin));
   return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
 }
@@ -372,12 +373,13 @@ void main() {
 
     float evDelta = 0.0;
 
-    // Zone 1: Highlights (-100..+100) with Peak Specular Guard & Local Contrast Preservation
+    // Zone 1: Highlights (-100..+100) — Extended +3 EV Linear RAW Recovery with Peak Specular Guard
     if (abs(u_highlights) > 0.001) {
       float hiW = smoothstep(0.32, 0.66, pGuide);
       if (u_highlights < 0.0) {
-        float specGuard = 1.0 - 0.22 * smoothstep(0.76, 0.94, pLuma);
-        evDelta += (u_highlights / 100.0) * 2.15 * hiW * specGuard;
+        float specGuard = 1.0 - ((u_isLinear == 1) ? 0.14 : 0.22) * smoothstep(0.76, 0.94, pLuma);
+        float hiReach = (u_isLinear == 1) ? 2.75 : 2.15;
+        evDelta += (u_highlights / 100.0) * hiReach * hiW * specGuard;
         evDelta += (-u_highlights / 100.0) * 0.45 * hiW * clamp(detail, -0.25, 0.25);
       } else {
         evDelta += (u_highlights / 100.0) * 1.45 * hiW;
@@ -397,7 +399,7 @@ void main() {
         ? (0.03 + 0.97 * smoothstep(0.002, 0.025, pLuma))
         : (0.14 + 0.86 * smoothstep(0.0005, 0.008, pLuma));
       float shW = (1.0 - smoothstep(0.05, 0.38, pGuide)) * blackAnchor;
-      float shGain = (u_shadows > 0.0) ? 1.95 : 1.45;
+      float shGain = (u_shadows > 0.0) ? ((u_isLinear == 1) ? 2.25 : 1.95) : 1.45;
       evDelta += (u_shadows / 100.0) * shGain * shW;
       if (u_shadows > 0.0) {
         evDelta += (u_shadows / 100.0) * 0.35 * shW * clamp(detail, -0.20, 0.20);
@@ -1020,6 +1022,7 @@ uniform int u_compare;
 uniform float u_split;
 uniform vec4 u_sharpParams;     // amount(0..100), radius(0.5..3.0), threshold(0..100), haloSuppress(0..100)
 uniform vec3 u_presenceParams;  // texture(-100..100), structure(-100..100), clarity(-100..100)
+uniform vec3 u_denoiseParams;   // luminanceNR(0..100), luminanceDetail(0..100), colorNR(0..100)
 in vec2 v_uv;
 out vec4 outColor;
 
@@ -1050,10 +1053,122 @@ void main() {
     return;
   }
 
-  // 0. Phase 34: Real-Time 60fps Capture One Pro Presence (Texture / Structure / Clarity)
-  //    & Luminance-Only Halo-Suppressed Sharpening
+  // 0a. Phase 113: Real-Time 60fps BT.709 YCbCr Detail Noise Reduction (1:1 parity with Python float32)
   vec2 texel = 1.0 / max(u_canvasSize, vec2(1.0));
   float resScale = clamp(max(u_canvasSize.x, u_canvasSize.y) / 2048.0, 0.65, 2.5);
+  if (u_denoiseParams.x > 0.001 || u_denoiseParams.z > 0.001) {
+    float yC = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float crC = col.r - yC;
+    float cbC = col.b - yC;
+
+    // Color NR (Cb/Cr only — wider 2-ring chroma bilateral, zero luminance sharpness loss)
+    if (u_denoiseParams.z > 0.001) {
+      float cStr = clamp(u_denoiseParams.z, 0.0, 100.0) / 100.0;
+      float sigmaC = 0.05 + 0.22 * cStr;
+      float inv2SigC2 = 1.0 / (2.0 * sigmaC * sigmaC);
+      float rScaleC = min(resScale, 1.5);
+      vec2 step1 = texel * ((1.5 + 1.4 * cStr) * rScaleC);
+      vec2 step2 = texel * ((3.1 + 2.4 * cStr) * rScaleC);
+      float sumCr = crC;
+      float sumCb = cbC;
+      float sumW = 1.0;
+
+      vec2 dirs[8];
+      dirs[0] = vec2( 1.0,  0.0);
+      dirs[1] = vec2(-1.0,  0.0);
+      dirs[2] = vec2( 0.0,  1.0);
+      dirs[3] = vec2( 0.0, -1.0);
+      dirs[4] = vec2( 0.7071,  0.7071);
+      dirs[5] = vec2(-0.7071,  0.7071);
+      dirs[6] = vec2( 0.7071, -0.7071);
+      dirs[7] = vec2(-0.7071, -0.7071);
+
+      for (int i = 0; i < 8; i++) {
+        vec3 s1 = texture(u_mainTex, clamp(v_uv + dirs[i] * step1, vec2(0.0), vec2(1.0))).rgb;
+        float y1 = dot(s1, vec3(0.2126, 0.7152, 0.0722));
+        float cr1 = s1.r - y1;
+        float cb1 = s1.b - y1;
+        float d1 = (cr1 - crC) * (cr1 - crC) + (cb1 - cbC) * (cb1 - cbC);
+        float w1 = exp(-d1 * inv2SigC2) * 0.78;
+        sumCr += cr1 * w1;
+        sumCb += cb1 * w1;
+        sumW += w1;
+
+        vec3 s2 = texture(u_mainTex, clamp(v_uv + dirs[i] * step2, vec2(0.0), vec2(1.0))).rgb;
+        float y2 = dot(s2, vec3(0.2126, 0.7152, 0.0722));
+        float cr2 = s2.r - y2;
+        float cb2 = s2.b - y2;
+        float d2 = (cr2 - crC) * (cr2 - crC) + (cb2 - cbC) * (cb2 - cbC);
+        float w2 = exp(-d2 * inv2SigC2) * 0.48;
+        sumCr += cr2 * w2;
+        sumCb += cb2 * w2;
+        sumW += w2;
+      }
+      float cBlend = min(1.0, cStr * 1.15);
+      crC = mix(crC, sumCr / max(sumW, 1e-5), cBlend);
+      cbC = mix(cbC, sumCb / max(sumW, 1e-5), cBlend);
+    }
+
+    // Luminance NR (Y only — edge-preserving bilateral + Luminance Detail micro-contrast preservation)
+    if (u_denoiseParams.x > 0.001) {
+      float lStr = clamp(u_denoiseParams.x, 0.0, 100.0) / 100.0;
+      float detail = clamp(u_denoiseParams.y, 0.0, 100.0) / 100.0;
+      float sigmaY = (0.025 + 0.135 * lStr) * (1.28 - 0.68 * detail);
+      float inv2SigY2 = 1.0 / (2.0 * sigmaY * sigmaY);
+      float rScaleY = min(resScale, 1.6);
+      vec2 step1 = texel * ((1.1 + 1.0 * lStr) * rScaleY);
+      vec2 step2 = texel * ((2.2 + 1.8 * lStr) * rScaleY);
+      float sumY = yC;
+      float sumWY = 1.0;
+
+      vec2 dirs[8];
+      dirs[0] = vec2( 1.0,  0.0);
+      dirs[1] = vec2(-1.0,  0.0);
+      dirs[2] = vec2( 0.0,  1.0);
+      dirs[3] = vec2( 0.0, -1.0);
+      dirs[4] = vec2( 0.7071,  0.7071);
+      dirs[5] = vec2(-0.7071,  0.7071);
+      dirs[6] = vec2( 0.7071, -0.7071);
+      dirs[7] = vec2(-0.7071, -0.7071);
+
+      float yL = 0.0;
+      float yR = 0.0;
+      float yU = 0.0;
+      float yD = 0.0;
+      for (int i = 0; i < 8; i++) {
+        float y1 = sampleLuma(v_uv + dirs[i] * step1);
+        if (i == 0) yR = y1;
+        else if (i == 1) yL = y1;
+        else if (i == 2) yU = y1;
+        else if (i == 3) yD = y1;
+        float dy1 = y1 - yC;
+        float w1 = exp(-(dy1 * dy1) * inv2SigY2) * 0.80;
+        sumY += y1 * w1;
+        sumWY += w1;
+
+        float y2 = sampleLuma(v_uv + dirs[i] * step2);
+        float dy2 = y2 - yC;
+        float w2 = exp(-(dy2 * dy2) * inv2SigY2) * 0.45;
+        sumY += y2 * w2;
+        sumWY += w2;
+      }
+      float yDn = sumY / max(sumWY, 1e-5);
+      if (detail > 0.001) {
+        float grad = length(vec2(yR - yL, yU - yD)) * 2.0;
+        float edgeGate = clamp((grad - 0.035) / 0.10, 0.0, 1.0);
+        yDn = clamp(yDn + (yC - yDn) * edgeGate * (detail * 0.72), 0.0, 1.0);
+      }
+      yC = mix(yC, yDn, lStr * 0.88);
+    }
+
+    float rOut = yC + crC;
+    float bOut = yC + cbC;
+    float gOut = (yC - 0.2126 * rOut - 0.0722 * bOut) * (1.0 / 0.7152);
+    col = clamp(vec3(rOut, gOut, bOut), 0.0, 1.0);
+  }
+
+  // 0. Phase 34: Real-Time 60fps Capture One Pro Presence (Texture / Structure / Clarity)
+  //    & Luminance-Only Halo-Suppressed Sharpening
   float y0 = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float deltaY = 0.0;
 
@@ -2217,8 +2332,13 @@ export class WebGLDevelopEngine {
     const texVal = b.texture ?? 0;
     const structVal = b.structure ?? 0;
     const clarVal = b.clarity ?? 0;
+    const lumaNr = det?.noiseReduction ?? 0;
+    const lumaNrDetail = det?.noiseReductionDetail ?? 50;
+    const colorNr = det?.colorNoiseReduction ?? 0;
     const needDetail =
       effSharpAmt > 0.001 ||
+      lumaNr > 0.001 ||
+      colorNr > 0.001 ||
       Math.abs(texVal) > 0.001 ||
       Math.abs(structVal) > 0.001 ||
       Math.abs(clarVal) > 0.001;
@@ -2411,6 +2531,7 @@ export class WebGLDevelopEngine {
       effSharpThr,
       effHaloSup
     );
+    gl.uniform3f(ou("u_denoiseParams"), lumaNr, lumaNrDetail, colorNr);
     gl.uniform3f(
       ou("u_presenceParams"),
       texVal,

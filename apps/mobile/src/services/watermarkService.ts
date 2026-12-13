@@ -18,7 +18,9 @@ export function computeWatermarkRect(
   boxW: number,
   boxH: number,
   position: WatermarkPosition,
-  marginPct: number
+  marginPct: number,
+  offsetXPct = 0,
+  offsetYPct = 0
 ): WatermarkRect {
   const shortEdge = Math.min(imgW, imgH);
   const margin = Math.round((Math.max(0, Math.min(20, marginPct)) / 100) * shortEdge);
@@ -34,6 +36,11 @@ export function computeWatermarkRect(
   let y = margin;
   if (vAlign === "mid") y = Math.round((imgH - boxH) / 2);
   else if (vAlign === "bottom") y = Math.round(imgH - boxH - margin);
+
+  const dx = Math.round((Math.max(-50, Math.min(50, offsetXPct || 0)) / 100) * imgW);
+  const dy = Math.round((Math.max(-50, Math.min(50, offsetYPct || 0)) / 100) * imgH);
+  x += dx;
+  y += dy;
 
   return {
     x: Math.max(0, Math.min(imgW - boxW, x)),
@@ -75,7 +82,16 @@ export async function applyWatermarkToCanvas(
     const metrics = ctx.measureText(wm.text.trim());
     const boxW = Math.ceil(metrics.width);
     const boxH = Math.ceil(fontPx * 1.15);
-    const rect = computeWatermarkRect(w, h, boxW, boxH, wm.position, wm.marginPct ?? 3);
+    const rect = computeWatermarkRect(
+      w,
+      h,
+      boxW,
+      boxH,
+      wm.position,
+      wm.marginPct ?? 3,
+      wm.offsetXPct ?? 0,
+      wm.offsetYPct ?? 0
+    );
 
     ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
     ctx.shadowBlur = Math.max(2, Math.round(fontPx * 0.16));
@@ -90,7 +106,16 @@ export async function applyWatermarkToCanvas(
       const aspect = logo.naturalHeight > 0 ? logo.naturalWidth / logo.naturalHeight : 1;
       const boxW = targetW;
       const boxH = Math.max(16, Math.round(targetW / aspect));
-      const rect = computeWatermarkRect(w, h, boxW, boxH, wm.position, wm.marginPct ?? 3);
+      const rect = computeWatermarkRect(
+      w,
+      h,
+      boxW,
+      boxH,
+      wm.position,
+      wm.marginPct ?? 3,
+      wm.offsetXPct ?? 0,
+      wm.offsetYPct ?? 0
+    );
       ctx.drawImage(logo, rect.x, rect.y, rect.w, rect.h);
     } catch {
       // ignore corrupted logo

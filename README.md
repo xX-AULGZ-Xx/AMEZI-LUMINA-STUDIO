@@ -1,10 +1,24 @@
-# AMEZI Lumina Studio (`v2.8.4`) & Mobile (`v1.8.2`)
+# AMEZI Lumina Studio (`v2.8.5`) & Mobile (`v1.8.3`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.4` · Mobile `v1.8.2`)
+## Key Highlights (Desktop `v2.8.5` · Mobile `v1.8.3`)
+
+### Pro 16-bit RAW Depth, Adobe RGB RAW Support, 60fps YCbCr Detail Denoise, Unified WYSIWYG & Watermark X/Y (`v2.8.5` · `mobile-v1.8.3`)
+- **Pro 16-bit RAW Depth (`+3 EV` Wide-Gamut ProPhoto + Full Demosaic — `v2.8.5`):**
+  - Decodes RAW files via **Full 16-bit DCB+Enhance / AHD Demosaic** (`half_size=False` by default, configurable `High / Fast` in **Settings → Import & Export**) into **Wide-Gamut ProPhoto RGB** with **`+3 full stops` (`[0..8.0]`) unclipped highlight headroom** + ACES-style **Smooth Reference Gamut Compression**, paired with upgraded `Highlights -100` (`2.75 EV`), `Shadows +100` (`2.25 EV`), and smooth rational **Filmic Shoulder (`knee = 0.74`)** across Desktop WebGL2, Python Export, and Mobile (`mobile-v1.8.3`).
+- **Adobe RGB (1998) RAW Auto-Support (`_MG_*.CR2` / `_DSC*.ARW` / `_DSC*.NEF` — Desktop & Mobile):**
+  - Automatically detects Adobe RGB embedded previews via **ICC Profile (`Adobe RGB`)**, **EXIF (`InteropIndex == R03` / `ColorSpace == 2`)**, and **DCF 2.0 leading-underscore filenames** while respecting explicit sRGB tags, and converts them analytically to sRGB (gamma `563/256` + 3×3 matrix + smooth gamut compression) across **Desktop (`raw_loader.py` + `camera_profiles.py` `_cam_curve256_v3.npy` + Refresh Camera Thumbs)** AND **Mobile (`RawPreviewExtractor.java` + `rawPreviewJs.ts`)** — eliminating dull/greenish-flat previews in Library, Filmstrip, and Camera Match.
+- **Real-Time 60fps BT.709 YCbCr Detail RAW Denoise (Desktop & Mobile):**
+  - Adds Lightroom-standard **Luminance NR (`0–100`)**, **Luminance Detail (`0–100`, default `50`)**, and **Color NR (`0–100`)** sliders with **Zero-Extra-FBO 60fps WebGL2 GPU Denoise** (Desktop & Mobile) and **100% 16-bit Float32 YCbCr Python Export** (`apply_detail_denoise_f32`) + `.xmp` preset sync (`LuminanceSmoothing`, `LuminanceNoiseReductionDetail`, `ColorNoiseReduction`). Color NR wipes out high-ISO purple/green blotches on `Cb/Cr` with zero sharpness loss, while Luminance Detail protects hair, eyes, and fabric micro-texture.
+- **Interactive Watermark Position X / Y (Drag-to-Move + Fine Sliders — Desktop & Mobile):**
+  - Adds `offsetXPct` & `offsetYPct` (`-50%..+50%`) with automatic edge clamping to both Desktop **Batch Export** and Mobile **Export / Settings** — supports **direct click/touch drag on the Live Preview canvas** plus fine **Position X / Position Y** sliders (double-click or tap any 9-point anchor to reset offset to `0%`).
+- **Unified 100% WYSIWYG Rendering & Print & Social Studio UX Overhaul (`v2.8.5`):**
+  - Unified `render_graded_pil()` (with 32-slot RAM LRU cache) powers **Print & Social**, **Library Loupe/Survey**, **Backdrop**, and **Batch Export** through the exact same full 16-bit Linear RAW + Camera Match + 3D LUT + AI + Local Masks pipeline as Develop, plus background edited-thumbnail auto-sync after Paste/Sync/Preset.
+  - Streamlined **Print & Social Studio** with a 4-tab Right Inspector (`Layout | Style | Photos | Output`), sticky `Copy (Ctrl+C)` + `Export` footer, Filmstrip → Collage Slot Drag & Drop, 1-click Slot Swap, click-to-preview Photo Queue + `< Photo 1/N >` navigation, native Output Folder **Browse** picker, 1-click **Re-decode RAW**, and auto-persisted studio preferences.
+  - Polished **Pro Live Tethering Studio** modal layout (cleanly aligned inputs, segmented controls, and Port/Test row).
 
 ### Sony `-PC-` Orange Fix (BIONZ XR `v300` & BIONZ X `v200`) & Nikon D750 USB-C OTG Hardening (`mobile-v1.8.2`)
 - **Sony Alpha / ZV / FX USB-C OTG `-PC-` Orange → White Fix:** Switched Android USB Bulk transfers to kernel-safe **16KB (`16384B`) chunks**, fixed USB **ZLP (`n == 0`)** & **`0xFFFFFFFF` streaming container** handling, added `CLEAR_FEATURE(ENDPOINT_HALT)` + stale MTP pipe drain, auto-probed both **`v300 (0x012C)`** (A7 IV, A7C II, A7R V, A6700, FX3, ZV-E1) and **`v200 (0x00C8)`** (A7 III, A7C, A6400, ZV-E10) with immediate post-connect `0x9209` property sync (`[0]` / `[]` / `[0,0]`) so `-PC-` reliably turns **WHITE**, and added USB **Interrupt-IN (`0xC202`)** event listening.

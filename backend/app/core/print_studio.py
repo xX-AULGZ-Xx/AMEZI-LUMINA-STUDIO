@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +14,12 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from app.core.raw_loader import load_image_float32
+from app.core.raw_loader import is_raw_file, linear16_cache_path, load_image_float32, load_raw_linear_scene
 from app.core.recipe import EditRecipe
-from app.pipeline.base import PipelineContext
+from app.pipeline.base import PipelineContext, StageRegistry
 from app.pipeline.color_tone import ColorToneStage
 from app.pipeline.geometry import GeometryStage
+from app.pipeline.local_masks import apply_local_masks
 
 
 PAPER_INCHES: dict[str, tuple[float, float]] = {
@@ -199,24 +204,123 @@ def format_exif_stamp(
     return " · ".join(parts)
 
 
+_GRADED_PIL_CACHE: OrderedDict[tuple[str, str, int, int, str, int, bool, bool], Image.Image] = OrderedDict()
+_GRADED_PIL_CACHE_LOCK = threading.Lock()
+_GRADED_PIL_CACHE_MAX = 32
+
+
+def invalidate_print_graded_cache(item_id: str | None = None) -> None:
+    """Clear cached Print & Social / Preview graded PIL images (all or for a specific item after RAW re-decode)."""
+    with _GRADED_PIL_CACHE_LOCK:
+        if not item_id:
+            _GRADED_PIL_CACHE.clear()
+            return
+        keys = [k for k in _GRADED_PIL_CACHE.keys() if k[0] == str(item_id)]
+        for k in keys:
+            _GRADED_PIL_CACHE.pop(k, None)
+
+
 def render_graded_pil(
     item: dict[str, Any],
     *,
     max_edge: int = 1600,
     use_proxy: bool = False,
+    cache_dir: Path | None = None,
+    stage_registry: StageRegistry | None = None,
+    auto_raw_capture_sharpening: bool = False,
     color_stage: ColorToneStage | None = None,
     geo_stage: GeometryStage | None = None,
 ) -> Image.Image:
-    """Load an item's pixels and apply its saved non-destructive ColorTone + Geometry EditRecipe."""
-    recipe = EditRecipe.model_validate(item.get("recipe") or {})
-    src_path = Path(item.get("proxyPath") or item.get("filePath") or "") if use_proxy else Path(item.get("filePath") or "")
+    """Single unified 16-bit full-develop renderer shared by Develop preview, Library Loupe/Survey,
+    Print & Social Studio, and Batch Export Preview.
+
+    When `stage_registry` is provided, executes the exact full Develop/Export stage sequence
+    (spot_heal -> geometry -> color_tone -> AI retouch/sky/backdrop/blur -> local_masks) with a
+    thread-safe 32-entry RAM LRU cache for instant (~10ms) cross-page hits.
+    """
+    recipe_dict = item.get("recipe") or {}
+    file_path = Path(item.get("filePath") or "")
+    proxy_path = Path(item.get("proxyPath") or "")
+    file_hash = str(item.get("fileHash") or "")
+    is_raw = file_path.exists() and is_raw_file(file_path)
+
+    linear_cache_path: Path | None = None
+    linear_mtime_ns = 0
+    if is_raw and cache_dir is not None and file_hash:
+        cpath = linear16_cache_path(cache_dir, file_hash, 2048)
+        if cpath.exists():
+            linear_cache_path = cpath
+            try:
+                linear_mtime_ns = cpath.stat().st_mtime_ns
+            except OSError:
+                linear_mtime_ns = 0
+
+    src_path = file_path if is_raw else (proxy_path if (use_proxy and proxy_path.exists()) else file_path)
     if not src_path.exists():
-        src_path = Path(item.get("proxyPath") or item.get("filePath") or "")
+        src_path = proxy_path if proxy_path.exists() else file_path
+
+    try:
+        mtime_ns = src_path.stat().st_mtime_ns if src_path.exists() else 0
+    except OSError:
+        mtime_ns = 0
+
+    recipe_sig = hashlib.sha1(
+        json.dumps(recipe_dict, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+    full_pipe = stage_registry is not None
+    cache_key = (
+        str(item.get("id") or ""),
+        str(src_path),
+        mtime_ns,
+        linear_mtime_ns,
+        recipe_sig,
+        int(max_edge),
+        bool(use_proxy),
+        full_pipe,
+    )
+
+    with _GRADED_PIL_CACHE_LOCK:
+        cached = _GRADED_PIL_CACHE.get(cache_key)
+        if cached is not None:
+            _GRADED_PIL_CACHE.move_to_end(cache_key)
+            return cached.copy()
+
+    recipe = EditRecipe.model_validate(recipe_dict)
 
     img_f32: np.ndarray | None = None
     is_linear = False
-    if use_proxy and src_path.exists():
-        bgr = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
+
+    if is_raw:
+        # 1. Reuse pre-decoded 2048px 16-bit Linear RAW cache (~15ms) for previews or <=2048px exports
+        if linear_cache_path is not None and (use_proxy or max_edge <= 2048):
+            try:
+                cached_arr = np.load(linear_cache_path)
+                if cached_arr.ndim == 3 and cached_arr.shape[2] == 3:
+                    arr = cached_arr.astype(np.float32, copy=False)
+                    h, w = arr.shape[:2]
+                    longest = max(h, w)
+                    if longest > max_edge:
+                        sc = max_edge / float(longest)
+                        arr = cv2.resize(
+                            arr,
+                            (max(16, int(round(w * sc))), max(16, int(round(h * sc)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    img_f32 = arr
+                    is_linear = True
+            except Exception:
+                img_f32 = None
+
+        # 2. High-res export (>2048px) or cold RAW without 16-bit cache yet -> 16-bit Linear RAW decode
+        if img_f32 is None:
+            try:
+                img_f32 = load_raw_linear_scene(file_path, max_edge=max_edge, raw_settings=recipe.raw)
+                is_linear = True
+            except Exception:
+                img_f32 = None
+
+    if img_f32 is None and use_proxy and proxy_path.exists():
+        bgr = cv2.imread(str(proxy_path), cv2.IMREAD_COLOR)
         if bgr is not None and bgr.size > 0:
             h, w = bgr.shape[:2]
             longest = max(h, w)
@@ -224,19 +328,72 @@ def render_graded_pil(
                 sc = max_edge / float(longest)
                 bgr = cv2.resize(bgr, (max(16, int(w * sc)), max(16, int(h * sc))), interpolation=cv2.INTER_AREA)
             img_f32 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            is_linear = False
 
     if img_f32 is None:
         img_f32 = load_image_float32(src_path, max_edge=max_edge, raw_settings=recipe.raw)
         is_linear = False
 
-    c_stage = color_stage or ColorToneStage()
-    g_stage = geo_stage or GeometryStage()
-    ctx = PipelineContext(metadata={"is_linear_raw": is_linear, "src_path": str(src_path)})
-    out = c_stage.run(img_f32, recipe, ctx)
-    ctx.metadata["is_linear_raw"] = False
-    out = g_stage.run(out, recipe, ctx)
+    ctx = PipelineContext(
+        image_hash=file_hash,
+        metadata={
+            "is_linear_raw": is_linear,
+            "src_path": str(file_path if file_path.exists() else src_path),
+            "cache_dir": str(cache_dir) if cache_dir else "",
+            "auto_raw_capture_sharpening": bool(auto_raw_capture_sharpening),
+            "camera_model": item.get("cameraModel"),
+            "lens_model": item.get("lensModel"),
+            "focal_length": item.get("focalLength"),
+            "aperture": item.get("aperture"),
+        },
+    )
+
+    if stage_registry is not None:
+        if is_linear:
+            out = stage_registry._stages["spot_heal"].run(img_f32, recipe, ctx)
+            out = stage_registry._stages["geometry"].run(out, recipe, ctx)
+            out = stage_registry._stages["color_tone"].run(out, recipe, ctx)
+            ctx.metadata["is_linear_raw"] = False
+            for st_name in (
+                "ai_denoise",
+                "face_parse",
+                "face_reshape",
+                "body_reshape",
+                "skin_retouch",
+                "makeup",
+                "backdrop_replace",
+                "sky_replace",
+                "relighting",
+                "lens_blur",
+                "color_transfer",
+            ):
+                if st_name in stage_registry._stages:
+                    out = stage_registry._stages[st_name].run(out, recipe, ctx)
+        else:
+            out = stage_registry.run_all(img_f32, recipe, ctx)
+        if recipe.masks:
+            out = apply_local_masks(out, recipe.masks, ctx.masks)
+    else:
+        c_stage = color_stage or ColorToneStage()
+        g_stage = geo_stage or GeometryStage()
+        out = g_stage.run(img_f32, recipe, ctx) if is_linear else img_f32
+        out = c_stage.run(out, recipe, ctx)
+        ctx.metadata["is_linear_raw"] = False
+        if not is_linear:
+            out = g_stage.run(out, recipe, ctx)
+        if recipe.masks:
+            out = apply_local_masks(out, recipe.masks, ctx.masks)
+
     u8 = np.clip(np.round(out * 255.0), 0, 255).astype(np.uint8)
-    return Image.fromarray(u8, mode="RGB")
+    result = Image.fromarray(u8, mode="RGB")
+
+    with _GRADED_PIL_CACHE_LOCK:
+        _GRADED_PIL_CACHE[cache_key] = result
+        _GRADED_PIL_CACHE.move_to_end(cache_key)
+        while len(_GRADED_PIL_CACHE) > _GRADED_PIL_CACHE_MAX:
+            _GRADED_PIL_CACHE.popitem(last=False)
+
+    return result.copy()
 
 
 def _fit_image(img: Image.Image, target_w: int, target_h: int, mode: str = "contain") -> Image.Image:
@@ -266,6 +423,9 @@ def render_contact_sheet_pages(
     fit_mode: str = "contain",
     preview: bool = False,
     page_index: int | None = None,
+    cache_dir: Path | None = None,
+    stage_registry: StageRegistry | None = None,
+    auto_raw_capture_sharpening: bool = False,
 ) -> list[Image.Image]:
     """Render one or more Contact Sheet pages as RGB PIL Images."""
     w_in, h_in = PAPER_INCHES.get(paper_size, PAPER_INCHES["a4_portrait"])
@@ -351,6 +511,9 @@ def render_contact_sheet_pages(
                     item,
                     max_edge=cell_max_edge,
                     use_proxy=preview,
+                    cache_dir=cache_dir,
+                    stage_registry=stage_registry,
+                    auto_raw_capture_sharpening=auto_raw_capture_sharpening,
                     color_stage=c_stage,
                     geo_stage=g_stage,
                 )

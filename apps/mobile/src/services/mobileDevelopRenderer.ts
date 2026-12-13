@@ -273,6 +273,10 @@ uniform vec2 u_cgBlendBal;
 uniform vec3 u_maskAdj;
 uniform vec2 u_maskAdj2;
 
+// Phase 114: Detail Noise Reduction (luminanceNR, luminanceDetail, colorNR) + texture size
+uniform vec3 u_denoiseParams;
+uniform vec2 u_texSize;
+
 vec3 rgb2hsl(vec3 c) {
   float mx = max(c.r, max(c.g, c.b));
   float mn = min(c.r, min(c.g, c.b));
@@ -360,21 +364,110 @@ void main() {
     return;
   }
 
+  // Phase 114: Zero-Extra-FBO 60fps BT.709 YCbCr Detail Noise Reduction (Color NR + Luminance NR + Detail)
+  if (u_denoiseParams.x > 0.001 || u_denoiseParams.z > 0.001) {
+    vec2 texel = 1.0 / max(u_texSize, vec2(1.0));
+    float resScale = clamp(max(u_texSize.x, u_texSize.y) / 2048.0, 0.65, 2.0);
+    float yC = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float crC = col.r - yC;
+    float cbC = col.b - yC;
+
+    vec2 dirs[8];
+    dirs[0] = vec2( 1.0,  0.0);
+    dirs[1] = vec2(-1.0,  0.0);
+    dirs[2] = vec2( 0.0,  1.0);
+    dirs[3] = vec2( 0.0, -1.0);
+    dirs[4] = vec2( 0.7071,  0.7071);
+    dirs[5] = vec2(-0.7071,  0.7071);
+    dirs[6] = vec2( 0.7071, -0.7071);
+    dirs[7] = vec2(-0.7071, -0.7071);
+
+    // Color NR (Cb/Cr only — wider step, zero luminance sharpness loss)
+    if (u_denoiseParams.z > 0.001) {
+      float cStr = clamp(u_denoiseParams.z, 0.0, 100.0) / 100.0;
+      float sigmaC = 0.05 + 0.22 * cStr;
+      float inv2SigC2 = 1.0 / (2.0 * sigmaC * sigmaC);
+      vec2 stepC = texel * ((2.0 + 2.2 * cStr) * resScale);
+      float sumCr = crC;
+      float sumCb = cbC;
+      float sumW = 1.0;
+      for (int i = 0; i < 8; i++) {
+        vec3 s = texture(u_tex, clamp(uv + dirs[i] * stepC, vec2(0.0), vec2(1.0))).rgb;
+        float ys = dot(s, vec3(0.2126, 0.7152, 0.0722));
+        float crs = s.r - ys;
+        float cbs = s.b - ys;
+        float d = (crs - crC) * (crs - crC) + (cbs - cbC) * (cbs - cbC);
+        float w = exp(-d * inv2SigC2) * 0.72;
+        sumCr += crs * w;
+        sumCb += cbs * w;
+        sumW += w;
+      }
+      float cBlend = min(1.0, cStr * 1.15);
+      crC = mix(crC, sumCr / max(sumW, 1e-5), cBlend);
+      cbC = mix(cbC, sumCb / max(sumW, 1e-5), cBlend);
+    }
+
+    // Luminance NR (Y only — edge-preserving bilateral + Luminance Detail micro-contrast preservation)
+    if (u_denoiseParams.x > 0.001) {
+      float lStr = clamp(u_denoiseParams.x, 0.0, 100.0) / 100.0;
+      float detail = clamp(u_denoiseParams.y, 0.0, 100.0) / 100.0;
+      float sigmaY = (0.025 + 0.135 * lStr) * (1.28 - 0.68 * detail);
+      float inv2SigY2 = 1.0 / (2.0 * sigmaY * sigmaY);
+      vec2 stepY = texel * ((1.2 + 1.4 * lStr) * resScale);
+      float sumY = yC;
+      float sumWY = 1.0;
+      float yR = yC;
+      float yL = yC;
+      float yU = yC;
+      float yD = yC;
+      for (int i = 0; i < 8; i++) {
+        vec3 s = texture(u_tex, clamp(uv + dirs[i] * stepY, vec2(0.0), vec2(1.0))).rgb;
+        float ys = dot(s, vec3(0.2126, 0.7152, 0.0722));
+        if (i == 0) yR = ys;
+        else if (i == 1) yL = ys;
+        else if (i == 2) yU = ys;
+        else if (i == 3) yD = ys;
+        float dy = ys - yC;
+        float w = exp(-(dy * dy) * inv2SigY2) * 0.78;
+        sumY += ys * w;
+        sumWY += w;
+      }
+      float yDn = sumY / max(sumWY, 1e-5);
+      if (detail > 0.001) {
+        float grad = length(vec2(yR - yL, yU - yD)) * 2.0;
+        float edgeGate = clamp((grad - 0.035) / 0.10, 0.0, 1.0);
+        yDn = clamp(yDn + (yC - yDn) * edgeGate * (detail * 0.72), 0.0, 1.0);
+      }
+      yC = mix(yC, yDn, lStr * 0.88);
+    }
+
+    float rOut = yC + crC;
+    float bOut = yC + cbC;
+    float gOut = (yC - 0.2126 * rOut - 0.0722 * bOut) * (1.0 / 0.7152);
+    col = clamp(vec3(rOut, gOut, bOut), 0.0, 1.0);
+  }
+
   // Linearize approximate sRGB -> Linear (guard >= 1e-5 so pow() never yields NaN on Mali/Adreno!)
   vec3 lin = pow(max(col, vec3(1e-5)), vec3(2.2));
   lin = max(vec3(1e-5), u_wbMat * lin);
   lin *= pow(2.0, u_exposure);
-  col = pow(clamp(lin, vec3(1e-5), vec3(1.0)), vec3(1.0 / 2.2));
+  // Phase 114 + Phase 111: Smooth Rational Filmic Highlight Shoulder (knee = 0.74)
+  float knee = 0.74;
+  float span = 1.0 - knee;
+  vec3 over = max(lin - vec3(knee), vec3(0.0));
+  vec3 shoulder = vec3(knee) + vec3(span) * (over / (over + vec3(span)));
+  vec3 mapped = mix(lin, shoulder, step(vec3(knee), lin));
+  col = pow(clamp(mapped, vec3(1e-5), vec3(1.0)), vec3(1.0 / 2.2));
 
-  // 4-Zone HDR (Highlights, Shadows, Whites, Blacks)
+  // 4-Zone HDR (Highlights, Shadows, Whites, Blacks — extended linear-feel headroom)
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  float hiMask = smoothstep(0.45, 0.95, luma);
-  float shMask = 1.0 - smoothstep(0.05, 0.55, luma);
+  float hiMask = smoothstep(0.42, 0.96, luma);
+  float shMask = 1.0 - smoothstep(0.04, 0.56, luma);
   float whMask = smoothstep(0.70, 1.0, luma);
   float blMask = 1.0 - smoothstep(0.0, 0.28, luma);
 
-  float delta = (u_highlights / 100.0) * 0.35 * hiMask
-              + (u_shadows / 100.0) * 0.38 * shMask
+  float delta = (u_highlights / 100.0) * 0.40 * hiMask
+              + (u_shadows / 100.0) * 0.42 * shMask
               + (u_whites / 100.0) * 0.25 * whMask
               + (u_blacks / 100.0) * 0.22 * blMask;
   col = clamp(col + delta, 0.0, 1.0);
@@ -840,6 +933,18 @@ export class MobileDevelopRenderer {
       gl.uniform1f(u("u_vibrance"), b.vibrance ?? 0);
       gl.uniform1f(u("u_saturation"), b.saturation ?? 0);
       gl.uniform1f(u("u_clarity"), (b.clarity ?? 0) + (b.dehaze ?? 0) * 0.5);
+      const det = recipe.detail;
+      gl.uniform3f(
+        u("u_denoiseParams"),
+        det?.noiseReduction ?? 0,
+        det?.noiseReductionDetail ?? 50,
+        det?.colorNoiseReduction ?? 0
+      );
+      gl.uniform2f(
+        u("u_texSize"),
+        Math.max(1, this.currentImg?.naturalWidth || gl.canvas.width),
+        Math.max(1, this.currentImg?.naturalHeight || gl.canvas.height)
+      );
 
       gl.uniformMatrix3fv(u("u_wbMat"), false, computeBradfordWbGlMat3(b.temperature ?? 0, b.tint ?? 0));
 

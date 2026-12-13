@@ -70,6 +70,7 @@ class DetailSettings(BaseModel):
     sharpeningThreshold: float = Field(default=12.0, ge=0.0, le=100.0)
     haloSuppression: float = Field(default=35.0, ge=0.0, le=100.0)
     noiseReduction: float = Field(default=0.0, ge=0.0, le=100.0)
+    noiseReductionDetail: float = Field(default=50.0, ge=0.0, le=100.0)
     colorNoiseReduction: float = Field(default=0.0, ge=0.0, le=100.0)
 
 
@@ -448,6 +449,8 @@ class WatermarkSettings(BaseModel):
     ] = "bottom-right"
     scale: float = Field(default=0.15, ge=0.005, le=1.5)
     marginPct: float = Field(default=3.0, ge=0.0, le=25.0)
+    offsetXPct: float = Field(default=0.0, ge=-50.0, le=50.0)
+    offsetYPct: float = Field(default=0.0, ge=-50.0, le=50.0)
 
 
 class ExportSettings(BaseModel):

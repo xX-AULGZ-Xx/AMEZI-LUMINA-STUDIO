@@ -61,6 +61,8 @@ const DEFAULT_SETTINGS: ExportSettings = {
     position: "bottom-right",
     scale: 0.15,
     marginPct: 3.0,
+    offsetXPct: 0,
+    offsetYPct: 0,
   },
 };
 
@@ -211,8 +213,16 @@ const ExportStagePreview: React.FC<{
   photoUrl: string | null;
   fallbackUrl?: string | null;
   watermark: ExportSettings["watermark"];
-}> = ({ photoUrl, fallbackUrl, watermark }) => {
+  onWatermarkOffsetChange?: (offsetXPct: number, offsetYPct: number) => void;
+}> = ({ photoUrl, fallbackUrl, watermark, onWatermarkOffsetChange }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const wmDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
   const [stageBox, setStageBox] = useState({ w: 640, h: 440 });
   const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
@@ -281,6 +291,8 @@ const ExportStagePreview: React.FC<{
   const marginPx = Math.max(0, minSide * ((watermark.marginPct ?? 3) / 100));
   const fontSizePx = Math.max(3, minSide * watermark.scale * 0.35);
   const logoWidthPx = Math.max(4, fitW * watermark.scale);
+  const offsetXPx = ((watermark.offsetXPct ?? 0) / 100) * fitW;
+  const offsetYPx = ((watermark.offsetYPct ?? 0) / 100) * fitH;
 
   const pos = watermark.position;
   const justifyContent = pos.endsWith("-left")
@@ -363,9 +375,40 @@ const ExportStagePreview: React.FC<{
           </div>
         )}
 
-        {/* Exact 1:1 WYSIWYG Watermark Overlay */}
+        {/* Exact 1:1 WYSIWYG Watermark Overlay (supports click-drag X/Y positioning) */}
         {watermark.enabled && (
           <div
+            onPointerDown={(e) => {
+              if (!onWatermarkOffsetChange) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              wmDragRef.current = {
+                pointerId: e.pointerId,
+                startX: e.clientX,
+                startY: e.clientY,
+                origX: watermark.offsetXPct ?? 0,
+                origY: watermark.offsetYPct ?? 0,
+              };
+            }}
+            onPointerMove={(e) => {
+              const drag = wmDragRef.current;
+              if (!drag || drag.pointerId !== e.pointerId || !onWatermarkOffsetChange) return;
+              const dxPct = ((e.clientX - drag.startX) / Math.max(20, fitW)) * 100;
+              const dyPct = ((e.clientY - drag.startY) / Math.max(20, fitH)) * 100;
+              const nextX = Math.max(-50, Math.min(50, Math.round((drag.origX + dxPct) * 2) / 2));
+              const nextY = Math.max(-50, Math.min(50, Math.round((drag.origY + dyPct) * 2) / 2));
+              onWatermarkOffsetChange(nextX, nextY);
+            }}
+            onPointerUp={(e) => {
+              if (wmDragRef.current?.pointerId === e.pointerId) {
+                wmDragRef.current = null;
+              }
+            }}
+            onPointerCancel={(e) => {
+              if (wmDragRef.current?.pointerId === e.pointerId) {
+                wmDragRef.current = null;
+              }
+            }}
+            title={onWatermarkOffsetChange ? "Drag to move watermark X / Y" : undefined}
             style={{
               position: "absolute",
               inset: 0,
@@ -373,36 +416,45 @@ const ExportStagePreview: React.FC<{
               display: "flex",
               justifyContent,
               alignItems,
-              pointerEvents: "none",
+              pointerEvents: onWatermarkOffsetChange ? "auto" : "none",
+              cursor: onWatermarkOffsetChange ? "grab" : "default",
+              overflow: "hidden",
             }}
           >
-            {watermark.mode === "image" && watermark.imagePath ? (
-              <img
-                src={studioApi.watermarkLogoUrl(watermark.imagePath)}
-                alt="Logo watermark"
-                style={{
-                  width: `${logoWidthPx}px`,
-                  height: "auto",
-                  opacity: watermark.opacity,
-                  objectFit: "contain",
-                  display: "block",
-                }}
-              />
-            ) : (
-              <span
-                style={{
-                  fontFamily: "Arial, sans-serif",
-                  fontSize: `${fontSizePx}px`,
-                  lineHeight: 1.15,
-                  color: `rgba(255, 255, 255, ${watermark.opacity})`,
-                  textShadow: `1px 1px 2px rgba(0, 0, 0, ${watermark.opacity * 0.65})`,
-                  whiteSpace: "nowrap",
-                  userSelect: "none",
-                }}
-              >
-                {watermark.text || "AMEZI Lumina Studio"}
-              </span>
-            )}
+            <div
+              style={{
+                transform: `translate(${offsetXPx}px, ${offsetYPx}px)`,
+                pointerEvents: "none",
+              }}
+            >
+              {watermark.mode === "image" && watermark.imagePath ? (
+                <img
+                  src={studioApi.watermarkLogoUrl(watermark.imagePath)}
+                  alt="Logo watermark"
+                  style={{
+                    width: `${logoWidthPx}px`,
+                    height: "auto",
+                    opacity: watermark.opacity,
+                    objectFit: "contain",
+                    display: "block",
+                  }}
+                />
+              ) : (
+                <span
+                  style={{
+                    fontFamily: "Arial, sans-serif",
+                    fontSize: `${fontSizePx}px`,
+                    lineHeight: 1.15,
+                    color: `rgba(255, 255, 255, ${watermark.opacity})`,
+                    textShadow: `1px 1px 2px rgba(0, 0, 0, ${watermark.opacity * 0.65})`,
+                    whiteSpace: "nowrap",
+                    userSelect: "none",
+                  }}
+                >
+                  {watermark.text || "AMEZI Lumina Studio"}
+                </span>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -519,6 +571,7 @@ export const BatchExportModal: React.FC = () => {
     setActiveJob,
     studioSettings,
   } = useStudioStore();
+  const editedThumbById = useStudioStore((s) => s.editedThumbById);
 
   const initialPersistedRef = useRef<PersistedExportState | null>(loadPersistedExportState());
   const [settings, setSettings] = useState<ExportSettings>(
@@ -1111,7 +1164,7 @@ export const BatchExportModal: React.FC = () => {
                       }}
                     >
                       <img
-                        src={studioApi.thumbUrl(it.id)}
+                        src={editedThumbById[it.id] || studioApi.thumbUrl(it.id)}
                         alt={it.fileName}
                         style={{
                           width: 34,
@@ -1254,6 +1307,12 @@ export const BatchExportModal: React.FC = () => {
               }
               fallbackUrl={previewItem ? studioApi.proxyUrl(previewItem.id) : null}
               watermark={settings.watermark}
+              onWatermarkOffsetChange={(offsetXPct, offsetYPct) =>
+                setSettings((prev) => ({
+                  ...prev,
+                  watermark: { ...prev.watermark, offsetXPct, offsetYPct },
+                }))
+              }
             />
 
             {/* Output Path & Live Filename Bar */}
@@ -1970,7 +2029,12 @@ export const BatchExportModal: React.FC = () => {
                               onClick={() =>
                                 setSettings({
                                   ...settings,
-                                  watermark: { ...settings.watermark, position: anc.id },
+                                  watermark: {
+                                    ...settings.watermark,
+                                    position: anc.id,
+                                    offsetXPct: 0,
+                                    offsetYPct: 0,
+                                  },
                                 })
                               }
                               style={{
@@ -2076,6 +2140,80 @@ export const BatchExportModal: React.FC = () => {
                             setSettings({
                               ...settings,
                               watermark: { ...settings.watermark, marginPct: Number(e.target.value) },
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="form-grid">
+                      <div>
+                        <label
+                          className="label-sm"
+                          title="Double-click to reset X offset"
+                          onDoubleClick={() =>
+                            setSettings({
+                              ...settings,
+                              watermark: { ...settings.watermark, offsetXPct: 0 },
+                            })
+                          }
+                          style={{ cursor: "pointer" }}
+                        >
+                          Position X ({(settings.watermark.offsetXPct ?? 0) > 0 ? "+" : ""}
+                          {(settings.watermark.offsetXPct ?? 0).toFixed(1)}%)
+                        </label>
+                        <input
+                          type="range"
+                          className="lr-slider"
+                          min={-50}
+                          max={50}
+                          step={0.5}
+                          value={settings.watermark.offsetXPct ?? 0}
+                          onDoubleClick={() =>
+                            setSettings({
+                              ...settings,
+                              watermark: { ...settings.watermark, offsetXPct: 0 },
+                            })
+                          }
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              watermark: { ...settings.watermark, offsetXPct: Number(e.target.value) },
+                            })
+                          }
+                        />
+                      </div>
+                      <div>
+                        <label
+                          className="label-sm"
+                          title="Double-click to reset Y offset"
+                          onDoubleClick={() =>
+                            setSettings({
+                              ...settings,
+                              watermark: { ...settings.watermark, offsetYPct: 0 },
+                            })
+                          }
+                          style={{ cursor: "pointer" }}
+                        >
+                          Position Y ({(settings.watermark.offsetYPct ?? 0) > 0 ? "+" : ""}
+                          {(settings.watermark.offsetYPct ?? 0).toFixed(1)}%)
+                        </label>
+                        <input
+                          type="range"
+                          className="lr-slider"
+                          min={-50}
+                          max={50}
+                          step={0.5}
+                          value={settings.watermark.offsetYPct ?? 0}
+                          onDoubleClick={() =>
+                            setSettings({
+                              ...settings,
+                              watermark: { ...settings.watermark, offsetYPct: 0 },
+                            })
+                          }
+                          onChange={(e) =>
+                            setSettings({
+                              ...settings,
+                              watermark: { ...settings.watermark, offsetYPct: Number(e.target.value) },
                             })
                           }
                         />

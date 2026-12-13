@@ -590,6 +590,19 @@ export const DevelopPage: React.FC = () => {
     }));
   };
 
+  const handleDetailChange = (
+    key: "noiseReduction" | "noiseReductionDetail" | "colorNoiseReduction",
+    value: number
+  ) => {
+    const defaultVal = key === "noiseReductionDetail" ? 50 : 0;
+    const prevVal = photo.recipe.detail?.[key] ?? defaultVal;
+    if (value === defaultVal && prevVal !== defaultVal) triggerLightHaptic();
+    updatePhotoRecipe(photo.id, (prev) => ({
+      ...prev,
+      detail: { ...prev.detail, [key]: value },
+    }));
+  };
+
   const handleHslChange = (channel: "hue" | "saturation" | "luminance", value: number) => {
     const prevVal = photo.recipe.hsl[channel][hslBand];
     if (value === 0 && prevVal !== 0) triggerLightHaptic();
@@ -2369,6 +2382,40 @@ export const DevelopPage: React.FC = () => {
                     />
                   );
                 })}
+                {toolGroup === "detail" && (
+                  <>
+                    <StudioSlider
+                      label="Luminance NR"
+                      value={Number(photo.recipe.detail?.noiseReduction ?? 0)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={0}
+                      compact
+                      onChange={(v) => handleDetailChange("noiseReduction", v)}
+                    />
+                    <StudioSlider
+                      label="Luminance Detail"
+                      value={Number(photo.recipe.detail?.noiseReductionDetail ?? 50)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={50}
+                      compact
+                      onChange={(v) => handleDetailChange("noiseReductionDetail", v)}
+                    />
+                    <StudioSlider
+                      label="Color NR"
+                      value={Number(photo.recipe.detail?.colorNoiseReduction ?? 0)}
+                      min={0}
+                      max={100}
+                      step={1}
+                      defaultValue={0}
+                      compact
+                      onChange={(v) => handleDetailChange("colorNoiseReduction", v)}
+                    />
+                  </>
+                )}
               </Stack>
             )}
           </Box>

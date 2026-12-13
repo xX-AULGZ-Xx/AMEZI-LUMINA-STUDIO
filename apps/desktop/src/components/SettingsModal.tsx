@@ -970,6 +970,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           Auto-decode 16-bit Linear RAW &amp; Camera Match Curve in background after import
                         </span>
                       </label>
+                      <div>
+                        <label className="field-label">RAW 16-bit Demosaic Quality (+3 EV Wide-Gamut)</label>
+                        <select
+                          className="select"
+                          style={{ width: "100%" }}
+                          value={settings.rawDemosaicQuality ?? "high"}
+                          onChange={(e) =>
+                            void patchSettings({
+                              rawDemosaicQuality: e.target.value as "high" | "fast",
+                            })
+                          }
+                        >
+                          <option value="high">High Quality — Full 16-bit DCB / AHD (Recommended)</option>
+                          <option value="fast">Fast — Half-Size Preview (&gt;20MP faster decode)</option>
+                        </select>
+                      </div>
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "end" }}>
                         <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
                           Default Highlight Reconstruction (rawpy)

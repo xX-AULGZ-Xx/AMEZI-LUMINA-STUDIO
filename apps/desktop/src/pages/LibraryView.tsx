@@ -35,7 +35,7 @@ import { computeEffectiveWidths, useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore, type CatalogSortBy } from "../stores/studioStore";
 import { useToastStore } from "../stores/toastStore";
 import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
-import { getRecipeEditStatus } from "../utils/recipeBadges";
+import { getRecipeEditStatus, getRecipeSignature } from "../utils/recipeBadges";
 
 const COLOR_LABEL_HEX: Record<string, string> = {
   red: "#ef4444",
@@ -303,10 +303,29 @@ export const LibraryView: React.FC = () => {
 
   // Phase 64: Lightroom Classic 1:1 Progressive Zoom in Library Loupe
   const [loupeFullSrc, setLoupeFullSrc] = useState<string | null>(null);
+  const [loupeEditedSrc, setLoupeEditedSrc] = useState<string | null>(null);
   const [loupeHdStatus, setLoupeHdStatus] = useState<"idle" | "loading" | "ready">("idle");
 
+  // Phase 110: Progressive 2-Stage WYSIWYG for edited photos in Library Loupe
+  const activeIsEdited = activeItem ? getRecipeEditStatus(activeItem.recipe).anyEdited : false;
+  const activeRecipeSig = activeItem ? getRecipeSignature(activeItem.recipe) : "0";
   useEffect(() => {
-    if (viewMode !== "loupe" || !activeItem) return;
+    setLoupeEditedSrc(null);
+    if (viewMode !== "loupe" || !activeItem || !activeIsEdited) return;
+    let cancelled = false;
+    const url = studioApi.exportPreviewUrl(activeItem.id, 1920, activeRecipeSig);
+    const img = new Image();
+    img.onload = () => {
+      if (!cancelled) setLoupeEditedSrc(url);
+    };
+    img.src = url;
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode, activeItem?.id, activeIsEdited, activeRecipeSig]);
+
+  useEffect(() => {
+    if (viewMode !== "loupe" || !activeItem || activeIsEdited) return;
     if (zoomPan.zoom === "fit" || zoomPan.effectiveScale < 0.75) return;
     if (loupeFullSrc) return;
     const curLong = Math.max(loupeImgSize.width, loupeImgSize.height);
@@ -1512,7 +1531,11 @@ export const LibraryView: React.FC = () => {
                         }}
                       >
                         <img
-                          src={studioApi.proxyUrl(it.id)}
+                          src={
+                            getRecipeEditStatus(it.recipe).anyEdited
+                              ? studioApi.exportPreviewUrl(it.id, 1200, getRecipeSignature(it.recipe))
+                              : studioApi.proxyUrl(it.id)
+                          }
                           alt={it.fileName}
                           style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
                         />
@@ -1620,7 +1643,11 @@ export const LibraryView: React.FC = () => {
             {activeItem ? (
               <>
                 <img
-                  src={loupeFullSrc ?? studioApi.proxyUrl(activeItem.id)}
+                  src={
+                    activeIsEdited
+                      ? (loupeEditedSrc ?? editedThumbById[activeItem.id] ?? studioApi.proxyUrl(activeItem.id))
+                      : (loupeFullSrc ?? studioApi.proxyUrl(activeItem.id))
+                  }
                   alt={activeItem.fileName}
                   draggable={false}
                   onLoad={(e) => {

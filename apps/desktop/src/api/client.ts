@@ -797,6 +797,7 @@ export const studioApi = {
         defaultImportMode: "add" | "copy" | "move";
         defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
         autoBuildRaw16AfterImport: boolean;
+        rawDemosaicQuality?: "high" | "fast";
         defaultRawHighlightMode: "blend" | "clip" | "rebuild";
         defaultRawAutoCa: boolean;
         defaultRawHotPixelClean: boolean;
@@ -1097,8 +1098,8 @@ export const studioApi = {
 
   exportJobZipUrl: (jobId: string) => `${API_BASE}/api/export/jobs/${encodeURIComponent(jobId)}/zip`,
 
-  exportPreviewUrl: (vcId: string, maxEdge = 1200, bust?: string | number) =>
-    `${API_BASE}/api/export/preview/${encodeURIComponent(vcId)}?maxEdge=${maxEdge}${bust ? `&v=${encodeURIComponent(String(bust))}` : ""}`,
+  exportPreviewUrl: (vcId: string, maxEdge = 1200, bust?: string | number, saveThumb = false) =>
+    `${API_BASE}/api/export/preview/${encodeURIComponent(vcId)}?maxEdge=${maxEdge}${saveThumb ? "&saveThumb=1" : ""}${bust ? `&v=${encodeURIComponent(String(bust))}` : ""}`,
 
   renderAiPreview: async (
     vcId: string,

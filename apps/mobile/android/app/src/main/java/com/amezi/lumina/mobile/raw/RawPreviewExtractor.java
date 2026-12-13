@@ -703,8 +703,9 @@ public final class RawPreviewExtractor {
                         effectiveOri = readJpegOrientation(jpegBytes);
                     }
                     boolean needsResize = embeddedMaxEdge > cfg.maxPreviewEdge;
-                    if (effectiveOri > ExifInterface.ORIENTATION_NORMAL || needsResize) {
-                        if (!writeUprightPreviewJpeg(jpegBytes, effectiveOri, cfg.maxPreviewEdge, outFile)) {
+                    boolean needsAdobeRgbConvert = isAdobeRgbEmbeddedJpeg(jpegBytes, srcFile);
+                    if (effectiveOri > ExifInterface.ORIENTATION_NORMAL || needsResize || needsAdobeRgbConvert) {
+                        if (!writeUprightPreviewJpeg(jpegBytes, effectiveOri, cfg.maxPreviewEdge, outFile, needsAdobeRgbConvert)) {
                             try (FileOutputStream fos = new FileOutputStream(outFile)) {
                                 fos.write(jpegBytes);
                                 fos.flush();
@@ -730,7 +731,7 @@ public final class RawPreviewExtractor {
                 byte[] jpegBytes = readUpToBytes(srcFile, 32 * 1024 * 1024);
                 String base = srcFile.getName().replaceAll("\\.[^.]+$", "");
                 File outFile = new File(previewCacheDir, base + "_upright.jpg");
-                if (writeUprightPreviewJpeg(jpegBytes, srcOrientation, cfg.maxPreviewEdge, outFile)) {
+                if (writeUprightPreviewJpeg(jpegBytes, srcOrientation, cfg.maxPreviewEdge, outFile, false)) {
                     previewFile = outFile;
                 }
             } catch (Exception ignored) {
@@ -839,7 +840,107 @@ public final class RawPreviewExtractor {
         }
     }
 
-    private static boolean writeUprightPreviewJpeg(byte[] jpegBytes, int orientation, int maxEdge, File outFile) {
+    private static final float[] ADOBE_GAMMA_LUT = new float[256];
+    private static final int[] SRGB_ENCODE_LUT = new int[1025];
+
+    static {
+        final double adobeGamma = 563.0 / 256.0;
+        for (int i = 0; i < 256; i++) {
+            ADOBE_GAMMA_LUT[i] = (float) Math.pow(i / 255.0, adobeGamma);
+        }
+        for (int i = 0; i <= 1024; i++) {
+            double lin = i / 1024.0;
+            double s = (lin <= 0.0031308) ? (12.92 * lin) : (1.055 * Math.pow(lin, 1.0 / 2.4) - 0.055);
+            int v = (int) Math.round(Math.max(0.0, Math.min(1.0, s)) * 255.0);
+            SRGB_ENCODE_LUT[i] = v;
+        }
+    }
+
+    /**
+     * Phase 114: Detect whether a RAW file's embedded JPEG preview is encoded in Adobe RGB (1998).
+     * Checks: (1) Embedded APP2 ICC profile bytes, (2) EXIF ColorSpace / InteropIndex (R03 vs R98),
+     * (3) DCF 2.0 leading-underscore filename convention (_MG_, _DSC, _DSF) when not explicitly sRGB.
+     */
+    public static boolean isAdobeRgbEmbeddedJpeg(byte[] jpegBytes, File rawFile) {
+        boolean explicitSrgb = false;
+        if (jpegBytes != null && jpegBytes.length > 32) {
+            int scanLen = Math.min(jpegBytes.length, 65536);
+            String hdrAscii = new String(jpegBytes, 0, scanLen, java.nio.charset.StandardCharsets.ISO_8859_1)
+                .toLowerCase(Locale.US);
+            if (hdrAscii.contains("adobe rgb") || hdrAscii.contains("adobergb")) {
+                return true;
+            }
+            if (hdrAscii.contains("srgb iec61966") || hdrAscii.contains("srgb")) {
+                explicitSrgb = true;
+            }
+            try {
+                ExifInterface exif = new ExifInterface(new ByteArrayInputStream(jpegBytes));
+                String interop = exif.getAttribute(ExifInterface.TAG_INTEROPERABILITY_INDEX);
+                if (interop != null) {
+                    String idx = interop.trim().toUpperCase(Locale.US);
+                    if ("R03".equals(idx)) return true;
+                    if ("R98".equals(idx)) explicitSrgb = true;
+                }
+                int cs = exif.getAttributeInt(ExifInterface.TAG_COLOR_SPACE, -1);
+                if (cs == 2) return true;
+                if (cs == 1) explicitSrgb = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (explicitSrgb) return false;
+        if (rawFile != null && rawFile.getName().startsWith("_")) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Phase 114: Exact analytical Adobe RGB (1998) -> sRGB conversion on ARGB_8888 pixels
+     * with smooth gamut compression (preserves neutral grays & prevents harsh green/cyan clipping).
+     */
+    public static void convertAdobeRgbPixelsInPlace(int[] pixels) {
+        if (pixels == null) return;
+        final float t = 0.88f;
+        final float span = 1.0f - t;
+        for (int i = 0; i < pixels.length; i++) {
+            int argb = pixels[i];
+            int a = argb & 0xFF000000;
+            float rAr = ADOBE_GAMMA_LUT[(argb >> 16) & 0xFF];
+            float gAr = ADOBE_GAMMA_LUT[(argb >> 8) & 0xFF];
+            float bAr = ADOBE_GAMMA_LUT[argb & 0xFF];
+
+            float rLin = 1.3983557f * rAr - 0.3983557f * gAr;
+            float gLin = gAr;
+            float bLin = -0.0429383f * gAr + 1.0429383f * bAr;
+
+            float ach = Math.max(1e-6f, Math.max(rLin, Math.max(gLin, bLin)));
+            float dr = (ach - rLin) / ach;
+            float dg = (ach - gLin) / ach;
+            float db = (ach - bLin) / ach;
+            if (dr > t) {
+                float ov = dr - t;
+                dr = t + span * (ov / (ov + span));
+            }
+            if (dg > t) {
+                float ov = dg - t;
+                dg = t + span * (ov / (ov + span));
+            }
+            if (db > t) {
+                float ov = db - t;
+                db = t + span * (ov / (ov + span));
+            }
+            rLin = Math.max(0f, Math.min(1f, ach * (1.0f - dr)));
+            gLin = Math.max(0f, Math.min(1f, ach * (1.0f - dg)));
+            bLin = Math.max(0f, Math.min(1f, ach * (1.0f - db)));
+
+            int rOut = SRGB_ENCODE_LUT[(int) (rLin * 1024f + 0.5f)];
+            int gOut = SRGB_ENCODE_LUT[(int) (gLin * 1024f + 0.5f)];
+            int bOut = SRGB_ENCODE_LUT[(int) (bLin * 1024f + 0.5f)];
+            pixels[i] = a | (rOut << 16) | (gOut << 8) | bOut;
+        }
+    }
+
+    private static boolean writeUprightPreviewJpeg(byte[] jpegBytes, int orientation, int maxEdge, File outFile, boolean convertAdobeRgb) {
         Bitmap src = null;
         Bitmap transformed = null;
         try {
@@ -854,6 +955,10 @@ public final class RawPreviewExtractor {
 
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inSampleSize = sample;
+            if (convertAdobeRgb) {
+                opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                opts.inMutable = true;
+            }
             src = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, opts);
             if (src == null) return false;
 
@@ -894,6 +999,23 @@ public final class RawPreviewExtractor {
             }
 
             transformed = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), matrix, true);
+            if (convertAdobeRgb) {
+                if (!transformed.isMutable() || transformed.getConfig() != Bitmap.Config.ARGB_8888) {
+                    Bitmap mutable = transformed.copy(Bitmap.Config.ARGB_8888, true);
+                    if (mutable != null) {
+                        if (transformed != src) transformed.recycle();
+                        transformed = mutable;
+                    }
+                }
+                if (transformed.isMutable()) {
+                    int w = transformed.getWidth();
+                    int h = transformed.getHeight();
+                    int[] px = new int[w * h];
+                    transformed.getPixels(px, 0, w, 0, 0, w, h);
+                    convertAdobeRgbPixelsInPlace(px);
+                    transformed.setPixels(px, 0, w, 0, 0, w, h);
+                }
+            }
             try (FileOutputStream fos = new FileOutputStream(outFile)) {
                 transformed.compress(Bitmap.CompressFormat.JPEG, 94, fos);
                 fos.flush();
