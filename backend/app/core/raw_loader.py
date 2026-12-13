@@ -90,7 +90,7 @@ def extract_camera_as_shot_wb(
         if key in _CAMERA_WB_CACHE:
             return _CAMERA_WB_CACHE[key]
 
-    disk_path = (cache_dir / f"{file_hash}_cam_wb.json") if (cache_dir and file_hash) else None
+    disk_path = (cache_dir / f"{file_hash}_cam_wb_v2.json") if (cache_dir and file_hash) else None
     if disk_path is not None and disk_path.exists():
         try:
             data = json.loads(disk_path.read_text(encoding="utf-8"))

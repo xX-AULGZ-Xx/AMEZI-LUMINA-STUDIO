@@ -319,6 +319,7 @@ def list_profiles_for_camera(camera_model: str | None = None) -> dict[str, Any]:
             "name": f"Camera Match (As Shot{f' — {brand}' if brand else ''})",
             "group": "Camera Auto-Match",
         },
+        {"id": "capture_one_film", "name": "Capture One — Film Standard", "group": "Adobe / Lumina"},
         {"id": "adobe_color", "name": "Adobe Color", "group": "Adobe / Lumina"},
         {"id": "adobe_portrait", "name": "Adobe Portrait", "group": "Adobe / Lumina"},
         {"id": "neutral", "name": "Adobe Neutral", "group": "Adobe / Lumina"},
@@ -507,11 +508,20 @@ def fit_camera_match_3d_lut(
 
 
 def _filmic_to_srgb_np(lin: np.ndarray) -> np.ndarray:
-    """Exact match to WebGL2 filmicToSrgb and ColorToneStage neutral tone mapping."""
+    """Exact match to WebGL2 filmicToSrgb and ColorToneStage Luma-Preserving Filmic Shoulder."""
     lin_pos = np.maximum(lin.astype(np.float32, copy=False), 0.0)
-    knee = 0.78
-    over = np.maximum(lin_pos - knee, 0.0)
-    mapped = np.where(lin_pos > knee, knee + (1.0 - knee) * (1.0 - np.exp(-over / (1.0 - knee))), lin_pos)
+    knee = 0.76
+    span = 1.0 - knee
+    over_c = np.maximum(lin_pos - knee, 0.0)
+    rgb_chan = np.where(lin_pos > knee, knee + span * (over_c / (over_c + span)), lin_pos)
+    y_lin = np.maximum(0.2126 * lin_pos[..., 0] + 0.7152 * lin_pos[..., 1] + 0.0722 * lin_pos[..., 2], 1e-6)
+    over_y = np.maximum(y_lin - knee, 0.0)
+    y_mapped = np.where(y_lin > knee, knee + span * (over_y / (over_y + span)), y_lin)
+    rgb_luma = np.minimum(lin_pos * (y_mapped / y_lin)[..., None], 1.0)
+    max_ch = np.max(lin_pos, axis=-1, keepdims=True)
+    t_s = np.clip((max_ch - 1.25) / (2.85 - 1.25), 0.0, 1.0)
+    w_spec = np.clip(0.15 + 0.85 * (t_s * t_s * (3.0 - 2.0 * t_s)), 0.0, 1.0)
+    mapped = rgb_luma * (1.0 - w_spec) + rgb_chan * w_spec
     return np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
 
 
@@ -683,8 +693,19 @@ def get_camera_profile_params(
         params["saturation"] = float(spec["saturation"])
         return params
 
-    # 4. Built-in Adobe / Lumina Studio Profiles
-    if profile_id in ("adobe_color", "standard"):
+    # 4. Built-in Adobe / Lumina / Capture One Studio Profiles
+    if profile_id == "capture_one_film":
+        # Phase 116: Capture One Film Standard — crisp deep blacks, punchy midtone S-curve, clean cerulean blues
+        params["matrix"] = [
+            [1.035, -0.020, -0.015],
+            [-0.010, 1.020, -0.010],
+            [-0.018, 0.004, 1.014],
+        ]
+        params["gamma"] = 1.03
+        params["sCurve"] = 0.068
+        params["contrast"] = 1.05
+        params["saturation"] = 1.10
+    elif profile_id in ("adobe_color", "standard"):
         params["matrix"] = [
             [1.03, -0.015, -0.015],
             [-0.005, 1.01, -0.005],

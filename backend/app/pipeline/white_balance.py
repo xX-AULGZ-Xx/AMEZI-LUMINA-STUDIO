@@ -228,17 +228,15 @@ def estimate_kelvin_tint_from_camera_wb(
         nx, ny = 0.0, 1.0
 
     duv = (x - lx) * nx + (y - ly) * ny
-    # CIE Daylight D-series sits slightly above the Planckian blackbody locus (~+0.0032 Duv at D65).
-    # Subtract the D65 daylight locus offset smoothly above 4000K so pure D65 Daylight reads Tint = 0.
-    d65_xyz = _M_SRGB_TO_XYZ @ np.ones(3, dtype=np.float64)
-    d65_s = float(d65_xyz[0] + d65_xyz[1] + d65_xyz[2])
-    d65_x, d65_y = float(d65_xyz[0] / d65_s), float(d65_xyz[1] / d65_s)
-    p65_x, p65_y = _kelvin_to_cie_xy(6504.0)
-    d65_duv_offset = (d65_x - p65_x) * nx + (d65_y - p65_y) * ny
-    daylight_blend = float(np.clip((kelvin - 4000.0) / 1500.0, 0.0, 1.0))
-    duv_neutral = duv - d65_duv_offset * daylight_blend
+    # Phase 116: CIE Daylight D-series locus (y_D = -3.000 x^2 + 2.870 x - 0.275) sits above the Planckian
+    # blackbody locus across 4000K..25000K. Subtract the exact D-series offset at `kelvin` and scale with
+    # Capture One / ACR Duv calibration (0.050 Duv = 100 Tint) so daylight RAWs report accurate near-zero Tint.
+    y_daylight = -3.000 * (lx * lx) + 2.870 * lx - 0.275
+    d_locus_duv = (y_daylight - ly) * ny
+    daylight_blend = float(np.clip((kelvin - 3800.0) / 1400.0, 0.0, 1.0))
+    duv_neutral = duv - d_locus_duv * daylight_blend
 
-    tint_val = float(np.clip((duv_neutral / 0.032) * 100.0, -100.0, 100.0))
+    tint_val = float(np.clip((duv_neutral / 0.050) * 100.0, -100.0, 100.0))
 
     kelvin_rounded = int(np.clip(round(kelvin / 50.0) * 50, 2000, 25000))
     tint_rounded = int(round(tint_val))

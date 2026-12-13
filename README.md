@@ -1,10 +1,16 @@
-# AMEZI Lumina Studio (`v2.8.6`) & Mobile (`v1.8.3`)
+# AMEZI Lumina Studio (`v2.8.7`) & Mobile (`v1.8.4`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.6` · Mobile `v1.8.3`)
+## Key Highlights (Desktop `v2.8.7` · Mobile `v1.8.4`)
+
+### Capture One-Grade Highlights Recovery, Luma-Preserving Filmic Shoulder & Film Standard Profile (`v2.8.7` · `mobile-v1.8.4`)
+- **Capture One-Style Highlights Recovery (Rich Blue Sky · Crisp White Clouds · Protected Midtones):** Removed the legacy gray desaturation roll-off on highlight recovery, tightened the highlight zone (`smoothstep(0.42, 0.74)`) so midtone subjects aren't muddied when pulling `Highlights -60..100`, and added **Chroma-Gated Highlight Saturation Preservation** so blue skies stay deep cerulean while neutral white clouds stay strictly pure white.
+- **Hybrid Luma-Preserving Rational Filmic Shoulder (`knee = 0.76` — Desktop & Mobile):** Compresses highlight luminance `Y` smoothly to prevent per-channel blue/gold desaturation in bright skies while blending to per-channel specular roll-off only for direct sun cores (`> 1.25..2.85`).
+- **New `Capture One — Film Standard` Camera Profile:** Selectable in **RAW & Profile → Camera Profile** (keeping `Camera Match` as the default) with crisp midtone S-curve contrast, rich deep blacks, and neutral-preserving 3×3 color matrix.
+- **Calibrated As-Shot WB Tint (CIE Daylight D-Series Locus):** Matches Capture One / ACR Duv calibration (`0.050 Duv = 100 Tint`) with auto-upgraded `_cam_wb_v2.json` cache so daylight RAWs report accurate near-neutral As-Shot Tint.
 
 ### Pro Disk & RAM Cache Management (`v2.8.6`)
 - **Custom Cache Folder with Zero-Restart Live Switch:** Pick any drive/folder (e.g. `D:\LuminaCache`) via **Browse...** with live **Drive Free Space (GB)** readout, **Open** in Explorer, and **Default** reset — choose between **Move Existing Cache & Switch** (cross-drive safe move + SQLite path sync) or **Start Fresh Here** (with optional old-cache cleanup) without restarting the app.

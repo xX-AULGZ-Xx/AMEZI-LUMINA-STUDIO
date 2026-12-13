@@ -366,15 +366,15 @@ class ColorToneStage(PipelineStage):
 
                 ev = np.zeros_like(p_luma)
 
-                # Zone 1: Highlights (-100..+100) — Extended +3 EV Linear RAW Recovery with Peak Specular Guard
+                # Zone 1: Highlights (-100..+100) — Capture One-Style Tight Highlight Recovery (zero midtone muddying)
                 if abs(b.highlights) > 1e-4:
-                    hi_w = _smoothstep(0.32, 0.66, p_guide)
+                    hi_w = _smoothstep(0.42, 0.74, p_guide)
                     if b.highlights < 0.0:
-                        spec_guard = 1.0 - (0.14 if is_linear else 0.22) * _smoothstep(0.76, 0.94, p_luma)
+                        spec_guard = 1.0 - (0.12 if is_linear else 0.20) * _smoothstep(0.78, 0.95, p_luma)
                         hi_reach = 2.75 if is_linear else 2.15
                         ev += (b.highlights / 100.0) * hi_reach * hi_w * spec_guard
                         if detail is not None:
-                            ev += (-b.highlights / 100.0) * 0.45 * hi_w * np.clip(detail, -0.25, 0.25)
+                            ev += (-b.highlights / 100.0) * 0.50 * hi_w * np.clip(detail, -0.25, 0.25)
                     else:
                         ev += (b.highlights / 100.0) * 1.45 * hi_w
 
@@ -411,12 +411,16 @@ class ColorToneStage(PipelineStage):
                         toe_lift = (b.blacks / 100.0) * 0.014 * (1.0 - _smoothstep(0.0, 0.22, p_luma))
                         lin = lin + toe_lift[..., None]
 
-                # Hue-locked soft chroma roll-off for extreme Highlight recovery
-                if b.highlights < -10.0:
-                    rec_str = min(1.0, (-b.highlights - 10.0) / 90.0)
-                    hi_ch_w = _smoothstep(0.48, 0.82, p_luma)[..., None]
-                    lin_y2 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
-                    lin = lin * (1.0 - 0.12 * rec_str * hi_ch_w) + lin_y2 * (0.12 * rec_str * hi_ch_w)
+                # Phase 116: Chroma-Gated Highlight Saturation Preservation (keeps recovered blue skies rich
+                # like Capture One while keeping neutral white clouds strictly neutral!)
+                if b.highlights < -5.0:
+                    rec_str = min(1.0, (-b.highlights - 5.0) / 95.0)
+                    hi_ch_w = _smoothstep(0.40, 0.76, p_luma) * (1.0 - 0.65 * _smoothstep(0.84, 0.96, p_luma))
+                    lin_y2 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                    chroma_span = (np.max(lin, axis=-1) - np.min(lin, axis=-1)) / np.maximum(lin_y2, 1e-4)
+                    chroma_gate = _smoothstep(0.06, 0.28, chroma_span)
+                    sat_boost = (1.0 + 0.20 * rec_str * hi_ch_w * chroma_gate)[..., None]
+                    lin = np.maximum(lin_y2[..., None] + (lin - lin_y2[..., None]) * sat_boost, 0.0)
 
                 # Deep-shadow chroma stabilization when lifting strong +Shadows
                 if b.shadows > 15.0:
@@ -425,11 +429,20 @@ class ColorToneStage(PipelineStage):
                     lin_ys = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
                     lin = lin * (1.0 - 0.14 * sh_str * sh_ch_w) + lin_ys * (0.14 * sh_str * sh_ch_w)
 
-            # Phase 111: Extended Filmic Highlight Shoulder mapping +3 EV [0.0 .. 8.0+] smoothly into [0.0 .. 1.0]
-            knee = 0.74
+            # Phase 116: Hybrid Luma-Preserving Rational Filmic Shoulder (knee = 0.76)
+            # Preserves sky blue & warm sunlight saturation while rolling direct sun cores smoothly to white!
+            knee = 0.76
             span = 1.0 - knee
-            over = np.maximum(lin - knee, 0.0)
-            lin = np.where(lin > knee, knee + span * (over / (over + span)), lin)
+            lin_pos = np.maximum(lin, 0.0)
+            over_c = np.maximum(lin_pos - knee, 0.0)
+            rgb_chan = np.where(lin_pos > knee, knee + span * (over_c / (over_c + span)), lin_pos)
+            y_lin = np.maximum(0.2126 * lin_pos[..., 0] + 0.7152 * lin_pos[..., 1] + 0.0722 * lin_pos[..., 2], 1e-6)
+            over_y = np.maximum(y_lin - knee, 0.0)
+            y_mapped = np.where(y_lin > knee, knee + span * (over_y / (over_y + span)), y_lin)
+            rgb_luma = np.minimum(lin_pos * (y_mapped / y_lin)[..., None], 1.0)
+            max_ch = np.max(lin_pos, axis=-1, keepdims=True)
+            w_spec = np.clip(0.15 + 0.85 * _smoothstep(1.25, 2.85, max_ch), 0.0, 1.0)
+            lin = rgb_luma * (1.0 - w_spec) + rgb_chan * w_spec
             img = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
         # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery (just like Lightroom!)

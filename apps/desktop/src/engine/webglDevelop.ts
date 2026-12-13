@@ -220,11 +220,20 @@ vec3 pivotedPowerSCurve3(vec3 c, float p, float k) {
 }
 
 vec3 filmicToSrgb(vec3 lin) {
-  float knee = 0.74;
+  float knee = 0.76;
   float span = 1.0 - knee;
-  vec3 over = max(lin - vec3(knee), vec3(0.0));
-  vec3 softLin = vec3(knee) + span * (over / (over + vec3(span)));
-  vec3 mapped = mix(lin, softLin, step(vec3(knee), lin));
+  vec3 linPos = max(lin, vec3(0.0));
+  vec3 overC = max(linPos - vec3(knee), vec3(0.0));
+  vec3 rgbChan = mix(linPos, vec3(knee) + span * (overC / (overC + vec3(span))), step(vec3(knee), linPos));
+
+  float yLin = max(dot(linPos, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+  float overY = max(yLin - knee, 0.0);
+  float yMapped = (yLin > knee) ? (knee + span * (overY / (overY + span))) : yLin;
+  vec3 rgbLuma = min(linPos * (yMapped / yLin), vec3(1.0));
+
+  float maxCh = max(linPos.r, max(linPos.g, linPos.b));
+  float wSpec = clamp(0.15 + 0.85 * smoothstep(1.25, 2.85, maxCh), 0.0, 1.0);
+  vec3 mapped = mix(rgbLuma, rgbChan, wSpec);
   return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
 }
 
@@ -373,14 +382,14 @@ void main() {
 
     float evDelta = 0.0;
 
-    // Zone 1: Highlights (-100..+100) — Extended +3 EV Linear RAW Recovery with Peak Specular Guard
+    // Zone 1: Highlights (-100..+100) — Capture One-Style Tight Highlight Recovery (zero midtone muddying)
     if (abs(u_highlights) > 0.001) {
-      float hiW = smoothstep(0.32, 0.66, pGuide);
+      float hiW = smoothstep(0.42, 0.74, pGuide);
       if (u_highlights < 0.0) {
-        float specGuard = 1.0 - ((u_isLinear == 1) ? 0.14 : 0.22) * smoothstep(0.76, 0.94, pLuma);
+        float specGuard = 1.0 - ((u_isLinear == 1) ? 0.12 : 0.20) * smoothstep(0.78, 0.95, pLuma);
         float hiReach = (u_isLinear == 1) ? 2.75 : 2.15;
         evDelta += (u_highlights / 100.0) * hiReach * hiW * specGuard;
-        evDelta += (-u_highlights / 100.0) * 0.45 * hiW * clamp(detail, -0.25, 0.25);
+        evDelta += (-u_highlights / 100.0) * 0.50 * hiW * clamp(detail, -0.25, 0.25);
       } else {
         evDelta += (u_highlights / 100.0) * 1.45 * hiW;
       }
@@ -424,12 +433,18 @@ void main() {
       }
     }
 
-    // Hue-locked soft chroma roll-off for extreme Highlight recovery
-    if (u_highlights < -10.0) {
-      float recStr = min(1.0, (-u_highlights - 10.0) / 90.0);
-      float hiChW = smoothstep(0.48, 0.82, pLuma);
+    // Phase 116: Chroma-Gated Highlight Saturation Preservation (keeps recovered blue skies rich
+    // like Capture One while keeping neutral white clouds strictly neutral!)
+    if (u_highlights < -5.0) {
+      float recStr = min(1.0, (-u_highlights - 5.0) / 95.0);
+      float hiChW = smoothstep(0.40, 0.76, pLuma) * (1.0 - 0.65 * smoothstep(0.84, 0.96, pLuma));
       float linY2 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-      lin = mix(lin, vec3(linY2), 0.12 * recStr * hiChW);
+      float maxC = max(lin.r, max(lin.g, lin.b));
+      float minC = min(lin.r, min(lin.g, lin.b));
+      float chromaSpan = (maxC - minC) / max(linY2, 1e-4);
+      float chromaGate = smoothstep(0.06, 0.28, chromaSpan);
+      float satBoost = 1.0 + 0.20 * recStr * hiChW * chromaGate;
+      lin = max(vec3(linY2) + (lin - vec3(linY2)) * satBoost, vec3(0.0));
     }
 
     // Deep-shadow chroma stabilization when lifting strong +Shadows

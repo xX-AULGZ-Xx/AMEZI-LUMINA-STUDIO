@@ -451,12 +451,19 @@ void main() {
   vec3 lin = pow(max(col, vec3(1e-5)), vec3(2.2));
   lin = max(vec3(1e-5), u_wbMat * lin);
   lin *= pow(2.0, u_exposure);
-  // Phase 114 + Phase 111: Smooth Rational Filmic Highlight Shoulder (knee = 0.74)
-  float knee = 0.74;
+  // Phase 116: Hybrid Luma-Preserving Rational Filmic Highlight Shoulder (knee = 0.76)
+  float knee = 0.76;
   float span = 1.0 - knee;
-  vec3 over = max(lin - vec3(knee), vec3(0.0));
-  vec3 shoulder = vec3(knee) + vec3(span) * (over / (over + vec3(span)));
-  vec3 mapped = mix(lin, shoulder, step(vec3(knee), lin));
+  vec3 linPos = max(lin, vec3(0.0));
+  vec3 overC = max(linPos - vec3(knee), vec3(0.0));
+  vec3 rgbChan = mix(linPos, vec3(knee) + vec3(span) * (overC / (overC + vec3(span))), step(vec3(knee), linPos));
+  float yLin = max(dot(linPos, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+  float overY = max(yLin - knee, 0.0);
+  float yMapped = (yLin > knee) ? (knee + span * (overY / (overY + span))) : yLin;
+  vec3 rgbLuma = min(linPos * (yMapped / yLin), vec3(1.0));
+  float maxCh = max(linPos.r, max(linPos.g, linPos.b));
+  float wSpec = clamp(0.15 + 0.85 * smoothstep(1.25, 2.85, maxCh), 0.0, 1.0);
+  vec3 mapped = mix(rgbLuma, rgbChan, wSpec);
   col = pow(clamp(mapped, vec3(1e-5), vec3(1.0)), vec3(1.0 / 2.2));
 
   // 4-Zone HDR (Highlights, Shadows, Whites, Blacks — extended linear-feel headroom)
