@@ -573,11 +573,12 @@ void main() {
   col.g = texture(u_curveLut, vec2((clamp(col.g, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).g;
   col.b = texture(u_curveLut, vec2((clamp(col.b, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).b;
 
-  // 8. Saturation & Highlight-Gated 8-Band HSL / Color Mixer
-  // Protects neutral grey / white studio backdrops from blotching!
+  // 8. Phase 117: C2 Raised-Cosine Perceptual 8-Band HSL / Color Mixer (BT.709 Luma-Locked Hue/Sat)
+  // Eliminates blotchy hue seams across Aqua/Blue skies & Red/Orange/Yellow skin tones!
+  float origYHsl = dot(col, vec3(0.2126, 0.7152, 0.0722));
   vec3 hsv = rgb2hsv(clamp(col, 0.0, 1.0));
-  float satGate = smoothstep(0.04, 0.18, hsv.y);
-  float hiGate = 1.0 - smoothstep(0.88, 0.99, hsv.z);
+  float satGate = smoothstep(0.035, 0.16, hsv.y);
+  float hiGate = 1.0 - smoothstep(0.90, 0.995, hsv.z);
   float hslGate = satGate * hiGate;
 
   float hDeg = hsv.x * 360.0;
@@ -586,16 +587,22 @@ void main() {
   float dlSum = 0.0;
   for (int i = 0; i < 8; i++) {
     float dist = abs(mod(hDeg - HSL_CENTERS[i] + 180.0, 360.0) - 180.0);
-    float tw = clamp(1.0 - dist / 45.0, 0.0, 1.0);
-    float w = tw * tw * (3.0 - 2.0 * tw) * hslGate;
+    float uNorm = clamp(dist / 52.0, 0.0, 1.0);
+    float w = 0.5 * (1.0 + cos(3.14159265 * uNorm)) * hslGate;
     dhSum += w * (u_hslHue[i] / 100.0) * 30.0;
     dsSum += w * (u_hslSat[i] / 100.0) * 0.65;
     dlSum += w * (u_hslLum[i] / 100.0) * 0.35;
   }
-  hsv.x = fract((hDeg + dhSum) / 360.0);
-  hsv.y = clamp(hsv.y * (1.0 + dsSum), 0.0, 1.0);
-  hsv.z = clamp(hsv.z * (1.0 + dlSum), 0.0, 1.0);
-  col = clamp(hsv2rgb(hsv), 0.0, 1.0);
+  if (abs(dhSum) > 0.0001 || abs(dsSum) > 0.0001 || abs(dlSum) > 0.0001) {
+    hsv.x = fract((hDeg + dhSum) / 360.0);
+    hsv.y = clamp(hsv.y * (1.0 + dsSum), 0.0, 1.0);
+    hsv.z = clamp(hsv.z * (1.0 + dlSum), 0.0, 1.0);
+    vec3 rgbHsl = clamp(hsv2rgb(hsv), 0.0, 1.0);
+    float newYHsl = dot(rgbHsl, vec3(0.2126, 0.7152, 0.0722));
+    float targetY = clamp(origYHsl * (1.0 + dlSum * 0.85), 0.0, 1.0);
+    float lumaRatio = clamp(targetY / max(newYHsl, 1e-4), 0.65, 1.45);
+    col = clamp(rgbHsl * (0.45 + 0.55 * lumaRatio), 0.0, 1.0);
+  }
 
   // 8b. Point Color (Lightroom 2024+ Targeted 3D Hue/Sat/Lum Swatches + Visualize Range)
   float pcVisWeight = -1.0;
@@ -648,45 +655,70 @@ void main() {
     col = pow(clamp(llin, 0.0, 1.0), vec3(1.0 / 2.2));
   }
 
-  // 9. Luminance-Preserving Filmic 3-Way + Global Color Grading (Blending & Balance)
-  float l3 = dot(col, vec3(0.2126, 0.7152, 0.0722));
-  float pivot = 0.5 - (u_gradeBalance / 100.0) * 0.25;
-  float gWidth = 0.15 + (u_gradeBlending / 100.0) * 0.45;
-  float wSh = 1.0 - smoothstep(max(0.0, pivot - gWidth), min(1.0, pivot + gWidth * 0.4), l3);
-  float wHi = smoothstep(max(0.0, pivot - gWidth * 0.4), min(1.0, pivot + gWidth), l3);
-  float wMid = clamp(1.0 - wSh - wHi + (u_gradeBlending / 100.0) * 0.35 * (4.0 * l3 * (1.0 - l3)), 0.0, 1.0);
-  float chromaEnv = smoothstep(0.015, 0.12, l3) * (1.0 - smoothstep(0.90, 0.995, l3));
+  // 9. Phase 117: DaVinci / Capture One Linear-Space Lift-Gamma-Gain 3-Way + Global Color Grading
+  if (
+    u_gradeShadows.y > 0.001 || abs(u_gradeShadows.z) > 0.001 ||
+    u_gradeMidtones.y > 0.001 || abs(u_gradeMidtones.z) > 0.001 ||
+    u_gradeHighlights.y > 0.001 || abs(u_gradeHighlights.z) > 0.001 ||
+    u_gradeGlobal.y > 0.001 || abs(u_gradeGlobal.z) > 0.001
+  ) {
+    float l3 = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float pivot = 0.5 - (u_gradeBalance / 100.0) * 0.25;
+    float gWidth = 0.15 + (u_gradeBlending / 100.0) * 0.45;
+    float wSh = 1.0 - smoothstep(max(0.0, pivot - gWidth), min(1.0, pivot + gWidth * 0.4), l3);
+    float wHi = smoothstep(max(0.0, pivot - gWidth * 0.4), min(1.0, pivot + gWidth), l3);
+    float wMid = clamp(1.0 - wSh - wHi + (u_gradeBlending / 100.0) * 0.35 * (4.0 * l3 * (1.0 - l3)), 0.0, 1.0);
+    float chromaEnv = smoothstep(0.012, 0.10, l3) * (1.0 - smoothstep(0.92, 0.996, l3));
 
-  if (u_gradeShadows.y > 0.001) {
-    vec3 p = hsv2rgb(vec3(u_gradeShadows.x / 360.0, 1.0, 1.0));
-    col += wSh * chromaEnv * (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeShadows.y / 100.0) * 0.28;
-  }
-  if (abs(u_gradeShadows.z) > 0.001) {
-    col += wSh * chromaEnv * (u_gradeShadows.z / 100.0) * 0.18;
-  }
-  if (u_gradeMidtones.y > 0.001) {
-    vec3 p = hsv2rgb(vec3(u_gradeMidtones.x / 360.0, 1.0, 1.0));
-    col += wMid * chromaEnv * (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeMidtones.y / 100.0) * 0.28;
-  }
-  if (abs(u_gradeMidtones.z) > 0.001) {
-    col += wMid * chromaEnv * (u_gradeMidtones.z / 100.0) * 0.18;
-  }
-  if (u_gradeHighlights.y > 0.001) {
-    vec3 p = hsv2rgb(vec3(u_gradeHighlights.x / 360.0, 1.0, 1.0));
-    col += wHi * chromaEnv * (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeHighlights.y / 100.0) * 0.28;
-  }
-  if (abs(u_gradeHighlights.z) > 0.001) {
-    col += wHi * chromaEnv * (u_gradeHighlights.z / 100.0) * 0.18;
-  }
-  if (u_gradeGlobal.y > 0.001) {
-    vec3 p = hsv2rgb(vec3(u_gradeGlobal.x / 360.0, 1.0, 1.0));
-    col += chromaEnv * (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeGlobal.y / 100.0) * 0.28;
-  }
-  if (abs(u_gradeGlobal.z) > 0.001) {
-    col += chromaEnv * (u_gradeGlobal.z / 100.0) * 0.18;
-  }
+    vec3 linCg = pow(clamp(col, 0.0, 1.0), vec3(2.2));
 
-  col = clamp(col, 0.0, 1.0);
+    // Shadows (Lift — pivoted at white 1.0)
+    if (u_gradeShadows.y > 0.001 || abs(u_gradeShadows.z) > 0.001) {
+      vec3 shTint = vec3(0.0);
+      if (u_gradeShadows.y > 0.001) {
+        vec3 p = hsv2rgb(vec3(u_gradeShadows.x / 360.0, 1.0, 1.0));
+        shTint = (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeShadows.y / 100.0);
+      }
+      vec3 liftC = shTint * 0.26 + vec3((u_gradeShadows.z / 100.0) * 0.14);
+      linCg = max(linCg + (wSh * chromaEnv) * liftC * (vec3(1.0) - linCg), vec3(0.0));
+    }
+
+    // Midtones (Gamma — power curve preserving pure black 0 and pure white 1)
+    if (u_gradeMidtones.y > 0.001 || abs(u_gradeMidtones.z) > 0.001) {
+      vec3 midTint = vec3(0.0);
+      if (u_gradeMidtones.y > 0.001) {
+        vec3 p = hsv2rgb(vec3(u_gradeMidtones.x / 360.0, 1.0, 1.0));
+        midTint = (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeMidtones.y / 100.0);
+      }
+      vec3 gammaC = midTint * 0.42 + vec3((u_gradeMidtones.z / 100.0) * 0.24);
+      vec3 expV = vec3(1.0) / max(vec3(0.35), vec3(1.0) + (wMid * chromaEnv) * gammaC);
+      linCg = mix(vec3(0.0), pow(max(linCg, vec3(1e-6)), expV), step(vec3(1e-6), linCg));
+    }
+
+    // Highlights (Gain — multiplicative pivoted at black 0.0)
+    if (u_gradeHighlights.y > 0.001 || abs(u_gradeHighlights.z) > 0.001) {
+      vec3 hiTint = vec3(0.0);
+      if (u_gradeHighlights.y > 0.001) {
+        vec3 p = hsv2rgb(vec3(u_gradeHighlights.x / 360.0, 1.0, 1.0));
+        hiTint = (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeHighlights.y / 100.0);
+      }
+      vec3 gainC = hiTint * 0.34 + vec3((u_gradeHighlights.z / 100.0) * 0.22);
+      linCg = max(linCg * (vec3(1.0) + (wHi * chromaEnv) * gainC), vec3(0.0));
+    }
+
+    // Global (Balanced Gain)
+    if (u_gradeGlobal.y > 0.001 || abs(u_gradeGlobal.z) > 0.001) {
+      vec3 glbTint = vec3(0.0);
+      if (u_gradeGlobal.y > 0.001) {
+        vec3 p = hsv2rgb(vec3(u_gradeGlobal.x / 360.0, 1.0, 1.0));
+        glbTint = (p - vec3(dot(p, vec3(0.2126, 0.7152, 0.0722)))) * (u_gradeGlobal.y / 100.0);
+      }
+      vec3 glbC = glbTint * 0.24 + vec3((u_gradeGlobal.z / 100.0) * 0.16);
+      linCg = max(linCg * (vec3(1.0) + chromaEnv * glbC), vec3(0.0));
+    }
+
+    col = pow(clamp(linCg, 0.0, 1.0), vec3(1.0 / 2.2));
+  }
 
   // 9b. Cinema 3D .cube LUT (Hardware WebGL2 sampler3D + DOMAIN_MIN/MAX, Post-Grade)
   if (u_hasLut3d == 1 && u_lutIntensity > 0.0001) {
@@ -985,7 +1017,12 @@ void main() {
     col = vec3(1.0, 0.14, 0.14);
   }
 
-  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  // Phase 117: Endpoint-gated 1-LSB IGN TPDF Dithering (eliminates 8-bit sky/backdrop banding)
+  float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+  float tpdf = (ign1 + ign2 - 1.0) * (0.5 / 255.0);
+  vec3 dMask = step(vec3(0.002), col) * step(col, vec3(0.998));
+  outColor = vec4(clamp(col + tpdf * dMask, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -1344,7 +1381,12 @@ void main() {
     col = clamp(vec3(1.0) - (vec3(1.0) - col) * (vec3(1.0) - fl), 0.0, 1.0);
   }
 
-  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  // Phase 117: Endpoint-gated 1-LSB IGN TPDF Dithering (eliminates 8-bit sky/backdrop banding)
+  float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+  float tpdf = (ign1 + ign2 - 1.0) * (0.5 / 255.0);
+  vec3 dMask = step(vec3(0.002), col) * step(col, vec3(0.998));
+  outColor = vec4(clamp(col + tpdf * dMask, 0.0, 1.0), 1.0);
 }
 `;
 

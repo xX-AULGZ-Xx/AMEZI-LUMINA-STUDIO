@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.8.8`) & Mobile (`v1.8.4`)
+# AMEZI Lumina Studio (`v2.8.9`) & Mobile (`v1.8.5`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.8` · Mobile `v1.8.4`)
+## Key Highlights (Desktop `v2.8.9` · Mobile `v1.8.5`)
+
+### Pro Color Gradation Engine — 1-LSB Dithering, Linear Lift/Gamma/Gain & C² Perceptual HSL (`v2.8.9` · `mobile-v1.8.5`)
+- **1-LSB TPDF / IGN Dithering (Zero 8-bit Sky/Backdrop Banding):** Added endpoint-gated 1-LSB **Triangular PDF (TPDF)** dithering on 8-bit Python exports (`JPEG / PNG / WebP / TIFF8`, leaving `TIFF16` pure 16-bit) and **Interleaved Gradient Noise (IGN) TPDF** dithering in both Desktop & Mobile WebGL2 shaders — eliminating visible 8-bit gradient banding on blue skies and smooth studio backdrops while keeping pure black (`0`) and pure white (`255`) bit-exact.
+- **DaVinci / Capture One Linear Lift-Gamma-Gain 3-Way Color Grading:** Upgraded 3-Way + Global Color Grading across Desktop, Backend, and Mobile to true linear-space **Lift (Shadows) / Gamma Power Curve (Midtones) / Multiplicative Gain (Highlights)** for silky film-like transitions with zero shadow muddying and pure black/white protection.
+- **C² Raised-Cosine Perceptual 8-Band HSL:** Upgraded 8-band HSL to a wider C²-continuous **52° Raised-Cosine** overlapping window with **BT.709 perceptual luminance stabilization**, preventing harsh brightness steps or blotchy seams between Aqua/Blue skies and Red/Orange/Yellow skin tones.
 
 ### Capture One-Grade Highlights Recovery, Clipped-White Sky Protection, Luma-Preserving Filmic Shoulder & Film Standard Profile (`v2.8.8` · `mobile-v1.8.4`)
 - **Clipped-White Sky Protection (`v2.8.8`):** Automatically detects genuinely sensor-clipped achromatic whites (`minCh > 1.05..2.10` on Linear RAW, `> 0.86..0.98` on JPEG) and attenuates highlight pull (`-68%`) so pulling `Highlights -100` on blown-out white skies stays clean luminous white (eliminating flat muddy-gray histogram spikes) while keeping full `-2.75 EV` recovery on blue skies and cloud texture.

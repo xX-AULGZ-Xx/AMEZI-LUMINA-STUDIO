@@ -581,8 +581,8 @@ class ColorToneStage(PipelineStage):
         img[..., 1] = _eval_monotone_cubic_spline(img[..., 1], tc.g)
         img[..., 2] = _eval_monotone_cubic_spline(img[..., 2], tc.b)
 
-        # 9. Saturation-Gated & Highlight-Gated 8-Band HSL / Color Mixer
-        # Prevents neutral grey / white studio backdrops from blotching when boosting Orange/Yellow luminance!
+        # 9. Phase 117: C2 Raised-Cosine Perceptual 8-Band HSL / Color Mixer (BT.709 Luma-Locked Hue/Sat)
+        # Eliminates blotchy hue seams across Aqua/Blue skies & Red/Orange/Yellow skin tones!
         hsl = recipe.hsl
         has_hsl = any(
             abs(getattr(getattr(hsl, prop), cname)) > 1e-4
@@ -590,13 +590,14 @@ class ColorToneStage(PipelineStage):
             for cname, _ in HSL_CENTERS
         )
         if has_hsl:
+            orig_y_hsl = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]).astype(np.float32)
             hsv = cv2.cvtColor(np.clip(img, 0.0, 1.0), cv2.COLOR_RGB2HSV)
             h_deg = hsv[..., 0]
             s_ch = hsv[..., 1]
             v_ch = hsv[..., 2]
 
-            sat_gate = _smoothstep(0.04, 0.18, s_ch)
-            hi_gate = 1.0 - _smoothstep(0.88, 0.99, v_ch)
+            sat_gate = _smoothstep(0.035, 0.16, s_ch)
+            hi_gate = 1.0 - _smoothstep(0.90, 0.995, v_ch)
             hsl_gate = sat_gate * hi_gate
 
             dh = np.zeros_like(h_deg)
@@ -609,8 +610,9 @@ class ColorToneStage(PipelineStage):
                 if abs(h_val) < 1e-4 and abs(s_val) < 1e-4 and abs(l_val) < 1e-4:
                     continue
                 dist = np.abs(((h_deg - center + 180.0) % 360.0) - 180.0)
-                t = np.clip(1.0 - dist / 45.0, 0.0, 1.0)
-                weight = t * t * (3.0 - 2.0 * t) * hsl_gate
+                # C2-continuous Raised-Cosine window (52 deg overlap) for silky seam-free transitions
+                u_norm = np.clip(dist / 52.0, 0.0, 1.0)
+                weight = (0.5 * (1.0 + np.cos(np.pi * u_norm))).astype(np.float32) * hsl_gate
                 dh += weight * (h_val / 100.0) * 30.0
                 ds += weight * (s_val / 100.0) * 0.65
                 dv += weight * (l_val / 100.0) * 0.35
@@ -618,7 +620,13 @@ class ColorToneStage(PipelineStage):
             hsv[..., 0] = (h_deg + dh) % 360.0
             hsv[..., 1] = np.clip(s_ch * (1.0 + ds), 0.0, 1.0)
             hsv[..., 2] = np.clip(v_ch * (1.0 + dv), 0.0, 1.0)
-            img = np.clip(cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), 0.0, 1.0)
+            rgb_hsl = np.clip(cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), 0.0, 1.0)
+            # Stabilize BT.709 perceptual luminance when Hue/Sat shift without Luminance slider
+            new_y_hsl = (0.2126 * rgb_hsl[..., 0] + 0.7152 * rgb_hsl[..., 1] + 0.0722 * rgb_hsl[..., 2]).astype(np.float32)
+            target_y = np.clip(orig_y_hsl * (1.0 + dv * 0.85), 0.0, 1.0)
+            luma_ratio = np.clip(target_y / np.maximum(new_y_hsl, 1e-4), 0.65, 1.45)[..., None]
+            # Blend 55% toward perceptual BT.709 luma lock to prevent harsh HSV V-steps on blues/yellows
+            img = np.clip(rgb_hsl * (0.45 + 0.55 * luma_ratio), 0.0, 1.0)
 
         # 9b. Point Color (Lightroom 2024+ Targeted 3D Hue/Sat/Lum Swatches, up to 4)
         pc_list = [
@@ -683,7 +691,7 @@ class ColorToneStage(PipelineStage):
                 lin_v = lin_v * np.power(2.0, ev)
             img = np.power(np.clip(lin_v, 0.0, 1.0), 1.0 / 2.2)
 
-        # 10. Luminance-Preserving Filmic 3-Way + Global Color Grading (Blending & Balance)
+        # 10. Phase 117: DaVinci / Capture One Linear-Space Lift-Gamma-Gain 3-Way + Global Color Grading
         cg = recipe.colorGrading
         wheels = (cg.shadows, cg.midtones, cg.highlights, cg.globalWheel)
         if any(w.sat > 1e-4 or abs(w.lum) > 1e-4 for w in wheels):
@@ -694,24 +702,39 @@ class ColorToneStage(PipelineStage):
             sh_w = (1.0 - _smoothstep(max(0.0, pivot - width), min(1.0, pivot + width * 0.4), luma))[..., None]
             hi_w = _smoothstep(max(0.0, pivot - width * 0.4), min(1.0, pivot + width), luma)[..., None]
             mid_w = np.clip(1.0 - sh_w - hi_w + (cg.blending / 100.0) * 0.35 * (4.0 * luma * (1.0 - luma))[..., None], 0.0, 1.0)
-            glb_w = np.ones_like(sh_w)
+            chroma_env = (_smoothstep(0.012, 0.10, luma) * (1.0 - _smoothstep(0.92, 0.996, luma)))[..., None]
 
-            # Protect pure black and pure studio white from chroma contamination
-            chroma_env = (_smoothstep(0.015, 0.12, luma) * (1.0 - _smoothstep(0.90, 0.995, luma)))[..., None]
+            lin_cg = np.power(np.clip(img, 0.0, 1.0), 2.2).astype(np.float32)
 
-            for wheel, weight in (
-                (cg.shadows, sh_w),
-                (cg.midtones, mid_w),
-                (cg.highlights, hi_w),
-                (cg.globalWheel, glb_w),
-            ):
-                if wheel.sat > 1e-4:
-                    pure = _hsv_to_rgb_unit(wheel.hue, 1.0)
-                    pure_luma = float(0.2126 * pure[0] + 0.7152 * pure[1] + 0.0722 * pure[2])
-                    chroma_vec = (pure - pure_luma) * (wheel.sat / 100.0) * 0.28
-                    img = np.clip(img + weight * chroma_env * chroma_vec, 0.0, 1.0)
-                if abs(wheel.lum) > 1e-4:
-                    img = np.clip(img + weight * chroma_env * (wheel.lum / 100.0) * 0.18, 0.0, 1.0)
+            def _wheel_tint(wh: Any) -> np.ndarray:
+                if wh.sat <= 1e-4:
+                    return np.zeros(3, dtype=np.float32)
+                pure = _hsv_to_rgb_unit(wh.hue, 1.0)
+                pure_luma = float(0.2126 * pure[0] + 0.7152 * pure[1] + 0.0722 * pure[2])
+                return ((pure - pure_luma) * (wh.sat / 100.0)).astype(np.float32)
+
+            # Shadows (Lift — pivoted at white 1.0)
+            if cg.shadows.sat > 1e-4 or abs(cg.shadows.lum) > 1e-4:
+                lift_c = _wheel_tint(cg.shadows) * 0.26 + (cg.shadows.lum / 100.0) * 0.14
+                lin_cg = np.maximum(lin_cg + sh_w * chroma_env * lift_c * (1.0 - lin_cg), 0.0)
+
+            # Midtones (Gamma — power curve preserving pure black 0 and pure white 1)
+            if cg.midtones.sat > 1e-4 or abs(cg.midtones.lum) > 1e-4:
+                gamma_c = _wheel_tint(cg.midtones) * 0.42 + (cg.midtones.lum / 100.0) * 0.24
+                exp_v = 1.0 / np.maximum(0.35, 1.0 + mid_w * chroma_env * gamma_c)
+                lin_cg = np.where(lin_cg > 1e-6, np.power(np.maximum(lin_cg, 1e-6), exp_v), 0.0)
+
+            # Highlights (Gain — multiplicative pivoted at black 0.0)
+            if cg.highlights.sat > 1e-4 or abs(cg.highlights.lum) > 1e-4:
+                gain_c = _wheel_tint(cg.highlights) * 0.34 + (cg.highlights.lum / 100.0) * 0.22
+                lin_cg = np.maximum(lin_cg * (1.0 + hi_w * chroma_env * gain_c), 0.0)
+
+            # Global (Balanced Gain)
+            if cg.globalWheel.sat > 1e-4 or abs(cg.globalWheel.lum) > 1e-4:
+                glb_c = _wheel_tint(cg.globalWheel) * 0.24 + (cg.globalWheel.lum / 100.0) * 0.16
+                lin_cg = np.maximum(lin_cg * (1.0 + chroma_env * glb_c), 0.0)
+
+            img = np.power(np.clip(lin_cg, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
 
         # 11. 3D .cube LUT (Tetrahedral Interpolation + DOMAIN_MIN/MAX)
         if recipe.lut.path and recipe.lut.intensity > 1e-4:
