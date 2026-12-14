@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.9.0`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.1`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.0` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.1` · Mobile `v1.8.6`)
+
+### Capture One-Grade 1:1 Chunk Crispness — 5-Tap Catmull-Rom + Full-DPR Zoom + RAW Capture Sharpening (`v2.9.1`)
+- **Full Display-DPR Chunk Overlay (`200%–800%` Zoom):** Renders the 1:1 Chunk overlay at full screen DPR resolution (up to `1600px`) instead of shrinking to raw viewport crop dimensions, eliminating browser bilinear blur during high-magnification retouching.
+- **Fast 5-Tap GPU Catmull-Rom Cubic Sampling:** Replaces hardware bilinear filtering on `u_tileTex` with an anti-ringing 5-tap Catmull-Rom cubic sampler for razor-sharp eyelashes, hair strands, and skin micro-texture without backlit halo ringing.
+- **1:1 Chunk RAW Input Capture Sharpening (`u_rawAutoSharp`):** Brings luminance-only, edge-thresholded 5-tap OLPF deconvolution with highlight halo protection directly to the 1:1 Chunk WebGL2 pass — matching Capture One's out-of-the-box crispness and 1:1 parity with the 2048px base canvas and 16-bit Python Export.
 
 ### Lightroom-Style Adaptive Chunked 1:1 Engine, Capture One RAW Engine v6, Pro Color Profiles, Tone Curve Studio & Hybrid Filmic Exposure (`v2.9.0` · `mobile-v1.8.6`)
 - **Lightroom-Style Adaptive Chunked 1:1 Sharpness (`512px / 768px` Grid + Local Bayer Demosaic + Persistent Disk Cache):**

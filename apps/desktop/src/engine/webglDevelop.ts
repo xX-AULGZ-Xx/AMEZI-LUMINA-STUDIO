@@ -107,6 +107,7 @@ uniform float u_lutSize;
 uniform vec3 u_lutDomainMin;
 uniform vec3 u_lutDomainMax;
 uniform int u_isLinear;
+uniform int u_rawAutoSharp;
 uniform int u_origIsLinear;
 uniform int u_hasProfileLut;
 uniform int u_hasBeforeMatchLut;
@@ -381,6 +382,68 @@ float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, mat3 wbMat, float ev) 
   return sumP / max(sumW, 1e-4);
 }
 
+// Phase 127: Fast 5-tap GPU Catmull-Rom cubic sampler for razor-sharp 100%-800% chunk magnification
+// Eliminates blurry bilinear upscaling while clamping negative ringing to prevent backlit hair halos.
+vec3 sampleCatmullRom(sampler2D tex, vec2 uv) {
+  vec2 texSize = vec2(textureSize(tex, 0));
+  vec2 samplePos = uv * texSize;
+  vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+  vec2 f = samplePos - texPos1;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 offset12 = w2 / max(w12, vec2(1e-5));
+  vec2 texPos0 = (texPos1 - 1.0) / texSize;
+  vec2 texPos3 = (texPos1 + 2.0) / texSize;
+  vec2 texPos12 = (texPos1 + offset12) / texSize;
+  vec3 c1 = texture(tex, clamp(vec2(texPos12.x, texPos0.y), 0.0, 1.0)).rgb;
+  vec3 c2 = texture(tex, clamp(vec2(texPos0.x, texPos12.y), 0.0, 1.0)).rgb;
+  vec3 c3 = texture(tex, clamp(vec2(texPos12.x, texPos12.y), 0.0, 1.0)).rgb;
+  vec3 c4 = texture(tex, clamp(vec2(texPos3.x, texPos12.y), 0.0, 1.0)).rgb;
+  vec3 c5 = texture(tex, clamp(vec2(texPos12.x, texPos3.y), 0.0, 1.0)).rgb;
+  vec3 res =
+    c1 * (w12.x * w0.y) +
+    c2 * (w0.x * w12.y) +
+    c3 * (w12.x * w12.y) +
+    c4 * (w3.x * w12.y) +
+    c5 * (w12.x * w3.y);
+  float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  res /= max(wSum, 1e-5);
+  // Anti-ringing clamp against local 5-tap neighborhood prevents dark/bright halos on high-contrast edges
+  vec3 lo = min(c3, min(min(c1, c2), min(c4, c5)));
+  vec3 hi = max(c3, max(max(c1, c2), max(c4, c5)));
+  return clamp(res, max(lo, vec3(0.0)), hi);
+}
+
+// Phase 127: Capture One-Style RAW Input Capture Sharpening (Sensor OLPF Deconvolution)
+// Luminance-only 5-tap edge-thresholded deconvolution in perceptual sqrt-luma space:
+// - Restores micro-detail (eyelashes, hair strands, skin pores) softened by DSLR/mirrorless AA filters
+// - Threshold gate leaves flat shadows/noise untouched; anti-halo clamp protects backlit hair edges.
+vec3 applyRawCaptureSharpen(sampler2D tex, vec2 uv, vec3 centerRgb) {
+  vec2 px = 1.0 / max(vec2(textureSize(tex, 0)), vec2(1.0));
+  vec3 n = max(texture(tex, clamp(uv + vec2(0.0, -px.y), 0.0, 1.0)).rgb, vec3(0.0));
+  vec3 s = max(texture(tex, clamp(uv + vec2(0.0,  px.y), 0.0, 1.0)).rgb, vec3(0.0));
+  vec3 e = max(texture(tex, clamp(uv + vec2( px.x, 0.0), 0.0, 1.0)).rgb, vec3(0.0));
+  vec3 w = max(texture(tex, clamp(uv + vec2(-px.x, 0.0), 0.0, 1.0)).rgb, vec3(0.0));
+  const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+  float lc = sqrt(max(dot(max(centerRgb, vec3(0.0)), LW), 0.0));
+  float ln = sqrt(max(dot(n, LW), 0.0));
+  float ls = sqrt(max(dot(s, LW), 0.0));
+  float le = sqrt(max(dot(e, LW), 0.0));
+  float lw = sqrt(max(dot(w, LW), 0.0));
+  float avg = 0.25 * (ln + ls + le + lw);
+  float detail = lc - avg;
+  float edgeGate = smoothstep(0.004, 0.018, abs(detail));
+  // Attenuate on clipped/near-clipped backlit highlights (>0.92 sqrt-luma) to prevent halo fringing
+  float hiGuard = 1.0 - smoothstep(0.82, 1.15, max(lc, avg));
+  float delta = clamp(detail * 0.62 * edgeGate * hiGuard, -0.055, 0.055);
+  float lNew = max(lc + delta, 0.0);
+  float ratio = (lc > 1e-4) ? (lNew / lc) : 1.0;
+  return max(centerRgb * (ratio * ratio), vec3(0.0));
+}
+
 void main() {
   vec2 tileLocalUv = vec2(v_uv.x, 1.0 - v_uv.y);
   vec2 screenUv = (u_tileMode == 1) ? (u_tileViewRect.xy + tileLocalUv * u_tileViewRect.zw) : v_uv;
@@ -406,8 +469,11 @@ void main() {
     geoUv.y >= u_tileSrcRect.y &&
     geoUv.y <= (u_tileSrcRect.y + u_tileSrcRect.w)
   ) {
-    vec2 tileUv = (geoUv - u_tileSrcRect.xy) / max(u_tileSrcRect.zw, vec2(1e-5));
-    orig = texture(u_tileTex, clamp(tileUv, 0.0, 1.0)).rgb;
+    vec2 tileUv = clamp((geoUv - u_tileSrcRect.xy) / max(u_tileSrcRect.zw, vec2(1e-5)), 0.0, 1.0);
+    orig = sampleCatmullRom(u_tileTex, tileUv);
+    if (u_rawAutoSharp == 1) {
+      orig = applyRawCaptureSharpen(u_tileTex, tileUv, orig);
+    }
   } else {
     orig = texture(u_tex, geoUv).rgb;
   }
@@ -2732,6 +2798,7 @@ export class WebGLDevelopEngine {
     gl.uniformMatrix3fv(u("u_maskWbMat"), false, this.maskWbMatBuf);
     const isLinearActive = this.hasAiTexture ? this.isLinear : this.origIsLinear;
     gl.uniform1i(u("u_isLinear"), isLinearActive ? 1 : 0);
+    gl.uniform1i(u("u_rawAutoSharp"), isLinearActive && this.autoRawCaptureSharpening ? 1 : 0);
     gl.uniform1i(u("u_origIsLinear"), this.origIsLinear ? 1 : 0);
     // Camera Match 256-entry LUT maps dark Linear RAW -> Camera JPEG tone; never double-apply onto 8-bit sRGB proxy8!
     gl.uniform1i(u("u_hasProfileLut"), isLinearActive && this.hasProfileLut ? 1 : 0);

@@ -1976,13 +1976,13 @@ export const DevelopView: React.FC = () => {
       // Sort Center-First so the subject at center of screen sharpens first!
       visibleChunks.sort((a, b) => a.dist - b.dist);
 
-      // Compute optimal output pixel resolution for the overlay canvas (never exceeds native pixels or 1600px)
-      const nativeVisW = Math.max(2, Math.round((srcX1 - srcX0) * fullW));
-      const nativeVisH = Math.max(2, Math.round((srcY1 - srcY0) * fullH));
+      // Compute optimal output pixel resolution for the overlay canvas:
+      // Always render at full display DPR resolution (up to 1600px) — NEVER shrink to nativeVisW/H
+      // at >100% zoom, so WebGL2 Catmull-Rom sampling produces razor-sharp 200%-800% detail!
       const screenVisW = Math.max(2, Math.round(viewRect[2] * sc * cw * dpr));
       const screenVisH = Math.max(2, Math.round(viewRect[3] * sc * ch * dpr));
-      let outW = Math.min(nativeVisW, screenVisW);
-      let outH = Math.min(nativeVisH, screenVisH);
+      let outW = screenVisW;
+      let outH = screenVisH;
       const maxOut = Math.max(outW, outH);
       if (maxOut > 1600) {
         const capScale = 1600 / maxOut;
