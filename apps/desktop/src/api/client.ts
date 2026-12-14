@@ -127,11 +127,12 @@ export const studioApi = {
     }
 
     const promise = (async () => {
-      const q = new URLSearchParams({ maxEdge: String(maxEdge), format: "rgb16", v: "wb2" });
+      const q = new URLSearchParams({ maxEdge: String(maxEdge), format: "rgb16", v: "v6" });
       if (profile) q.set("profile", profile);
       if (amount !== undefined) q.set("amount", String(amount));
       const res = await fetch(`${API_BASE}/api/media/${vcId}/proxy16?${q.toString()}`, {
         signal,
+        cache: "no-store",
       });
       if (!res.ok) throw new Error(`Proxy16 failed (${res.status})`);
       const width = Number(res.headers.get("X-Image-Width") ?? 0);
@@ -175,6 +176,117 @@ export const studioApi = {
       _proxy16Inflight.set(key, promise);
     }
     return promise;
+  },
+
+  /** Phase 126: Fetch native 1:1 sensor resolution RGB16F ROI tile for Lightroom-style zero-flicker zoom. */
+  fetchTile16: async (
+    vcId: string,
+    rect: { x: number; y: number; w: number; h: number },
+    maxEdge = 2048,
+    signal?: AbortSignal
+  ): Promise<{
+    width: number;
+    height: number;
+    data: Uint16Array;
+    isLinear: boolean;
+    srcRect: [number, number, number, number];
+    fullWidth: number;
+    fullHeight: number;
+  }> => {
+    const q = new URLSearchParams({
+      x: rect.x.toFixed(5),
+      y: rect.y.toFixed(5),
+      w: rect.w.toFixed(5),
+      h: rect.h.toFixed(5),
+      maxEdge: String(maxEdge),
+      v: "v6",
+    });
+    const res = await fetch(`${API_BASE}/api/media/${vcId}/tile16?${q.toString()}`, {
+      signal,
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`Tile16 failed (${res.status})`);
+    const width = Number(res.headers.get("X-Image-Width") ?? 0);
+    const height = Number(res.headers.get("X-Image-Height") ?? 0);
+    const rx = Number(res.headers.get("X-Tile-X") ?? rect.x);
+    const ry = Number(res.headers.get("X-Tile-Y") ?? rect.y);
+    const rw = Number(res.headers.get("X-Tile-W") ?? rect.w);
+    const rh = Number(res.headers.get("X-Tile-H") ?? rect.h);
+    const fullWidth = Number(res.headers.get("X-Full-Width") ?? width);
+    const fullHeight = Number(res.headers.get("X-Full-Height") ?? height);
+    const isLinear = (res.headers.get("X-Color-Encoding") ?? "linear") === "linear";
+    const buf = await res.arrayBuffer();
+    return {
+      width,
+      height,
+      data: new Uint16Array(buf),
+      isLinear,
+      srcRect: [rx, ry, rw, rh],
+      fullWidth,
+      fullHeight,
+    };
+  },
+
+  /** Phase 127: Fetch a fixed-grid 1:1 RGB16F chunk (512px/768px) with Local Bayer Demosaic + Persistent Disk Cache. */
+  fetchChunk16: async (
+    vcId: string,
+    cx: number,
+    cy: number,
+    size?: number,
+    signal?: AbortSignal
+  ): Promise<{
+    width: number;
+    height: number;
+    cx: number;
+    cy: number;
+    chunkSize: number;
+    data: Uint16Array;
+    isLinear: boolean;
+    srcRect: [number, number, number, number];
+    fullWidth: number;
+    fullHeight: number;
+    source: "disk" | "dht" | "local";
+  }> => {
+    const q = new URLSearchParams({
+      cx: String(cx),
+      cy: String(cy),
+      v: "v6",
+    });
+    if (size && size > 0) q.set("size", String(size));
+    const res = await fetch(`${API_BASE}/api/media/${vcId}/chunk16?${q.toString()}`, {
+      signal,
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`Chunk16 failed (${res.status})`);
+    const width = Number(res.headers.get("X-Image-Width") ?? 0);
+    const height = Number(res.headers.get("X-Image-Height") ?? 0);
+    const rcx = Number(res.headers.get("X-Chunk-X") ?? cx);
+    const rcy = Number(res.headers.get("X-Chunk-Y") ?? cy);
+    const chunkSize = Number(res.headers.get("X-Chunk-Size") ?? size ?? 512);
+    const rx = Number(res.headers.get("X-Tile-X") ?? 0);
+    const ry = Number(res.headers.get("X-Tile-Y") ?? 0);
+    const rw = Number(res.headers.get("X-Tile-W") ?? 0);
+    const rh = Number(res.headers.get("X-Tile-H") ?? 0);
+    const fullWidth = Number(res.headers.get("X-Full-Width") ?? width);
+    const fullHeight = Number(res.headers.get("X-Full-Height") ?? height);
+    const isLinear = (res.headers.get("X-Color-Encoding") ?? "linear").toLowerCase() === "linear";
+    const rawSrc = (res.headers.get("X-Chunk-Source") ?? "local").toLowerCase();
+    const source: "disk" | "dht" | "local" =
+      rawSrc === "disk" ? "disk" : rawSrc === "dht" ? "dht" : "local";
+    const buf = await res.arrayBuffer();
+    return {
+      width,
+      height,
+      cx: rcx,
+      cy: rcy,
+      chunkSize,
+      data: new Uint16Array(buf),
+      isLinear,
+      srcRect: [rx, ry, rw, rh],
+      fullWidth,
+      fullHeight,
+      source,
+    };
   },
 
   warm1to1: (
@@ -278,15 +390,16 @@ export const studioApi = {
     return res;
   },
 
-  importDcpProfile: async (file: File): Promise<{ id: string; name: string; path: string }> => {
+  importDcpProfile: async (file: File): Promise<{ id: string; name: string; path: string; group?: string }> => {
     const form = new FormData();
     form.append("file", file, file.name);
     const res = await fetch(`${API_BASE}/api/profiles/import-dcp`, {
       method: "POST",
       body: form,
     });
-    if (!res.ok) throw new Error(`DCP import failed (${res.status})`);
-    return res.json() as Promise<{ id: string; name: string; path: string }>;
+    if (!res.ok) throw new Error(`Profile import failed (${res.status})`);
+    _cameraProfilesCache.clear();
+    return res.json() as Promise<{ id: string; name: string; path: string; group?: string }>;
   },
 
   getCachedProfileParams: (vcId: string, profile: string): CameraProfileParams | null => {
@@ -307,8 +420,8 @@ export const studioApi = {
       if (inflight) return inflight;
     }
     const p = req<CameraProfileParams>(
-      `/api/develop/${vcId}/profile-params?profile=${encodeURIComponent(profile)}`,
-      signal ? { signal } : undefined
+      `/api/develop/${vcId}/profile-params?profile=${encodeURIComponent(profile)}&v=v6`,
+      signal ? { signal, cache: "no-store" } : { cache: "no-store" }
     )
       .then((params) => {
         _profileParamsCache.set(key, params);
@@ -879,6 +992,9 @@ export const studioApi = {
         defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
         autoBuildRaw16AfterImport: boolean;
         rawDemosaicQuality?: "high" | "fast";
+        defaultRawProfile?: string;
+        defaultRawBaseCurve?: "film_standard" | "film_high_contrast" | "film_extra_shadow" | "linear";
+        cameraDefaultProfiles?: Record<string, string>;
         defaultRawHighlightMode: "blend" | "clip" | "rebuild";
         defaultRawAutoCa: boolean;
         defaultRawHotPixelClean: boolean;

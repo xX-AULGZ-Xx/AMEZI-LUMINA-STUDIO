@@ -487,19 +487,36 @@ def is_adobe_rgb_embedded_jpeg(jpeg_bytes: bytes | None, raw_path: Path | None =
 def _prophoto_to_srgb_gamut_compress(img_prophoto_lin: np.ndarray) -> np.ndarray:
     """Convert wide-gamut ProPhoto Linear [0..8+] to sRGB Linear [0..8+] with ACES-style
     Smooth Reference Gamut Compression so vivid neon/saturated highlights preserve smooth 3D
-    gradation instead of hard-clipping negative out-of-gamut channels to 0.0."""
-    # Matrix multiply: out = img @ M^T
-    srgb = np.einsum("...j,ij->...i", img_prophoto_lin, _PROPHOTO_TO_SRGB_MAT).astype(np.float32, copy=False)
-    ach = np.maximum(np.max(srgb, axis=-1, keepdims=True), 1e-6)
-    dist = (ach - srgb) / ach
-    # Leave all colors inside 82% of sRGB gamut (skin tones, neutrals, natural colors) 100% untouched.
-    # Smoothly compress wide-gamut distances (including dist > 1.0 where channel < 0) into (0.82 .. 1.0).
+    gradation instead of hard-clipping negative out-of-gamut channels to 0.0.
+    Phase 122: Processes in 256-row strips to cut peak temporary RAM by ~15x on 24-45MP RAWs."""
     t = 0.82
     span = 1.0 - t
-    over = np.maximum(dist - t, 0.0)
-    compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
-    out = ach * (1.0 - compressed_dist)
-    return np.maximum(out, 0.0).astype(np.float32, copy=False)
+    mat_t = _PROPHOTO_TO_SRGB_MAT.T
+
+    if img_prophoto_lin.ndim != 3 or img_prophoto_lin.shape[0] <= 256:
+        srgb = np.matmul(img_prophoto_lin, mat_t).astype(np.float32, copy=False)
+        ach = np.maximum(np.max(srgb, axis=-1, keepdims=True), 1e-6)
+        dist = (ach - srgb) / ach
+        over = np.maximum(dist - t, 0.0)
+        compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
+        out = ach * (1.0 - compressed_dist)
+        np.maximum(out, 0.0, out=out)
+        return out.astype(np.float32, copy=False)
+
+    h = img_prophoto_lin.shape[0]
+    out = np.empty_like(img_prophoto_lin, dtype=np.float32)
+    strip = 256
+    for y0 in range(0, h, strip):
+        y1 = min(h, y0 + strip)
+        srgb = np.matmul(img_prophoto_lin[y0:y1], mat_t)
+        ach = np.maximum(np.max(srgb, axis=-1, keepdims=True), 1e-6)
+        dist = (ach - srgb) / ach
+        over = np.maximum(dist - t, 0.0)
+        compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
+        res = ach * (1.0 - compressed_dist)
+        np.maximum(res, 0.0, out=res)
+        out[y0:y1] = res
+    return out
 
 
 def load_raw_linear_scene(
@@ -532,32 +549,19 @@ def load_raw_linear_scene(
         exif_iso = None
     use_fbdd = bool(rs.hotPixelClean) or (exif_iso is not None and exif_iso >= 1600)
     fbdd = rawpy.FBDDNoiseReductionMode.Light if use_fbdd else rawpy.FBDDNoiseReductionMode.Off
-    embedded: np.ndarray | None = None
     with open_raw_safe(path) as raw:
-        # Phase 50: Extract embedded JPEG from the SAME rawpy handle (eliminates 2nd file open!)
-        try:
-            thumb = raw.extract_thumb()
-            if thumb.format == rawpy.ThumbFormat.JPEG:
-                buf = np.frombuffer(thumb.data, dtype=np.uint8)
-                bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-                if bgr is not None and bgr.size > 0:
-                    th, tw = bgr.shape[:2]
-                    if max(th, tw) > 512:
-                        sc = 512.0 / float(max(th, tw))
-                        bgr = cv2.resize(bgr, (max(1, int(tw * sc)), max(1, int(th * sc))), interpolation=cv2.INTER_AREA)
-                    embedded = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
-                    if is_adobe_rgb_embedded_jpeg(thumb.data, path):
-                        embedded = convert_adobe_rgb_to_srgb_f32(embedded)
-            elif thumb.format == rawpy.ThumbFormat.BITMAP:
-                arr_t = np.asarray(thumb.data)
-                if arr_t.ndim == 3 and arr_t.shape[2] >= 3:
-                    embedded = arr_t[..., :3].astype(np.float32) * (1.0 / 255.0)
-                    if is_adobe_rgb_embedded_jpeg(None, path):
-                        embedded = convert_adobe_rgb_to_srgb_f32(embedded)
-        except Exception:
-            embedded = None
+        # Phase 122 + Phase 125 Smart 2-Tier Decode (Capture One Engine v6):
+        # - Previews & Re-decode (<=2400px) use LibRaw half_size when RAW is >=1.5x larger (4-6x faster, 4x less RAM)
+        # - 1:1 Zoom (>2400px) and Batch Export (max_edge=None) use DHT -> DCB+Enhance -> AHD full 16-bit demosaic!
         use_half = False
-        if eff_quality == "fast" and max_edge is not None and max_edge <= 3000:
+        if max_edge is not None and max_edge <= 2400:
+            try:
+                raw_long = max(int(raw.sizes.width), int(raw.sizes.height))
+                if raw_long >= int(max_edge * 1.5):
+                    use_half = True
+            except Exception:
+                use_half = False
+        elif eff_quality == "fast" and max_edge is not None and max_edge <= 3000:
             try:
                 raw_long = max(int(raw.sizes.width), int(raw.sizes.height))
                 if raw_long >= max_edge * 2:
@@ -577,52 +581,49 @@ def load_raw_linear_scene(
             "output_color": rawpy.ColorSpace.ProPhoto,
             "gamma": (1.0, 1.0),
         }
-        try:
-            if not use_half and hasattr(rawpy.DemosaicAlgorithm, "DCB"):
-                rgb16 = raw.postprocess(
-                    demosaic_algorithm=rawpy.DemosaicAlgorithm.DCB,
-                    dcb_enhance=True,
-                    **post_kwargs,
-                )
-            else:
-                rgb16 = raw.postprocess(
-                    demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
-                    **post_kwargs,
-                )
-        except Exception:
+        rgb16 = None
+        if not use_half:
+            for alg_name, extra in (
+                ("DHT", {}),
+                ("DCB", {"dcb_enhance": True}),
+                ("AHD", {}),
+            ):
+                if hasattr(rawpy.DemosaicAlgorithm, alg_name):
+                    try:
+                        rgb16 = raw.postprocess(
+                            demosaic_algorithm=getattr(rawpy.DemosaicAlgorithm, alg_name),
+                            **extra,
+                            **post_kwargs,
+                        )
+                        break
+                    except Exception:
+                        continue
+        if rgb16 is None:
             rgb16 = raw.postprocess(
                 demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
                 **post_kwargs,
             )
-    # Restore true linear scene exposure: [0.0 .. 8.0] with +3 full stops unclipped highlight headroom!
+    # Phase 122: Downsample linear uint16 BEFORE float32 & gamut compression (cuts peak RAM ~10-17x for previews!)
+    if max_edge is not None:
+        h_r, w_r = rgb16.shape[:2]
+        long_r = max(h_r, w_r)
+        if long_r > max_edge:
+            scale = max_edge / float(long_r)
+            interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
+            rgb16 = cv2.resize(
+                rgb16,
+                (max(1, int(round(w_r * scale))), max(1, int(round(h_r * scale)))),
+                interpolation=interp,
+            )
+
+    # Phase 125 Capture One Sensor-Deterministic Linear Anchor:
+    # Exact 8.0 / 65535.0 linear headroom (+3 EV unclipped highlights) with ZERO per-shot JPEG auto-gain wobble!
+    # Every shot taken at identical Manual exposure settings opens with 100% identical baseline brightness.
     img = rgb16.astype(np.float32)
     del rgb16
     img *= 8.0 / 65535.0
     # Convert Wide-Gamut ProPhoto Linear -> sRGB Linear with Smooth Reference Gamut Compression
     img = _prophoto_to_srgb_gamut_compress(img)
-
-    # Match baseline linear exposure gain to camera's embedded JPEG mid-tone (scalar only — zero clipping!)
-    # Compute on subsampled preview (~512px) instead of full 21-45MP array (~500 MB peak RAM saved + 20x faster!).
-    if embedded is None:
-        embedded = _extract_embedded_raw_preview(path)
-    if embedded is not None:
-        h_raw, w_raw = img.shape[:2]
-        long_raw = max(h_raw, w_raw)
-        if long_raw > 512:
-            sc_g = 512.0 / float(long_raw)
-            small_img = cv2.resize(
-                img,
-                (max(16, int(round(w_raw * sc_g))), max(16, int(round(h_raw * sc_g)))),
-                interpolation=cv2.INTER_AREA,
-            )
-        else:
-            small_img = img
-        aligned = align_embedded_to_raw(np.clip(small_img, 0.0, 1.0), embedded)
-        ref_lin = np.power(np.clip(aligned, 0.0, 1.0), 2.2)
-        gain = _compute_lowlight_safe_exposure_gain(small_img, ref_lin)
-        del small_img, aligned, ref_lin, embedded
-        if abs(gain - 1.0) > 1e-3:
-            img *= gain
 
     if max_edge is not None:
         h, w = img.shape[:2]
@@ -966,6 +967,12 @@ _PROXY16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes
 # never evict the fast 2048px Filmstrip browsing cache or bloat disk with 150MB .npy files.
 _FULL16_MAX_ITEMS = 2
 _FULL16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes, str]] = OrderedDict()
+# Phase 126: 1-slot Native Full-Resolution float16 array cache for instant (<5ms) Lightroom-style 1:1 Viewport Tiles
+_NATIVE_TILE_CACHE: OrderedDict[tuple[str, str], tuple[np.ndarray, str]] = OrderedDict()
+# Phase 127: 1-slot Lightweight Bayer Sensor Cache (~30-40MB uint16) for instant (~25ms) Local Bayer Chunk Demosaic
+_BAYER_RAW_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_BAYER_RAW_LOCK = threading.Lock()
+CHUNK_DISK_DIR_NAME = "chunks_v6"
 _PROXY16_STATS = {"hits": 0, "misses": 0}
 
 
@@ -994,7 +1001,12 @@ def _classify_cache_file(
         return "staleOrphan"
     if "_linear16_" in name and name.endswith(".npy") and f"_linear16_{LINEAR16_CACHE_VER}" not in name:
         return "staleOrphan"
-    if name.endswith("_cam_curve256.npy") or name.endswith("_cam_curve256_v2.npy"):
+    if (
+        name.endswith("_cam_curve256.npy")
+        or name.endswith("_cam_curve256_v2.npy")
+        or name.endswith("_cam_curve256_v3.npy")
+        or name.endswith("_cam_curve256_v4.npy")
+    ):
         return "staleOrphan"
 
     if name.endswith("_edited_thumb.jpg"):
@@ -1014,6 +1026,8 @@ def _classify_cache_file(
 
     if f"_linear16_{LINEAR16_CACHE_VER}" in name and name.endswith(".npy"):
         return "raw16"
+    if name.endswith(".f16"):
+        return "raw16"
     if "_ai_mask" in name or "_ai_cache" in name or "_mask_" in name:
         return "aiMasks"
     return "proxiesThumbs"
@@ -1029,12 +1043,17 @@ def get_proxy_cache_stats(
 ) -> dict[str, Any]:
     """Return live RAM LRU & categorized Disk cache statistics + drive free space."""
     with _PROXY16_CACHE_LOCK:
-        ram_items = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE)
-        ram_bytes = sum(len(v[2]) for v in _PROXY16_RAM_CACHE.values()) + sum(
-            len(v[2]) for v in _FULL16_RAM_CACHE.values()
+        ram_items = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE) + len(_NATIVE_TILE_CACHE)
+        ram_bytes = (
+            sum(len(v[2]) for v in _PROXY16_RAM_CACHE.values())
+            + sum(len(v[2]) for v in _FULL16_RAM_CACHE.values())
+            + sum(int(v[0].nbytes) for v in _NATIVE_TILE_CACHE.values())
         )
         hits = int(_PROXY16_STATS["hits"])
         misses = int(_PROXY16_STATS["misses"])
+    with _BAYER_RAW_LOCK:
+        ram_items += len(_BAYER_RAW_CACHE)
+        ram_bytes += sum(int(v["raw_vis"].nbytes) for v in _BAYER_RAW_CACHE.values())
 
     disk_files = 0
     disk_bytes = 0
@@ -1042,17 +1061,23 @@ def get_proxy_cache_stats(
     cat_bytes = {"raw16": 0, "proxiesThumbs": 0, "aiMasks": 0, "staleOrphan": 0}
 
     if cache_dir.exists():
-        for p in cache_dir.iterdir():
-            if p.is_file():
-                try:
-                    sz = p.stat().st_size
-                except OSError:
-                    continue
-                disk_files += 1
-                disk_bytes += sz
-                cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
-                cat_counts[cat] += 1
-                cat_bytes[cat] += sz
+        def _scan_dir(d: Path) -> None:
+            nonlocal disk_files, disk_bytes
+            for p in d.iterdir():
+                if p.is_file():
+                    try:
+                        sz = p.stat().st_size
+                    except OSError:
+                        continue
+                    disk_files += 1
+                    disk_bytes += sz
+                    cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
+                    cat_counts[cat] += 1
+                    cat_bytes[cat] += sz
+        _scan_dir(cache_dir)
+        chunks_dir = cache_dir / CHUNK_DISK_DIR_NAME
+        if chunks_dir.is_dir():
+            _scan_dir(chunks_dir)
 
     drive_free_gb = 0.0
     try:
@@ -1118,16 +1143,21 @@ def prune_disk_cache(
 
     entries: list[tuple[Path, int, float, str]] = []
     total_bytes = 0
-    for p in cache_dir.iterdir():
-        if not p.is_file():
-            continue
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
-        entries.append((p, st.st_size, st.st_mtime, cat))
-        total_bytes += st.st_size
+    scan_dirs = [cache_dir]
+    chunks_dir = cache_dir / CHUNK_DISK_DIR_NAME
+    if chunks_dir.is_dir():
+        scan_dirs.append(chunks_dir)
+    for d in scan_dirs:
+        for p in d.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
+            entries.append((p, st.st_size, st.st_mtime, cat))
+            total_bytes += st.st_size
 
     if total_bytes <= limit_bytes:
         return {"prunedFiles": 0, "freedMb": 0.0}
@@ -1250,13 +1280,17 @@ def trim_proxy_ram_cache(keep_items: int = 2) -> int:
         while len(_PROXY16_RAM_CACHE) > keep:
             _PROXY16_RAM_CACHE.popitem(last=False)
             evicted += 1
-        evicted += len(_FULL16_RAM_CACHE)
+        evicted += len(_FULL16_RAM_CACHE) + len(_NATIVE_TILE_CACHE)
         _FULL16_RAM_CACHE.clear()
+        _NATIVE_TILE_CACHE.clear()
+    with _BAYER_RAW_LOCK:
+        evicted += len(_BAYER_RAW_CACHE)
+        _BAYER_RAW_CACHE.clear()
     return evicted
 
 
-# Phase 111: Versioned linear16 disk cache tag — auto-upgrades to +3 EV ProPhoto Wide-Gamut Full Demosaic
-LINEAR16_CACHE_VER = "v5"
+# Phase 125: Versioned linear16 disk cache tag — Capture One Sensor-Deterministic Engine v6 (DHT/DCB + Base Characteristics)
+LINEAR16_CACHE_VER = "v6"
 
 
 def linear16_cache_path(cache_dir: Path, file_hash: str, max_edge: int = 2048) -> Path:
@@ -1273,7 +1307,48 @@ def evict_proxy16_ram_cache(file_hash: str) -> int:
             for k in [key for key in cache.keys() if key[0] == file_hash]:
                 cache.pop(k, None)
                 removed += 1
+        for k in [key for key in _NATIVE_TILE_CACHE.keys() if key[0] == file_hash]:
+            _NATIVE_TILE_CACHE.pop(k, None)
+            removed += 1
+    with _BAYER_RAW_LOCK:
+        if file_hash in _BAYER_RAW_CACHE:
+            _BAYER_RAW_CACHE.pop(file_hash, None)
+            removed += 1
     return removed
+
+
+def _write_proxy8_and_thumb_from_linear(
+    img_lin: np.ndarray,
+    cache_dir: Path,
+    file_hash: str,
+) -> tuple[Path, Path]:
+    """Phase 122 Single-Pass Helper: Write proxy8.jpg (<=1600px) & thumb.jpg (<=420px) directly
+    from an already-decoded float32 linear RAW buffer without triggering a 2nd rawpy decode."""
+    proxy8_path = cache_dir / f"{file_hash}_proxy8.jpg"
+    thumb_path = cache_dir / f"{file_hash}_thumb.jpg"
+    h, w = img_lin.shape[:2]
+    if max(h, w) > 1600:
+        sc = 1600.0 / float(max(h, w))
+        work = cv2.resize(img_lin, (max(1, int(round(w * sc))), max(1, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
+    else:
+        work = img_lin
+    # Soft filmic highlight roll-off + sRGB OETF
+    lin = np.maximum(work, 0.0)
+    hi = np.maximum(lin - 0.85, 0.0)
+    rolled = np.where(lin > 0.85, 0.85 + hi / (1.0 + hi * 1.15), lin)
+    rolled = np.clip(rolled, 0.0, 1.0)
+    srgb = np.where(rolled <= 0.0031308, rolled * 12.92, 1.055 * np.power(np.maximum(rolled, 1e-7), 1.0 / 2.4) - 0.055)
+    u8_rgb = np.clip(srgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    bgr = cv2.cvtColor(u8_rgb, cv2.COLOR_RGB2BGR)
+    cv2.imwrite(str(proxy8_path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    th, tw = bgr.shape[:2]
+    if max(th, tw) > 420:
+        tsc = 420.0 / float(max(th, tw))
+        tbgr = cv2.resize(bgr, (max(1, int(round(tw * tsc))), max(1, int(round(th * tsc)))), interpolation=cv2.INTER_AREA)
+    else:
+        tbgr = bgr
+    cv2.imwrite(str(thumb_path), tbgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    return proxy8_path, thumb_path
 
 
 def ensure_develop_preview_16bit(
@@ -1284,6 +1359,7 @@ def ensure_develop_preview_16bit(
     max_edge: int = 2048,
     force_redecode: bool = False,
     precompute_camera_match: bool = True,
+    also_write_proxy8: bool = False,
 ) -> Path | None:
     """
     Phase 49 + Phase 105 + Phase 112 (Capture One / Lightroom-style Import Preview & RAW Re-decode):
@@ -1302,11 +1378,17 @@ def ensure_develop_preview_16bit(
         for stale in (
             lin_cache,
             cache_dir / f"{file_hash}_linear16.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v5.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v4.npy",
             cache_dir / f"{file_hash}_cam_curve256_v3.npy",
             cache_dir / f"{file_hash}_cam_curve256_v2.npy",
             cache_dir / f"{file_hash}_cam_curve256.npy",
         ):
             stale.unlink(missing_ok=True)
+        chunks_dir = cache_dir / CHUNK_DISK_DIR_NAME
+        if chunks_dir.is_dir():
+            for cf in chunks_dir.glob(f"{file_hash}_*.f16"):
+                cf.unlink(missing_ok=True)
 
     need_linear_decode = True
     if not force_redecode and lin_cache.exists():
@@ -1322,13 +1404,21 @@ def ensure_develop_preview_16bit(
         img_f32 = load_raw_linear_scene(src_path, max_edge=max_edge, raw_settings=raw_settings)
         try:
             np.save(lin_cache, img_f32.astype(np.float16))
+            if also_write_proxy8:
+                _write_proxy8_and_thumb_from_linear(img_f32, cache_dir, file_hash)
             maybe_auto_prune_disk_cache(cache_dir)
         finally:
             del img_f32
+    elif also_write_proxy8 and lin_cache.exists():
+        loaded_lin = np.load(lin_cache).astype(np.float32)
+        try:
+            _write_proxy8_and_thumb_from_linear(loaded_lin, cache_dir, file_hash)
+        finally:
+            del loaded_lin
 
     if precompute_camera_match:
-        cam_curve_v3 = cache_dir / f"{file_hash}_cam_curve256_v3.npy"
-        if force_redecode or not cam_curve_v3.exists():
+        cam_curve_v5 = cache_dir / f"{file_hash}_cam_curve256_v5.npy"
+        if force_redecode or not cam_curve_v5.exists():
             try:
                 from app.core.camera_profiles import get_camera_profile_params
 
@@ -1360,16 +1450,24 @@ def clear_proxy_cache(
     cleared_ram = 0
     if eff_scope in ("ram", "raw16", "all_disk"):
         with _PROXY16_CACHE_LOCK:
-            cleared_ram = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE)
+            cleared_ram = len(_PROXY16_RAM_CACHE) + len(_FULL16_RAM_CACHE) + len(_NATIVE_TILE_CACHE)
             _PROXY16_RAM_CACHE.clear()
             _FULL16_RAM_CACHE.clear()
+            _NATIVE_TILE_CACHE.clear()
             _PROXY16_STATS["hits"] = 0
             _PROXY16_STATS["misses"] = 0
+        with _BAYER_RAW_LOCK:
+            cleared_ram += len(_BAYER_RAW_CACHE)
+            _BAYER_RAW_CACHE.clear()
 
     cleared_disk = 0
     freed_bytes = 0
     if eff_scope != "ram" and cache_dir.exists():
-        for p in list(cache_dir.iterdir()):
+        scan_paths: list[Path] = list(cache_dir.iterdir())
+        chunks_dir = cache_dir / CHUNK_DISK_DIR_NAME
+        if chunks_dir.is_dir():
+            scan_paths.extend(chunks_dir.iterdir())
+        for p in scan_paths:
             if not p.is_file():
                 continue
             cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
@@ -1468,28 +1566,9 @@ def load_proxy16_rgba_float16(
             if max(loaded.shape[:2]) >= int(max_edge) - 8:
                 img_f32 = loaded
         if img_f32 is None:
-            # Phase 67 Zero-Double-Decode Piggyback:
-            # Decode at up to 6144px once, store full-res RGB16F into _FULL16_RAM_CACHE, then downsample for Fit!
-            decode_edge = int(max_edge) if is_full_zoom else 6144
-            img_full = load_raw_linear_scene(src_path, max_edge=decode_edge, raw_settings=raw_settings)
-            fh, fw = img_full.shape[:2]
-            if not is_full_zoom and max(fh, fw) > int(max_edge) + 32:
-                full_bytes = _pack_float16_bytes(img_full, 3, clip_max=65000.0)
-                full_key = (file_hash, 6144, profile_key, 3)
-                with _PROXY16_CACHE_LOCK:
-                    _FULL16_RAM_CACHE[full_key] = (fw, fh, full_bytes, "linear")
-                    _FULL16_RAM_CACHE.move_to_end(full_key)
-                    while len(_FULL16_RAM_CACHE) > _FULL16_MAX_ITEMS:
-                        _FULL16_RAM_CACHE.popitem(last=False)
-            img_f32 = img_full
-            if max(fh, fw) > max_edge:
-                scale = max_edge / float(max(fh, fw))
-                interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
-                img_f32 = cv2.resize(
-                    img_full,
-                    (max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))),
-                    interpolation=interp,
-                )
+            # Phase 122: Decode directly at requested max_edge (never silently decode 6144px during Fit browsing!).
+            # 1:1 full-resolution DCB decode runs strictly on-demand when the user zooms into 100%.
+            img_f32 = load_raw_linear_scene(src_path, max_edge=int(max_edge), raw_settings=raw_settings)
             if not is_full_zoom:
                 np.save(lin_cache, img_f32.astype(np.float16))
                 maybe_auto_prune_disk_cache(cache_dir)
@@ -1523,6 +1602,85 @@ def load_proxy16_rgba_float16(
     return result
 
 
+def load_tile16_rgb_float16(
+    src_path: Path,
+    cache_dir: Path,
+    file_hash: str,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    raw_settings: RawSettings | None = None,
+    max_edge: int = 2048,
+) -> tuple[int, int, float, float, float, float, int, int, bytes, str]:
+    """
+    Phase 126 Lightroom-Style Viewport-Tile 1:1 Sharpness:
+    Slices an exact native-resolution ROI (x, y, w, h in [0..1]) from the full-res sensor decode
+    cached in 1-slot _NATIVE_TILE_CACHE (float16) so subsequent pans take <5ms and transfer ~6-10 MB
+    instead of 144 MB while delivering true 100% native pixel sharpness even on 45-60MP RAW files!
+    Returns (tile_w, tile_h, rx, ry, rw, rh, full_w, full_h, rgb16_bytes, encoding).
+    """
+    rs = raw_settings or RawSettings()
+    raw_sig = f"{rs.highlightMode}:{int(rs.chromaticAberration)}:{int(rs.hotPixelClean)}"
+    cache_key = (file_hash, raw_sig)
+
+    native_arr: np.ndarray | None = None
+    encoding = "linear"
+    with _PROXY16_CACHE_LOCK:
+        hit = _NATIVE_TILE_CACHE.get(cache_key)
+        if hit is not None:
+            native_arr, encoding = hit
+            _NATIVE_TILE_CACHE.move_to_end(cache_key)
+
+    if native_arr is None:
+        if is_raw_file(src_path):
+            full_f32 = load_raw_linear_scene(src_path, max_edge=None, raw_settings=rs)
+            native_arr = np.clip(full_f32, 0.0, 65000.0).astype(np.float16)
+            del full_f32
+            encoding = "linear"
+        else:
+            load_src = src_path if src_path.exists() else (cache_dir / f"{file_hash}_proxy8.jpg")
+            full_f32 = load_image_float32(load_src, max_edge=None)
+            native_arr = np.clip(full_f32, 0.0, 1.0).astype(np.float16)
+            del full_f32
+            encoding = "srgb"
+        with _PROXY16_CACHE_LOCK:
+            _NATIVE_TILE_CACHE.clear()
+            _NATIVE_TILE_CACHE[cache_key] = (native_arr, encoding)
+
+    full_h, full_w = int(native_arr.shape[0]), int(native_arr.shape[1])
+    cx0 = max(0.0, min(0.99, float(x)))
+    cy0 = max(0.0, min(0.99, float(y)))
+    cx1 = max(cx0 + 0.01, min(1.0, cx0 + max(0.01, float(w))))
+    cy1 = max(cy0 + 0.01, min(1.0, cy0 + max(0.01, float(h))))
+
+    px0 = max(0, min(full_w - 2, int(np.floor(cx0 * full_w))))
+    py0 = max(0, min(full_h - 2, int(np.floor(cy0 * full_h))))
+    px1 = max(px0 + 2, min(full_w, int(np.ceil(cx1 * full_w))))
+    py1 = max(py0 + 2, min(full_h, int(np.ceil(cy1 * full_h))))
+
+    rx = px0 / float(full_w)
+    ry = py0 / float(full_h)
+    rw = (px1 - px0) / float(full_w)
+    rh = (py1 - py0) / float(full_h)
+
+    tile = native_arr[py0:py1, px0:px1]
+    th, tw = int(tile.shape[0]), int(tile.shape[1])
+    cap = max(256, int(max_edge))
+    if max(tw, th) > cap:
+        sc = cap / float(max(tw, th))
+        nw = max(2, int(round(tw * sc)))
+        nh = max(2, int(round(th * sc)))
+        tile_f32 = cv2.resize(tile.astype(np.float32), (nw, nh), interpolation=cv2.INTER_AREA)
+        tile_f16 = np.ascontiguousarray(np.clip(tile_f32, 0.0, 65000.0).astype(np.float16))
+        del tile_f32
+        tw, th = nw, nh
+    else:
+        tile_f16 = np.ascontiguousarray(tile)
+
+    return tw, th, rx, ry, rw, rh, full_w, full_h, tile_f16.tobytes(), encoding
+
+
 def warm_full_proxy16(
     src_path: Path,
     cache_dir: Path,
@@ -1530,13 +1688,396 @@ def warm_full_proxy16(
     raw_settings: RawSettings | None = None,
     max_edge: int = 6144,
 ) -> tuple[int, int]:
-    """Phase 67: Silently pre-warm the 1:1 RGB16F buffer in backend RAM (zero HTTP transfer until zoom)."""
-    w, h, _, _ = load_proxy16_rgba_float16(
-        src_path,
-        cache_dir,
-        file_hash,
-        raw_settings=raw_settings,
-        max_edge=max(3201, int(max_edge)),
-        channels=3,
-    )
-    return w, h
+    """Phase 126: Silently pre-warm the 1-slot _NATIVE_TILE_CACHE (float16) in backend RAM
+    so zooming into 1:1 Tile is <15ms instant (zero double-decode!)."""
+    rs = raw_settings or RawSettings()
+    raw_sig = f"{rs.highlightMode}:{int(rs.chromaticAberration)}:{int(rs.hotPixelClean)}"
+    cache_key = (file_hash, raw_sig)
+    with _PROXY16_CACHE_LOCK:
+        hit = _NATIVE_TILE_CACHE.get(cache_key)
+        if hit is not None:
+            arr = hit[0]
+            return int(arr.shape[1]), int(arr.shape[0])
+
+    if is_raw_file(src_path):
+        full_f32 = load_raw_linear_scene(src_path, max_edge=None, raw_settings=rs)
+        native_arr = np.clip(full_f32, 0.0, 65000.0).astype(np.float16)
+        del full_f32
+        encoding = "linear"
+    else:
+        load_src = src_path if src_path.exists() else (cache_dir / f"{file_hash}_proxy8.jpg")
+        full_f32 = load_image_float32(load_src, max_edge=None)
+        native_arr = np.clip(full_f32, 0.0, 1.0).astype(np.float16)
+        del full_f32
+        encoding = "srgb"
+    with _PROXY16_CACHE_LOCK:
+        _NATIVE_TILE_CACHE.clear()
+        _NATIVE_TILE_CACHE[cache_key] = (native_arr, encoding)
+    return int(native_arr.shape[1]), int(native_arr.shape[0])
+
+
+# ---------------------------------------------------------------------------
+# Phase 127: Lightroom-Style Adaptive Chunked 1:1 Engine
+#   - Adaptive Grid: 512px (<= 24.5MP) / 768px (> 24.5MP)
+#   - Hybrid 2-Stage: Local Bayer Chunk Demosaic (~25ms) + Background LibRaw DHT
+#   - Persistent Disk Chunk Cache (chunks_v6/*.f16) with atomic writes
+# ---------------------------------------------------------------------------
+
+import struct
+
+_XYZ_D65_TO_D50_BRADFORD = np.array(
+    [
+        [1.0478112, 0.0228866, -0.0501270],
+        [0.0295424, 0.9904844, -0.0170491],
+        [-0.0092345, 0.0150436, 0.7521316],
+    ],
+    dtype=np.float32,
+)
+_XYZ_D50_TO_PROPHOTO = np.array(
+    [
+        [1.3459433, -0.2556075, -0.0511118],
+        [-0.5445989, 1.5081673, 0.0205351],
+        [0.0000000, 0.0000000, 1.2118128],
+    ],
+    dtype=np.float32,
+)
+_BAYER_TO_CV_CODE = {
+    "RGGB": cv2.COLOR_BAYER_BG2RGB_EA,
+    "BGGR": cv2.COLOR_BAYER_RG2RGB_EA,
+    "GRBG": cv2.COLOR_BAYER_GB2RGB_EA,
+    "GBRG": cv2.COLOR_BAYER_GR2RGB_EA,
+}
+_CHUNK_HEADER_FMT = "<IIIIII"
+_CHUNK_HEADER_SIZE = struct.calcsize(_CHUNK_HEADER_FMT)
+_BAYER_LOAD_LOCK = threading.Lock()
+
+
+def get_adaptive_chunk_size(full_w: int, full_h: int) -> int:
+    """Adaptive Lightroom-style chunk grid: 512px for <=24.5MP sensors, 768px for >24.5MP."""
+    return 512 if (int(full_w) * int(full_h)) <= 24_500_000 else 768
+
+
+def _chunk_disk_path(cache_dir: Path, file_hash: str, raw_sig: str, chunk_size: int, cx: int, cy: int) -> Path:
+    safe_sig = raw_sig.replace(":", "_")
+    return cache_dir / CHUNK_DISK_DIR_NAME / f"{file_hash}_{safe_sig}_c{int(chunk_size)}_{int(cx)}_{int(cy)}.f16"
+
+
+def _read_disk_chunk(path: Path) -> tuple[int, int, int, int, str, bytes] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        if len(raw_bytes) < _CHUNK_HEADER_SIZE:
+            return None
+        tw, th, full_w, full_h, enc_code, _src_code = struct.unpack_from(_CHUNK_HEADER_FMT, raw_bytes, 0)
+        payload = raw_bytes[_CHUNK_HEADER_SIZE:]
+        if tw <= 0 or th <= 0 or len(payload) != tw * th * 3 * 2:
+            return None
+        encoding = "linear" if enc_code == 1 else "srgb"
+        return tw, th, full_w, full_h, encoding, payload
+    except OSError:
+        return None
+
+
+def _write_disk_chunk(
+    path: Path,
+    tw: int,
+    th: int,
+    full_w: int,
+    full_h: int,
+    encoding: str,
+    payload: bytes,
+    src_code: int = 2,
+) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        enc_code = 1 if encoding == "linear" else 0
+        hdr = struct.pack(_CHUNK_HEADER_FMT, int(tw), int(th), int(full_w), int(full_h), enc_code, int(src_code))
+        tmp = path.with_suffix(f".tmp.{threading.get_ident()}")
+        tmp.write_bytes(hdr + payload)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _get_or_load_bayer_raw(src_path: Path, file_hash: str) -> dict[str, Any] | None:
+    """Load lightweight Bayer raw_image_visible (~30-40MB uint16) + camera color metadata into 1-slot cache.
+    Returns None for non-Bayer sensors (e.g. Fujifilm X-Trans 6x6, Foveon, linear DNG) so caller falls back to LibRaw."""
+    if rawpy is None or not is_raw_file(src_path):
+        return None
+    with _BAYER_RAW_LOCK:
+        hit = _BAYER_RAW_CACHE.get(file_hash)
+        if hit is not None:
+            _BAYER_RAW_CACHE.move_to_end(file_hash)
+            return hit
+
+    with _BAYER_LOAD_LOCK:
+        with _BAYER_RAW_LOCK:
+            hit = _BAYER_RAW_CACHE.get(file_hash)
+            if hit is not None:
+                _BAYER_RAW_CACHE.move_to_end(file_hash)
+                return hit
+        try:
+            with open_raw_safe(src_path) as raw:
+                pat = np.array(raw.raw_pattern, dtype=np.int32)
+                if pat.shape != (2, 2):
+                    return None
+                desc = raw.color_desc.decode("ascii", errors="ignore")
+                if len(desc) < 3:
+                    return None
+                letters = "".join(desc[int(pat[r, c])] for r in range(2) for c in range(2))
+                cv_code = _BAYER_TO_CV_CODE.get(letters)
+                if cv_code is None:
+                    return None
+                raw_vis = raw.raw_image_visible.copy()
+                if raw_vis.ndim != 2 or raw_vis.dtype != np.uint16:
+                    return None
+
+                bl = np.array(raw.black_level_per_channel[:4], dtype=np.float32)
+                wl = float(raw.white_level)
+                wb = np.array(raw.camera_whitebalance[:4], dtype=np.float32)
+                if wb[3] <= 0.0:
+                    wb[3] = wb[1]
+                wb_max = max(float(np.max(wb[:3])), 1e-6)
+                wb_scale = (wb / wb_max).astype(np.float32)
+
+                rgb_xyz = np.array(raw.rgb_xyz_matrix[:3, :3], dtype=np.float32)
+                if not np.all(np.isfinite(rgb_xyz)) or abs(float(np.linalg.det(rgb_xyz))) < 1e-6:
+                    return None
+                # Exact dcraw cam_xyz_coeff row-normalization for ProPhoto output
+                pro_to_xyz_d50 = np.array(
+                    [
+                        [0.7976749, 0.1351917, 0.0313534],
+                        [0.2880402, 0.7118741, 0.0000857],
+                        [0.0000000, 0.0000000, 0.8252100],
+                    ],
+                    dtype=np.float32,
+                )
+                d50_to_d65 = np.linalg.inv(_XYZ_D65_TO_D50_BRADFORD).astype(np.float32)
+                cam_from_pro = rgb_xyz @ (d50_to_d65 @ pro_to_xyz_d50)
+                cam_from_pro = cam_from_pro / np.maximum(np.sum(cam_from_pro, axis=1, keepdims=True), 1e-6)
+                cam_to_prophoto = np.linalg.inv(cam_from_pro).astype(np.float32)
+
+                flip = int(getattr(raw.sizes, "flip", 0))
+                raw_h, raw_w = int(raw_vis.shape[0]), int(raw_vis.shape[1])
+                if flip in (5, 6):
+                    out_w, out_h = raw_h, raw_w
+                else:
+                    out_w, out_h = raw_w, raw_h
+
+                entry = {
+                    "raw_vis": raw_vis,
+                    "pat": pat,
+                    "cv_code": cv_code,
+                    "bl": bl,
+                    "wl_span": max(wl - float(bl.mean()), 1.0),
+                    "wb_scale": wb_scale,
+                    "cam_to_prophoto": cam_to_prophoto,
+                    "flip": flip,
+                    "raw_w": raw_w,
+                    "raw_h": raw_h,
+                    "out_w": out_w,
+                    "out_h": out_h,
+                }
+        except Exception:
+            return None
+
+        with _BAYER_RAW_LOCK:
+            _BAYER_RAW_CACHE.clear()
+            _BAYER_RAW_CACHE[file_hash] = entry
+        return entry
+
+
+def _demosaic_bayer_chunk_linear_f16(
+    bayer: dict[str, Any],
+    ox0: int,
+    oy0: int,
+    ox1: int,
+    oy1: int,
+) -> np.ndarray:
+    """True Local Bayer Chunk Demosaic (~20-35ms per 512px chunk) matching LibRaw v6 linear scene anchor."""
+    flip = int(bayer["flip"])
+    raw_w = int(bayer["raw_w"])
+    raw_h = int(bayer["raw_h"])
+
+    # Map output pixel rect [ox0..ox1, oy0..oy1] into sensor coordinates [sx0..sx1, sy0..sy1]
+    if flip == 3:
+        sx0, sx1 = raw_w - ox1, raw_w - ox0
+        sy0, sy1 = raw_h - oy1, raw_h - oy0
+    elif flip == 5:
+        sx0, sx1 = raw_w - oy1, raw_w - oy0
+        sy0, sy1 = ox0, ox1
+    elif flip == 6:
+        sx0, sx1 = oy0, oy1
+        sy0, sy1 = raw_h - ox1, raw_h - ox0
+    else:
+        sx0, sx1 = ox0, ox1
+        sy0, sy1 = oy0, oy1
+
+    # Bayer-aligned 16px padding (even start coordinates preserve exact 2x2 Bayer phase!)
+    pad = 16
+    psx0 = max(0, (sx0 - pad) & ~1)
+    psy0 = max(0, (sy0 - pad) & ~1)
+    psx1 = min(raw_w, ((sx1 + pad + 1) & ~1))
+    psy1 = min(raw_h, ((sy1 + pad + 1) & ~1))
+
+    crop = bayer["raw_vis"][psy0:psy1, psx0:psx1].astype(np.float32)
+    pat = bayer["pat"]
+    ch_r = np.arange(psy0, psy1) & 1
+    ch_c = np.arange(psx0, psx1) & 1
+    ch_idx = pat[ch_r[:, None], ch_c[None, :]]
+
+    lin_bayer = np.maximum(crop - bayer["bl"][ch_idx], 0.0) * (1.0 / float(bayer["wl_span"]))
+    lin_bayer *= bayer["wb_scale"][ch_idx]
+
+    # Encode into uint16 with +3 EV headroom (1/8 scale -> *8.0 after demosaic, matching LibRaw bright=0.125)
+    bayer_u16 = np.clip(lin_bayer * (65535.0 / 8.0), 0.0, 65535.0).astype(np.uint16)
+    dem = cv2.cvtColor(bayer_u16, int(bayer["cv_code"])).astype(np.float32) * (8.0 / 65535.0)
+
+    # Strip exact sensor padding before rotation
+    dem = dem[(sy0 - psy0) : (sy1 - psy0), (sx0 - psx0) : (sx1 - psx0)]
+    if flip == 3:
+        dem = np.rot90(dem, 2)
+    elif flip == 5:
+        dem = np.rot90(dem, 1)
+    elif flip == 6:
+        dem = np.rot90(dem, 3)
+
+    pro = np.matmul(dem, bayer["cam_to_prophoto"].T)
+    srgb = _prophoto_to_srgb_gamut_compress(pro)
+    return np.ascontiguousarray(np.clip(srgb, 0.0, 65000.0).astype(np.float16))
+
+
+def load_chunk16_rgb_float16(
+    src_path: Path,
+    cache_dir: Path,
+    file_hash: str,
+    cx: int,
+    cy: int,
+    chunk_size: int | None = None,
+    raw_settings: RawSettings | None = None,
+) -> tuple[int, int, int, int, int, float, float, float, float, int, int, bytes, str, str]:
+    """
+    Phase 127 Lightroom-Style Adaptive Chunked 1:1 Loader:
+    Lookup priority:
+      1. Persistent Disk Chunk Cache (chunks_v6/*.f16) -> ~2ms ('disk')
+      2. Warm _NATIVE_TILE_CACHE (LibRaw DHT)          -> ~2ms ('dht') + persists to disk
+      3. Local Bayer Chunk Demosaic                    -> ~25ms ('local') without waiting for full sensor
+      4. Fallback to full _NATIVE_TILE_CACHE (for non-Bayer RAW / JPEG / PNG) -> ('dht') + persists to disk
+    Returns: (tw, th, cx, cy, eff_size, rx, ry, rw, rh, full_w, full_h, rgb16_bytes, encoding, source).
+    """
+    rs = raw_settings or RawSettings()
+    raw_sig = f"{rs.highlightMode}:{int(rs.chromaticAberration)}:{int(rs.hotPixelClean)}"
+    cache_key = (file_hash, raw_sig)
+    cx = max(0, int(cx))
+    cy = max(0, int(cy))
+
+    # Tier 1: Fast Persistent Disk Chunk Cache Hit (when chunk_size is provided)
+    if chunk_size is not None and int(chunk_size) > 0:
+        eff_try = int(chunk_size)
+        dpath = _chunk_disk_path(cache_dir, file_hash, raw_sig, eff_try, cx, cy)
+        disk_hit = _read_disk_chunk(dpath)
+        if disk_hit is not None:
+            tw, th, full_w, full_h, encoding, payload = disk_hit
+            ox0 = min(cx * eff_try, max(0, full_w - 1))
+            oy0 = min(cy * eff_try, max(0, full_h - 1))
+            return (
+                tw,
+                th,
+                cx,
+                cy,
+                eff_try,
+                ox0 / float(full_w),
+                oy0 / float(full_h),
+                tw / float(full_w),
+                th / float(full_h),
+                full_w,
+                full_h,
+                payload,
+                encoding,
+                "disk",
+            )
+
+    # Tier 2: Check warm _NATIVE_TILE_CACHE (full LibRaw DHT already in RAM -> ~2ms + persist to disk!)
+    native_arr: np.ndarray | None = None
+    encoding = "linear"
+    with _PROXY16_CACHE_LOCK:
+        hit = _NATIVE_TILE_CACHE.get(cache_key)
+        if hit is not None:
+            native_arr, encoding = hit
+            _NATIVE_TILE_CACHE.move_to_end(cache_key)
+
+    if native_arr is not None:
+        full_h, full_w = int(native_arr.shape[0]), int(native_arr.shape[1])
+        eff_size = int(chunk_size) if (chunk_size is not None and int(chunk_size) > 0) else get_adaptive_chunk_size(full_w, full_h)
+        dpath = _chunk_disk_path(cache_dir, file_hash, raw_sig, eff_size, cx, cy)
+        ox0 = min(cx * eff_size, max(0, full_w - 2))
+        oy0 = min(cy * eff_size, max(0, full_h - 2))
+        ox1 = min(full_w, ox0 + eff_size)
+        oy1 = min(full_h, oy0 + eff_size)
+        tile_f16 = np.ascontiguousarray(native_arr[oy0:oy1, ox0:ox1])
+        th, tw = int(tile_f16.shape[0]), int(tile_f16.shape[1])
+        payload = tile_f16.tobytes()
+        _write_disk_chunk(dpath, tw, th, full_w, full_h, encoding, payload, src_code=2)
+        maybe_auto_prune_disk_cache(cache_dir)
+        return (
+            tw,
+            th,
+            cx,
+            cy,
+            eff_size,
+            ox0 / float(full_w),
+            oy0 / float(full_h),
+            tw / float(full_w),
+            th / float(full_h),
+            full_w,
+            full_h,
+            payload,
+            encoding,
+            "dht",
+        )
+
+    # Tier 3: Instant Local Bayer Chunk Demosaic (RAW Bayer sensors only, ~25ms/chunk!)
+    if is_raw_file(src_path):
+        bayer = _get_or_load_bayer_raw(src_path, file_hash)
+        if bayer is not None:
+            full_w, full_h = int(bayer["out_w"]), int(bayer["out_h"])
+            eff_size = int(chunk_size) if (chunk_size is not None and int(chunk_size) > 0) else get_adaptive_chunk_size(full_w, full_h)
+            # Re-check disk cache if caller didn't pass chunk_size
+            dpath = _chunk_disk_path(cache_dir, file_hash, raw_sig, eff_size, cx, cy)
+            disk_hit = _read_disk_chunk(dpath)
+            if disk_hit is not None:
+                tw, th, fw, fh, enc, payload = disk_hit
+                ox0 = min(cx * eff_size, max(0, fw - 1))
+                oy0 = min(cy * eff_size, max(0, fh - 1))
+                return (
+                    tw, th, cx, cy, eff_size,
+                    ox0 / float(fw), oy0 / float(fh), tw / float(fw), th / float(fh),
+                    fw, fh, payload, enc, "disk",
+                )
+            ox0 = min(cx * eff_size, max(0, full_w - 2))
+            oy0 = min(cy * eff_size, max(0, full_h - 2))
+            ox1 = min(full_w, ox0 + eff_size)
+            oy1 = min(full_h, oy0 + eff_size)
+            tile_f16 = _demosaic_bayer_chunk_linear_f16(bayer, ox0, oy0, ox1, oy1)
+            th, tw = int(tile_f16.shape[0]), int(tile_f16.shape[1])
+            return (
+                tw,
+                th,
+                cx,
+                cy,
+                eff_size,
+                ox0 / float(full_w),
+                oy0 / float(full_h),
+                tw / float(full_w),
+                th / float(full_h),
+                full_w,
+                full_h,
+                tile_f16.tobytes(),
+                "linear",
+                "local",
+            )
+
+    # Tier 4: Fallback for non-RAW (JPEG/PNG/TIFF) or non-Bayer RAW (X-Trans) -> warm _NATIVE_TILE_CACHE once
+    warm_full_proxy16(src_path, cache_dir, file_hash, raw_settings=rs)
+    return load_chunk16_rgb_float16(src_path, cache_dir, file_hash, cx, cy, chunk_size=chunk_size, raw_settings=rs)

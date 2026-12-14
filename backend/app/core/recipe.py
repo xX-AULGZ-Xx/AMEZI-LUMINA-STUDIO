@@ -149,7 +149,8 @@ class ColorTransferSettings(BaseModel):
 
 
 class RawSettings(BaseModel):
-    profile: str = "camera_match"
+    profile: str = "pro_standard"
+    baseCurve: Literal["film_standard", "film_high_contrast", "film_extra_shadow", "linear"] = "film_standard"
     profileAmount: float = Field(default=1.0, ge=0.0, le=1.5)
     wbPreset: Literal["as_shot", "daylight", "cloudy", "shade", "tungsten", "fluorescent", "flash", "custom"] = "as_shot"
     highlightMode: Literal["clip", "blend", "rebuild"] = "blend"

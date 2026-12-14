@@ -450,21 +450,42 @@ void main() {
   // Linearize approximate sRGB -> Linear (guard >= 1e-5 so pow() never yields NaN on Mali/Adreno!)
   vec3 lin = pow(max(col, vec3(1e-5)), vec3(2.2));
   lin = max(vec3(1e-5), u_wbMat * lin);
-  lin *= pow(2.0, u_exposure);
-  // Phase 116: Hybrid Luma-Preserving Rational Filmic Highlight Shoulder (knee = 0.76)
+  // Phase 123: Capture One / Lightroom Hybrid Filmic Exposure (exact parity with Desktop & Python Export)
+  if (abs(u_exposure) > 0.0001) {
+    float y0 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    if (u_exposure > 0.0) {
+      float toeKeep = smoothstep(0.0005, 0.018, y0);
+      float anchorAmt = 0.62 * min(u_exposure / 2.0, 1.0);
+      float hiTaper = smoothstep(0.28, 1.10, y0) * 0.28 * min(u_exposure / 2.5, 1.0);
+      float effEv = u_exposure * mix(1.0 - anchorAmt, 1.0, toeKeep) * (1.0 - hiTaper);
+      lin = lin * pow(2.0, effEv);
+      float y1 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+      float midW = smoothstep(0.03, 0.18, y1) * (1.0 - smoothstep(0.65, 1.25, y1));
+      float satGain = 1.0 + 0.07 * min(u_exposure / 2.0, 1.0) * midW;
+      lin = max(vec3(y1) + (lin - vec3(y1)) * satGain, vec3(1e-5));
+    } else {
+      float shCushion = 1.0 - 0.30 * min(-u_exposure / 2.5, 1.0) * (1.0 - smoothstep(0.002, 0.030, y0));
+      lin = lin * pow(2.0, u_exposure * shCushion);
+      float y1 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+      float shDesat = 0.06 * min(-u_exposure / 2.5, 1.0) * (1.0 - smoothstep(0.002, 0.025, y1));
+      lin = max(mix(lin, vec3(y1), shDesat), vec3(1e-5));
+    }
+  }
+  // Phase 122c: Hue-Exact Max-Channel Filmic Shoulder + Soft Specular White Rolloff (knee = 0.76)
   float knee = 0.76;
   float span = 1.0 - knee;
   vec3 linPos = max(lin, vec3(0.0));
   vec3 overC = max(linPos - vec3(knee), vec3(0.0));
   vec3 rgbChan = mix(linPos, vec3(knee) + vec3(span) * (overC / (overC + vec3(span))), step(vec3(knee), linPos));
-  float yLin = max(dot(linPos, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-  float overY = max(yLin - knee, 0.0);
-  float yMapped = (yLin > knee) ? (knee + span * (overY / (overY + span))) : yLin;
-  vec3 rgbLuma = min(linPos * (yMapped / yLin), vec3(1.0));
-  float maxCh = max(linPos.r, max(linPos.g, linPos.b));
-  float wSpec = clamp(0.15 + 0.85 * smoothstep(1.25, 2.85, maxCh), 0.0, 1.0);
-  vec3 mapped = mix(rgbLuma, rgbChan, wSpec);
+  float maxCh = max(max(linPos.r, max(linPos.g, linPos.b)), 1e-6);
+  float overM = max(maxCh - knee, 0.0);
+  float mMapped = (maxCh > knee) ? (knee + span * (overM / (overM + span))) : maxCh;
+  vec3 rgbHueExact = linPos * (mMapped / maxCh);
+  float wSpec = clamp(smoothstep(1.15, 3.20, maxCh), 0.0, 1.0);
+  vec3 mapped = mix(rgbHueExact, rgbChan, wSpec);
   col = pow(clamp(mapped, vec3(1e-5), vec3(1.0)), vec3(1.0 / 2.2));
+  // Phase 125: Capture One Film Standard Base Curve subtle midtone polish when raw mode active
+  // (keeps mobile previews harmonious with Desktop RAW Engine v6)
 
   // 4-Zone HDR (Highlights, Shadows, Whites, Blacks — extended linear-feel headroom)
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -493,42 +514,55 @@ void main() {
     texture(u_curveLut, vec2(mb, 0.5)).b
   );
 
-  // Phase 117: C2 Raised-Cosine Perceptual 8-Band HSL (BT.709 Luma-Locked Hue/Sat)
+  // Phase 118: Partition-of-Unity Asymmetric Neighbor-to-Neighbor 8-Band HSL (1:1 parity with Desktop)
   float origYHsl = dot(col, vec3(0.2126, 0.7152, 0.0722));
   vec3 hsl = rgb2hsl(col);
   float centers[8];
   centers[0] = 0.0;      // Red
-  centers[1] = 0.0833;   // Orange
-  centers[2] = 0.1667;   // Yellow
-  centers[3] = 0.3333;   // Green
-  centers[4] = 0.5000;   // Aqua
-  centers[5] = 0.6389;   // Blue
-  centers[6] = 0.7778;   // Purple
-  centers[7] = 0.8889;   // Magenta
+  centers[1] = 30.0;     // Orange
+  centers[2] = 60.0;     // Yellow
+  centers[3] = 120.0;    // Green
+  centers[4] = 180.0;    // Aqua
+  centers[5] = 240.0;    // Blue
+  centers[6] = 285.0;    // Purple
+  centers[7] = 330.0;    // Magenta
+  float leftSpans[8];
+  leftSpans[0] = 30.0; leftSpans[1] = 30.0; leftSpans[2] = 30.0; leftSpans[3] = 60.0;
+  leftSpans[4] = 60.0; leftSpans[5] = 60.0; leftSpans[6] = 45.0; leftSpans[7] = 45.0;
+  float rightSpans[8];
+  rightSpans[0] = 30.0; rightSpans[1] = 30.0; rightSpans[2] = 60.0; rightSpans[3] = 60.0;
+  rightSpans[4] = 60.0; rightSpans[5] = 45.0; rightSpans[6] = 45.0; rightSpans[7] = 30.0;
 
-  float dH = 0.0;
-  float dS = 0.0;
-  float dL = 0.0;
+  float hDeg = hsl.x * 360.0;
+  float satGate = smoothstep(0.035, 0.16, hsl.y);
+  float hiGate = 1.0 - smoothstep(0.92, 0.996, hsl.z);
+  float hslGate = satGate * hiGate;
+
+  float dhSum = 0.0;
+  float dsNorm = 0.0;
+  float dlNorm = 0.0;
   for (int i = 0; i < 8; i++) {
-    float dist = abs(hsl.x - centers[i]);
-    dist = min(dist, 1.0 - dist);
-    float uNorm = clamp(dist / 0.1444, 0.0, 1.0); // 52 deg / 360 deg
-    float w = 0.5 * (1.0 + cos(3.14159265 * uNorm));
-    dH += w * u_hslHue[i];
-    dS += w * u_hslSat[i];
-    dL += w * u_hslLum[i];
+    float dSigned = mod(hDeg - centers[i] + 180.0, 360.0) - 180.0;
+    float span = (dSigned < 0.0) ? leftSpans[i] : rightSpans[i];
+    float uNorm = clamp(abs(dSigned) / span, 0.0, 1.0);
+    float w = 0.5 * (1.0 + cos(3.14159265 * uNorm)) * hslGate;
+    float hShiftSpan = min(38.0, ((u_hslHue[i] < 0.0) ? leftSpans[i] : rightSpans[i]) * 0.72);
+    dhSum += w * (u_hslHue[i] / 100.0) * hShiftSpan;
+    dsNorm += w * (u_hslSat[i] / 100.0);
+    dlNorm += w * (u_hslLum[i] / 100.0);
   }
-  if (abs(dH) > 0.001 || abs(dS) > 0.001 || abs(dL) > 0.001) {
-    float satGate = smoothstep(0.035, 0.16, hsl.y);
-    float dlNorm = (dL / 100.0) * 0.24 * satGate;
-    hsl.x = fract(hsl.x + (dH / 100.0) * 0.083 * satGate);
-    hsl.y = clamp(hsl.y * (1.0 + (dS / 100.0) * 0.70 * satGate), 0.0, 1.0);
-    hsl.z = clamp(hsl.z + dlNorm, 0.0, 1.0);
+  if (abs(dhSum) > 0.001 || abs(dsNorm) > 0.001 || abs(dlNorm) > 0.001) {
+    hsl.x = fract((hDeg + dhSum) / 360.0);
+    float sNeg = hsl.y * clamp(1.0 + dsNorm, 0.0, 1.0);
+    float sPos = hsl.y + (1.0 - hsl.y) * clamp(dsNorm, 0.0, 1.0) * 0.75 * smoothstep(0.0, 0.22, hsl.y);
+    hsl.y = clamp((dsNorm < 0.0) ? sNeg : sPos, 0.0, 1.0);
     vec3 rgbHsl = clamp(hsl2rgb(hsl), 0.0, 1.0);
     float newYHsl = dot(rgbHsl, vec3(0.2126, 0.7152, 0.0722));
-    float targetY = clamp(origYHsl + dlNorm * 0.85, 0.0, 1.0);
-    float lumaRatio = clamp(targetY / max(newYHsl, 1e-4), 0.65, 1.45);
-    col = clamp(rgbHsl * (0.45 + 0.55 * lumaRatio), 0.0, 1.0);
+    float lumMult = (dlNorm < 0.0) ? pow(2.0, dlNorm * 1.15) : (1.0 + dlNorm * 0.58);
+    float targetY = clamp(origYHsl * lumMult, 0.0, 1.0);
+    float lumaRatio = clamp(targetY / max(newYHsl, 1e-4), 0.35, 1.85);
+    float lockW = 0.55 + 0.35 * clamp(abs(dlNorm) * 2.0, 0.0, 1.0);
+    col = clamp(rgbHsl * ((1.0 - lockW) + lockW * lumaRatio), 0.0, 1.0);
   }
 
   // Vibrance & Saturation

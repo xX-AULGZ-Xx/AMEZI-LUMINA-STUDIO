@@ -710,6 +710,7 @@ export const App: React.FC = () => {
         {/* Zone 2 (Center): macOS / DaVinci Resolve Dark Inset Segmented Pill */}
         <nav className="mode-tabs" aria-label="Studio Workspaces">
           <button
+            data-mode="library"
             className={`mode-tab ${mode === "library" ? "active" : ""}`}
             onClick={() => setMode("library")}
             title="Library Grid & Culling (G)"
@@ -718,6 +719,7 @@ export const App: React.FC = () => {
             <span>Library</span>
           </button>
           <button
+            data-mode="develop"
             className={`mode-tab ${mode === "develop" ? "active" : ""}`}
             onClick={() => setMode("develop")}
             title="16-bit WebGL2 Develop Studio (D)"
@@ -726,6 +728,7 @@ export const App: React.FC = () => {
             <span>Develop</span>
           </button>
           <button
+            data-mode="print"
             className={`mode-tab ${mode === "print" ? "active" : ""}`}
             onClick={() => setMode("print")}
             title="Print, Frames, Collage & IG Carousel Studio"
@@ -734,6 +737,7 @@ export const App: React.FC = () => {
             <span>Print &amp; Social</span>
           </button>
           <button
+            data-mode="backdrop"
             className={`mode-tab ${mode === "backdrop" ? "active" : ""}`}
             onClick={() => setMode("backdrop")}
             title="Event Backdrop, Auto-Print & Immich Booth"

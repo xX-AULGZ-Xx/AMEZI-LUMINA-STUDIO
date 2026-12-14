@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export type ZoomState = "fit" | number;
 
@@ -74,8 +74,8 @@ export function useZoomPan({
     };
   }, [disabled, contentWidth, contentHeight]);
 
-  // Preserve exact visual magnification & pan when HD 2-tier proxy upgrades resolution (e.g. 2048px -> 3200px)
-  useEffect(() => {
+  // Preserve exact visual magnification & pan BEFORE paint (useLayoutEffect) when HD 2-tier proxy upgrades resolution (2048px -> 4096px)
+  useLayoutEffect(() => {
     const prev = prevContentRef.current;
     if (
       prev.w > 0 &&
@@ -86,7 +86,7 @@ export function useZoomPan({
     ) {
       const prevAspect = prev.w / prev.h;
       const nextAspect = contentWidth / contentHeight;
-      // Same aspect ratio = resolution upgrade (e.g. 2048 -> 3200 HD proxy), NOT a different photo/crop
+      // Same aspect ratio = resolution upgrade (e.g. 2048 -> 4096 HD proxy), NOT a different photo/crop
       if (Math.abs(prevAspect - nextAspect) < 0.03) {
         const scaleAdjust = prev.w / contentWidth;
         setZoomState((z) => (typeof z === "number" ? Math.max(minScale, Math.min(maxScale, z * scaleAdjust)) : z));

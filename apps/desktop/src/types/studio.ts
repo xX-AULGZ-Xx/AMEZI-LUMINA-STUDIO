@@ -84,6 +84,7 @@ export interface ColorTransferSettings {
 
 export interface RawSettings {
   profile: string;
+  baseCurve?: "film_standard" | "film_high_contrast" | "film_extra_shadow" | "linear";
   profileAmount?: number;
   wbPreset: "as_shot" | "daylight" | "cloudy" | "shade" | "tungsten" | "fluorescent" | "flash" | "custom";
   highlightMode: "clip" | "blend" | "rebuild";

@@ -33,6 +33,7 @@ import {
 } from "../components/CropOverlay";
 import { Filmstrip } from "../components/Filmstrip";
 import { FilmstripFilterBar } from "../components/FilmstripFilterBar";
+import { ProfileBrowserModal } from "../components/ProfileBrowserModal";
 import { FlarePinOverlay } from "../components/FlarePinOverlay";
 import { Histogram } from "../components/Histogram";
 import { LoupeInfoOverlay } from "../components/LoupeInfoOverlay";
@@ -45,7 +46,7 @@ import { getPhysicalKey, isEditableTarget } from "../utils/shortcuts";
 import { getRecipeEditStatus } from "../utils/recipeBadges";
 import { SpotHealOverlay } from "../components/SpotHealOverlay";
 import { SpotHealPanel } from "../components/SpotHealPanel";
-import { ToneCurveEditor } from "../components/ToneCurveEditor";
+import { ToneCurveEditor, type ToneCurveChannel } from "../components/ToneCurveEditor";
 import { computePortraitAutoTone } from "../engine/autoTone";
 import {
   beginLiveBrushStroke,
@@ -55,7 +56,7 @@ import {
   paintLiveBrushSegment,
 } from "../engine/maskRasterizer";
 import { blendPresetSafely } from "../engine/presetBlend";
-import { WebGLDevelopEngine } from "../engine/webglDevelop";
+import { WebGLDevelopEngine, buildMonotoneSplineEvaluator } from "../engine/webglDevelop";
 import {
   computeAutoWbFromCanvas,
   kelvinOffsetBetween,
@@ -115,6 +116,7 @@ interface SliderProps {
   step?: number;
   defaultValue?: number;
   gradientClass?: string;
+  trackGradient?: string;
   formatValue?: (val: number) => string;
   onChange: (val: number) => void;
   onCommit: (valOverride?: number) => void;
@@ -128,6 +130,7 @@ const SliderControl: React.FC<SliderProps> = ({
   step = 1,
   defaultValue = 0,
   gradientClass,
+  trackGradient,
   formatValue,
   onChange,
   onCommit,
@@ -150,7 +153,7 @@ const SliderControl: React.FC<SliderProps> = ({
         }}
       >
         <span style={{ color: isModified ? "var(--text-0)" : undefined }}>{label}</span>
-        <span style={{ color: isModified ? "var(--accent)" : undefined, fontWeight: isModified ? 600 : 400 }}>
+        <span style={{ color: isModified ? "var(--panel-accent, var(--accent))" : undefined, fontWeight: isModified ? 600 : 400 }}>
           {displayVal}
         </span>
       </div>
@@ -158,7 +161,8 @@ const SliderControl: React.FC<SliderProps> = ({
         {min < 0 && max > 0 && <span className="slider-center-tick" />}
         <input
           type="range"
-          className={gradientClass ? `lr-grad ${gradientClass}` : undefined}
+          className={gradientClass ? `lr-grad ${gradientClass}` : trackGradient ? "lr-grad" : undefined}
+          style={trackGradient ? { background: trackGradient } : undefined}
           min={min}
           max={max}
           step={step}
@@ -179,6 +183,7 @@ const SliderControl: React.FC<SliderProps> = ({
 interface CollapsiblePanelProps {
   panelId?: string;
   title: string;
+  accent?: "raw" | "color" | "ai" | "fx";
   defaultOpen?: boolean;
   modified?: boolean;
   rightSlot?: React.ReactNode;
@@ -189,6 +194,7 @@ interface CollapsiblePanelProps {
 const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
   panelId,
   title,
+  accent,
   defaultOpen = true,
   modified = false,
   rightSlot,
@@ -208,10 +214,11 @@ const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
     });
   };
   return (
-    <div className="panel-section">
+    <div className="panel-section" data-accent={accent}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
         <button className="accordion-header" onClick={toggleOpen}>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span className="panel-accent-bar" aria-hidden="true" />
             {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             {title}
             {modified && <span className="panel-modified-dot" title="Active adjustments in this panel" />}
@@ -252,16 +259,29 @@ const WB_PRESETS: Record<RawSettings["wbPreset"], { kelvin: number; tint: number
 
 const RAW_EXT_RE = /\.(cr2|cr3|nef|arw|dng|raf|orf|rw2|pef)$/i;
 
-const HSL_BANDS: { key: keyof HSLChannels; label: string; color: string }[] = [
-  { key: "red", label: "Red", color: "#ef4444" },
-  { key: "orange", label: "Orange", color: "#f97316" },
-  { key: "yellow", label: "Yellow", color: "#eab308" },
-  { key: "green", label: "Green", color: "#22c55e" },
-  { key: "aqua", label: "Aqua", color: "#06b6d4" },
-  { key: "blue", label: "Blue", color: "#3b82f6" },
-  { key: "purple", label: "Purple", color: "#a855f7" },
-  { key: "magenta", label: "Magenta", color: "#ec4899" },
+const HSL_BANDS: { key: keyof HSLChannels; label: string; color: string; leftColor: string; rightColor: string }[] = [
+  { key: "red", label: "Red", color: "#ef4444", leftColor: "#ec4899", rightColor: "#f97316" },
+  { key: "orange", label: "Orange", color: "#f97316", leftColor: "#ef4444", rightColor: "#eab308" },
+  { key: "yellow", label: "Yellow", color: "#eab308", leftColor: "#f97316", rightColor: "#22c55e" },
+  { key: "green", label: "Green", color: "#22c55e", leftColor: "#eab308", rightColor: "#06b6d4" },
+  { key: "aqua", label: "Aqua", color: "#06b6d4", leftColor: "#22c55e", rightColor: "#3b82f6" },
+  { key: "blue", label: "Blue", color: "#3b82f6", leftColor: "#06b6d4", rightColor: "#a855f7" },
+  { key: "purple", label: "Purple", color: "#a855f7", leftColor: "#3b82f6", rightColor: "#ec4899" },
+  { key: "magenta", label: "Magenta", color: "#ec4899", leftColor: "#a855f7", rightColor: "#ef4444" },
 ];
+
+function getHslTrackGradient(
+  band: (typeof HSL_BANDS)[number],
+  channel: "hue" | "saturation" | "luminance"
+): string {
+  if (channel === "hue") {
+    return `linear-gradient(to right, ${band.leftColor}, ${band.color}, ${band.rightColor})`;
+  }
+  if (channel === "saturation") {
+    return `linear-gradient(to right, #52525b, ${band.color})`;
+  }
+  return `linear-gradient(to right, #18181b, ${band.color}, #f4f4f5)`;
+}
 
 export const DevelopView: React.FC = () => {
   const {
@@ -373,9 +393,28 @@ export const DevelopView: React.FC = () => {
   const dcpInputRef = useRef<HTMLInputElement | null>(null);
   const [cameraProfiles, setCameraProfiles] = useState<CameraProfileEntry[]>([]);
   const [detectedBrand, setDetectedBrand] = useState<string | null>(null);
+  const [showProfileBrowser, setShowProfileBrowser] = useState(false);
+  const [hoveredProfileId, setHoveredProfileId] = useState<string | null>(null);
+  const [cameraDefaultProfiles, setCameraDefaultProfiles] = useState<Record<string, string>>({});
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tileCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tileOverlayRectRef = useRef<[number, number, number, number] | null>(null);
+  const chunkVisibleListRef = useRef<Array<{ key: string; screenRect: [number, number, number, number] }>>([]);
+  const chunkOutSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const chunkPhotoKeyRef = useRef<string>("");
+  const [tileOverlayRect, setTileOverlayRect] = useState<[number, number, number, number] | null>(null);
+  const [tileOverlayInfo, setTileOverlayInfo] = useState<{
+    w: number;
+    h: number;
+    fullW: number;
+    fullH: number;
+    readyChunks?: number;
+    totalChunks?: number;
+    chunkSize?: number;
+    source?: "disk" | "dht" | "local";
+  } | null>(null);
   const engineRef = useRef<WebGLDevelopEngine | null>(null);
   const [histRev, setHistRev] = useState(0);
   const [compareMode, setCompareMode] = useState<"off" | "split" | "side-by-side" | "before">("off");
@@ -403,7 +442,8 @@ export const DevelopView: React.FC = () => {
   const aiTimerRef = useRef<number | null>(null);
   const [presetName, setPresetName] = useState("");
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
-  const [hslTab, setHslTab] = useState<"hue" | "saturation" | "luminance">("hue");
+  const [hslTab, setHslTab] = useState<"hue" | "saturation" | "luminance" | "color">("hue");
+  const [hslSelectedBand, setHslSelectedBand] = useState<keyof HSLChannels>("orange");
   const [contentSize, setContentSize] = useState({ width: 0, height: 0 });
   const sourceSizeRef = useRef({ width: 0, height: 0 });
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -674,6 +714,9 @@ export const DevelopView: React.FC = () => {
   const [clipShadow, setClipShadow] = useState(false);
   const [clipHighlight, setClipHighlight] = useState(false);
   const [pcPickerActive, setPcPickerActive] = useState(false);
+  const [curveChannel, setCurveChannel] = useState<ToneCurveChannel>("luma");
+  const [curveTatActive, setCurveTatActive] = useState(false);
+  const [curveTatHoverVal, setCurveTatHoverVal] = useState<number | null>(null);
   const [activePcIdx, setActivePcIdx] = useState(0);
   const [pcVisualize, setPcVisualize] = useState(false);
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
@@ -687,7 +730,24 @@ export const DevelopView: React.FC = () => {
   const [refLoadedUrl, setRefLoadedUrl] = useState<string | null>(null);
   const [refLoading, setRefLoading] = useState(false);
   const [refMatching, setRefMatching] = useState(false);
+  const [refZoom, setRefZoom] = useState(1.0);
+  const [refPan, setRefPan] = useState({ x: 0, y: 0 });
+  const [refDragging, setRefDragging] = useState(false);
+  const [refDropActive, setRefDropActive] = useState(false);
+  const refDragRef = useRef<{ active: boolean; sx: number; sy: number; ox: number; oy: number }>({
+    active: false,
+    sx: 0,
+    sy: 0,
+    ox: 0,
+    oy: 0,
+  });
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Reset independent Ref zoom/pan when changing Reference photo
+  useEffect(() => {
+    setRefZoom(1.0);
+    setRefPan({ x: 0, y: 0 });
+  }, [refPhotoId, refExternal?.url]);
   const [ctxMenu, setCtxMenu] = useState<(PhotoContextMenuState & { surface: "develop" | "filmstrip" }) | null>(null);
 
   // Persist Develop inspector tab, Histogram collapse & Pro Reference View state across refreshes/reopens
@@ -1282,6 +1342,8 @@ export const DevelopView: React.FC = () => {
       if (k === "escape") {
         setEyedropperActive(false);
         setPcPickerActive(false);
+        setCurveTatActive(false);
+        setCurveTatHoverVal(null);
         setFocusPickActive(false);
         setLightPickActive(false);
         setMaskColorPicking(false);
@@ -1474,6 +1536,19 @@ export const DevelopView: React.FC = () => {
         srcAspect,
         fastInteractive
       );
+    }
+    if (!editingCrop && tileOverlayRectRef.current && tileCanvasRef.current) {
+      if (chunkVisibleListRef.current.length > 0 && chunkOutSizeRef.current.w > 0 && chunkOutSizeRef.current.h > 0) {
+        engine.renderChunksTo2DCanvas(
+          tileCanvasRef.current,
+          tileOverlayRectRef.current,
+          chunkOutSizeRef.current.w,
+          chunkOutSizeRef.current.h,
+          chunkVisibleListRef.current
+        );
+      } else {
+        engine.renderTileTo2DCanvas(tileCanvasRef.current, tileOverlayRectRef.current);
+      }
     }
     if (fastInteractive) return;
     // Debounce Histogram/Vectorscope state bump so rapid photo switches never trigger 6x React re-renders
@@ -1737,6 +1812,7 @@ export const DevelopView: React.FC = () => {
   // Phase 67: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
   // warm _FULL16_RAM_CACHE on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
   const expectedFitKey = activeItem ? `${activeItem.id}:${rawDecodeRev}` : null;
+  const [dhtWarmKey, setDhtWarmKey] = useState<string | null>(null);
   const wants1to1 = zoomPan.zoom !== "fit" && zoomPan.effectiveScale >= 0.75;
 
   useEffect(() => {
@@ -1748,127 +1824,393 @@ export const DevelopView: React.FC = () => {
     if (curLong >= target1to1 - 32 || target1to1 <= 2600) return;
 
     const controller = new AbortController();
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
-      void studioApi.warm1to1(
-        activeItem.id,
-        target1to1,
-        rawSettings.profile,
-        rawSettings.profileAmount ?? 1.0,
-        controller.signal
-      );
+      void studioApi
+        .warm1to1(
+          activeItem.id,
+          target1to1,
+          rawSettings.profile,
+          rawSettings.profileAmount ?? 1.0,
+          controller.signal
+        )
+        .then(() => {
+          if (!cancelled && expectedFitKey) {
+            setDhtWarmKey(expectedFitKey);
+          }
+        })
+        .catch(() => {
+          /* aborted or ignored */
+        });
     }, 400);
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
       controller.abort();
     };
   }, [activeItem?.id, activeItem?.width, activeItem?.height, is16BitActive, aiBuffer16, loadedFitKey, expectedFitKey]);
 
-  // Phase 64 + Phase 67: Lightroom Classic Ultra-Fast 1:1 Progressive Zoom —
-  // Triggered on boolean `wants1to1` so continuous wheel zooming (75% -> 120% -> 200%) NEVER aborts
-  // an in-flight 1:1 load, and cleanup always unlocks hdZoomLoadedRef if aborted before completion.
+  // Phase 127: Lightroom-Style Adaptive Chunked 1:1 Sharpness Manager
+  // Splits full sensor into 512px (<=24.5MP) or 768px (>24.5MP) chunks, loads Center-First
+  // with 4-way concurrency + GPU LRU Pool (64 chunks) + Local Bayer Demosaic & Persistent Disk Cache!
   useEffect(() => {
-    if (!activeItem || !is16BitActive || aiBuffer16 || loadedFitKey !== expectedFitKey) return;
-    if (!wants1to1) return;
-    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
-    const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
-    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 4096;
-    const target1to1 = Math.min(origLong > 0 ? origLong : 4096, gpuCap, 4096);
-    if (curLong >= target1to1 - 32) {
-      if (hdZoomStatus !== "ready") setHdZoomStatus("ready");
+    const clearActiveTile = () => {
+      tileOverlayRectRef.current = null;
+      chunkVisibleListRef.current = [];
+      chunkOutSizeRef.current = { w: 0, h: 0 };
+      setTileOverlayRect(null);
+      setTileOverlayInfo(null);
+      engineRef.current?.clearTile();
+      setHdZoomStatus("idle");
+    };
+
+    const nextPhotoKey = activeItem ? `${activeItem.id}:${expectedFitKey}` : "";
+    if (chunkPhotoKeyRef.current !== nextPhotoKey) {
+      chunkPhotoKeyRef.current = nextPhotoKey;
+      engineRef.current?.clearChunks();
+    }
+
+    if (
+      !activeItem ||
+      !is16BitActive ||
+      aiBuffer16 ||
+      cropMode ||
+      zoomPan.zoom === "fit" ||
+      loadedFitKey !== expectedFitKey
+    ) {
+      clearActiveTile();
       return;
     }
-    const zoomKey = `${activeItem.id}:${rawDecodeRev}:${target1to1}`;
-    if (hdZoomLoadedRef.current === zoomKey) return;
+
+    const container = zoomPan.containerRef.current;
+    const cw = contentSize.width;
+    const ch = contentSize.height;
+    const sc = zoomPan.effectiveScale;
+    if (!container || cw <= 0 || ch <= 0 || sc <= 0) return;
+
+    const vpW = container.clientWidth;
+    const vpH = container.clientHeight;
+    if (vpW <= 0 || vpH <= 0) return;
+
+    // Compute visible normalized [0..1] ROI on the displayed canvas
+    const halfVisW = vpW / (2 * sc * cw);
+    const halfVisH = vpH / (2 * sc * ch);
+    const centerX = 0.5 - zoomPan.pan.x / (sc * cw);
+    const centerY = 0.5 - zoomPan.pan.y / (sc * ch);
+    const visX0 = Math.max(0, centerX - halfVisW);
+    const visY0 = Math.max(0, centerY - halfVisH);
+    const visX1 = Math.min(1, centerX + halfVisW);
+    const visY1 = Math.min(1, centerY + halfVisH);
+
+    const curCrop = getLatestRecipe().crop;
+    const isTransformed =
+      (curCrop.rotate90 ?? 0) % 4 !== 0 ||
+      Math.abs(curCrop.angleDeg ?? 0) > 0.15 ||
+      Boolean(curCrop.flipH) ||
+      Boolean(curCrop.flipV);
+    const fullW = activeItem.width || 0;
+    const fullH = activeItem.height || 0;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+    // Primary Path: Lightroom-Style Fixed-Grid Adaptive Chunks (512px / 768px)
+    if (!isTransformed && fullW > 0 && fullH > 0) {
+      const chunkSize = fullW * fullH <= 24_500_000 ? 512 : 768;
+      const cols = Math.max(1, Math.ceil(fullW / chunkSize));
+      const rows = Math.max(1, Math.ceil(fullH / chunkSize));
+
+      const viewRect: [number, number, number, number] = [
+        visX0,
+        visY0,
+        Math.max(0.01, visX1 - visX0),
+        Math.max(0.01, visY1 - visY0),
+      ];
+      // Map visible viewport to source image normalized [0..1] bounds
+      const srcX0 = Math.max(0, Math.min(1, curCrop.x + viewRect[0] * curCrop.w));
+      const srcY0 = Math.max(0, Math.min(1, curCrop.y + viewRect[1] * curCrop.h));
+      const srcX1 = Math.max(srcX0 + 1e-4, Math.min(1, curCrop.x + (viewRect[0] + viewRect[2]) * curCrop.w));
+      const srcY1 = Math.max(srcY0 + 1e-4, Math.min(1, curCrop.y + (viewRect[1] + viewRect[3]) * curCrop.h));
+
+      const cx0 = Math.max(0, Math.min(cols - 1, Math.floor((srcX0 * fullW) / chunkSize)));
+      const cy0 = Math.max(0, Math.min(rows - 1, Math.floor((srcY0 * fullH) / chunkSize)));
+      const cx1 = Math.max(cx0, Math.min(cols - 1, Math.floor(((srcX1 * fullW) - 1) / chunkSize)));
+      const cy1 = Math.max(cy0, Math.min(rows - 1, Math.floor(((srcY1 * fullH) - 1) / chunkSize)));
+
+      const visibleChunks: Array<{
+        cx: number;
+        cy: number;
+        key: string;
+        screenRect: [number, number, number, number];
+        dist: number;
+      }> = [];
+
+      for (let cy = cy0; cy <= cy1; cy++) {
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const px0 = cx * chunkSize;
+          const py0 = cy * chunkSize;
+          const px1 = Math.min(fullW, px0 + chunkSize);
+          const py1 = Math.min(fullH, py0 + chunkSize);
+          const rx = px0 / fullW;
+          const ry = py0 / fullH;
+          const rw = (px1 - px0) / fullW;
+          const rh = (py1 - py0) / fullH;
+          // Project chunk bounds back into cropped screen [0..1] space
+          const sx0 = (rx - curCrop.x) / Math.max(1e-5, curCrop.w);
+          const sy0 = (ry - curCrop.y) / Math.max(1e-5, curCrop.h);
+          const sw = rw / Math.max(1e-5, curCrop.w);
+          const sh = rh / Math.max(1e-5, curCrop.h);
+          const midX = sx0 + sw * 0.5;
+          const midY = sy0 + sh * 0.5;
+          const dist = Math.hypot(midX - centerX, midY - centerY);
+          visibleChunks.push({
+            cx,
+            cy,
+            key: `${nextPhotoKey}:${chunkSize}:${cx}:${cy}`,
+            screenRect: [sx0, sy0, sw, sh],
+            dist,
+          });
+        }
+      }
+
+      // Sort Center-First so the subject at center of screen sharpens first!
+      visibleChunks.sort((a, b) => a.dist - b.dist);
+
+      // Compute optimal output pixel resolution for the overlay canvas (never exceeds native pixels or 1600px)
+      const nativeVisW = Math.max(2, Math.round((srcX1 - srcX0) * fullW));
+      const nativeVisH = Math.max(2, Math.round((srcY1 - srcY0) * fullH));
+      const screenVisW = Math.max(2, Math.round(viewRect[2] * sc * cw * dpr));
+      const screenVisH = Math.max(2, Math.round(viewRect[3] * sc * ch * dpr));
+      let outW = Math.min(nativeVisW, screenVisW);
+      let outH = Math.min(nativeVisH, screenVisH);
+      const maxOut = Math.max(outW, outH);
+      if (maxOut > 1600) {
+        const capScale = 1600 / maxOut;
+        outW = Math.max(2, Math.round(outW * capScale));
+        outH = Math.max(2, Math.round(outH * capScale));
+      }
+
+      const renderList = visibleChunks.map((c) => ({ key: c.key, screenRect: c.screenRect }));
+      tileOverlayRectRef.current = viewRect;
+      chunkVisibleListRef.current = renderList;
+      chunkOutSizeRef.current = { w: outW, h: outH };
+      setTileOverlayRect(viewRect);
+
+      const paintCached = () => {
+        if (!tileCanvasRef.current || !engineRef.current || !tileOverlayRectRef.current) return 0;
+        return engineRef.current.renderChunksTo2DCanvas(
+          tileCanvasRef.current,
+          tileOverlayRectRef.current,
+          chunkOutSizeRef.current.w,
+          chunkOutSizeRef.current.h,
+          chunkVisibleListRef.current
+        );
+      };
+
+      const dhtIsWarm = dhtWarmKey === expectedFitKey;
+      const missing = visibleChunks.filter((c) => {
+        if (!engineRef.current?.hasChunk(c.key)) return true;
+        // Zero-seam guarantee: once LibRaw DHT is warm, auto-upgrade any 'local' chunk in ~2ms
+        // so Local Bayer and LibRaw DHT chunks NEVER sit side-by-side!
+        if (dhtIsWarm && engineRef.current.getChunkSource(c.key) === "local") return true;
+        return false;
+      });
+      const residentCount = visibleChunks.filter((c) => engineRef.current?.hasChunk(c.key)).length;
+      const initialReady = visibleChunks.length - missing.length;
+      const sampleSrc =
+        visibleChunks
+          .map((c) => engineRef.current?.getChunkSource(c.key))
+          .find((s): s is "disk" | "dht" | "local" => Boolean(s)) ?? undefined;
+
+      // 0ms Instant Paint of all chunks already resident in GPU LRU Pool!
+      if (residentCount > 0) {
+        window.requestAnimationFrame(() => {
+          paintCached();
+        });
+      }
+
+      if (missing.length === 0) {
+        setTileOverlayInfo({
+          w: outW,
+          h: outH,
+          fullW,
+          fullH,
+          readyChunks: visibleChunks.length,
+          totalChunks: visibleChunks.length,
+          chunkSize,
+          source: sampleSrc,
+        });
+        setHdZoomStatus("ready");
+        return;
+      }
+
+      let cancelled = false;
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => {
+        if (cancelled) return;
+        setHdZoomStatus("loading");
+        setTileOverlayInfo({
+          w: outW,
+          h: outH,
+          fullW,
+          fullH,
+          readyChunks: initialReady,
+          totalChunks: visibleChunks.length,
+          chunkSize,
+          source: sampleSrc,
+        });
+
+        let nextIdx = 0;
+        let readyCount = initialReady;
+        let latestSource: "disk" | "dht" | "local" | undefined = sampleSrc;
+        let rafPending = false;
+        const schedulePaint = () => {
+          if (rafPending || cancelled) return;
+          rafPending = true;
+          window.requestAnimationFrame(() => {
+            rafPending = false;
+            if (!cancelled) paintCached();
+          });
+        };
+
+        const runWorker = async () => {
+          while (!cancelled) {
+            const idx = nextIdx++;
+            if (idx >= missing.length) break;
+            const item = missing[idx];
+            try {
+              const res = await studioApi.fetchChunk16(
+                activeItem.id,
+                item.cx,
+                item.cy,
+                chunkSize,
+                controller.signal
+              );
+              if (cancelled || !engineRef.current) return;
+              engineRef.current.uploadChunkFloat16(
+                item.key,
+                res.data,
+                res.width,
+                res.height,
+                res.srcRect,
+                res.source
+              );
+              readyCount += 1;
+              latestSource = res.source;
+              if ((res.source === "dht" || res.source === "disk") && expectedFitKey && dhtWarmKey !== expectedFitKey) {
+                setDhtWarmKey(expectedFitKey);
+              }
+              schedulePaint();
+              setTileOverlayInfo({
+                w: outW,
+                h: outH,
+                fullW: res.fullWidth || fullW,
+                fullH: res.fullHeight || fullH,
+                readyChunks: readyCount,
+                totalChunks: visibleChunks.length,
+                chunkSize,
+                source: latestSource,
+              });
+            } catch {
+              if (cancelled) return;
+            }
+          }
+        };
+
+        const workerCount = Math.min(4, missing.length);
+        void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(() => {
+          if (!cancelled) {
+            schedulePaint();
+            setHdZoomStatus(readyCount > 0 ? "ready" : "idle");
+          }
+        });
+      }, 35);
+
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+        controller.abort();
+      };
+    }
+
+    // Fallback Path for rotated/straightened/flipped crops: single-ROI 1:1 Tile
+    chunkVisibleListRef.current = [];
+    const curTile = tileOverlayRectRef.current;
+    const curInfo = tileOverlayInfo;
+    const desiredTileEdge = Math.max(768, Math.min(1600, Math.round(Math.max(vpW, vpH) * dpr)));
+    if (
+      curTile &&
+      curInfo &&
+      visX0 >= curTile[0] - 0.002 &&
+      visY0 >= curTile[1] - 0.002 &&
+      visX1 <= curTile[0] + curTile[2] + 0.002 &&
+      visY1 <= curTile[1] + curTile[3] + 0.002
+    ) {
+      const visTilePxW = ((visX1 - visX0) / Math.max(1e-4, curTile[2])) * curInfo.w;
+      const visTilePxH = ((visY1 - visY0) / Math.max(1e-4, curTile[3])) * curInfo.h;
+      const isNativeMax = curInfo.w >= curInfo.fullW * curTile[2] - 4;
+      if (isNativeMax || (visTilePxW >= vpW * 0.85 && visTilePxH >= vpH * 0.85)) {
+        return;
+      }
+    }
+
+    const padW = halfVisW * 0.22;
+    const padH = halfVisH * 0.22;
+    const vx0 = Math.max(0, Math.min(0.98, visX0 - padW));
+    const vy0 = Math.max(0, Math.min(0.98, visY0 - padH));
+    const vx1 = Math.max(vx0 + 0.02, Math.min(1, visX1 + padW));
+    const vy1 = Math.max(vy0 + 0.02, Math.min(1, visY1 + padH));
+    const viewRect: [number, number, number, number] = [vx0, vy0, vx1 - vx0, vy1 - vy0];
+    const reqRect = { x: 0, y: 0, w: 1, h: 1 };
 
     let cancelled = false;
-    let completed = false;
     const controller = new AbortController();
-
-    hdZoomLoadedRef.current = zoomKey;
-    setHdZoomStatus("loading");
-    const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
-    studioApi
-      .fetchProxy16(
-        activeItem.id,
-        target1to1,
-        rawSettings.profile,
-        rawSettings.profileAmount ?? 1.0,
-        controller.signal
-      )
-      .then(({ width, height, data, isLinear, channels }) => {
-        if (cancelled || !canvasRef.current || !engineRef.current) return;
-        completed = true;
-        sourceSizeRef.current = { width, height };
-        canvasRef.current.width = width;
-        canvasRef.current.height = height;
-        setContentSize({ width, height });
-        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
-        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true, channels);
-        renderViewport(getLatestRecipe());
-        setHdZoomStatus("ready");
-      })
-      .catch(() => {
-        if (!cancelled) {
-          hdZoomLoadedRef.current = null;
-          setHdZoomStatus("idle");
-        }
-      });
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      setHdZoomStatus("loading");
+      studioApi
+        .fetchTile16(activeItem.id, reqRect, desiredTileEdge, controller.signal)
+        .then(({ width, height, data, srcRect, fullWidth, fullHeight }) => {
+          if (cancelled || !engineRef.current) return;
+          engineRef.current.uploadTileFloat16(data, width, height, srcRect);
+          tileOverlayRectRef.current = viewRect;
+          setTileOverlayRect(viewRect);
+          setTileOverlayInfo({ w: width, h: height, fullW: fullWidth, fullH: fullHeight });
+          setHdZoomStatus("ready");
+          window.requestAnimationFrame(() => {
+            if (!cancelled && tileCanvasRef.current && engineRef.current && tileOverlayRectRef.current) {
+              engineRef.current.renderTileTo2DCanvas(tileCanvasRef.current, tileOverlayRectRef.current);
+            }
+          });
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setHdZoomStatus(tileOverlayRectRef.current ? "ready" : "idle");
+          }
+        });
+    }, 45);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
       controller.abort();
-      if (!completed && hdZoomLoadedRef.current === zoomKey) {
-        hdZoomLoadedRef.current = null;
-        setHdZoomStatus("idle");
-      }
     };
   }, [
     activeItem?.id,
-    activeItem?.width,
-    activeItem?.height,
-    wants1to1,
     is16BitActive,
     aiBuffer16,
+    cropMode,
+    zoomPan.zoom,
+    zoomPan.effectiveScale,
+    zoomPan.pan.x,
+    zoomPan.pan.y,
+    contentSize.width,
+    contentSize.height,
     loadedFitKey,
     expectedFitKey,
     rawDecodeRev,
-    autoRawCaptureSharpening,
+    dhtWarmKey,
   ]);
-
-  // Phase 105: Instant 0ms VRAM Release when zooming back out from 1:1 HD to Fit —
-  // Keeps the WebGL2 <canvas> backing store compact (2048px) at Fit zoom so Chromium's
-  // Viz compositor never exceeds its GPU tile memory budget or blacks out UI panels!
-  useEffect(() => {
-    if (zoomPan.zoom !== "fit" || !activeItem || !is16BitActive || aiBuffer16) return;
-    const targetEdge = previewMaxEdge || 2048;
-    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
-    if (curLong <= targetEdge + 64) return;
-    const raw = getLatestRecipe().raw ?? defaultRecipe().raw!;
-    const cachedFit = studioApi.getCachedProxy16(
-      activeItem.id,
-      targetEdge,
-      raw.profile,
-      raw.profileAmount ?? 1.0
-    );
-    if (!cachedFit || !canvasRef.current || !engineRef.current) return;
-    sourceSizeRef.current = { width: cachedFit.width, height: cachedFit.height };
-    canvasRef.current.width = cachedFit.width;
-    canvasRef.current.height = cachedFit.height;
-    setContentSize({ width: cachedFit.width, height: cachedFit.height });
-    engineRef.current.uploadFloat16Buffer(
-      cachedFit.data,
-      cachedFit.width,
-      cachedFit.height,
-      cachedFit.isLinear,
-      true,
-      cachedFit.channels
-    );
-    renderViewport(getLatestRecipe());
-    hdZoomLoadedRef.current = null;
-    setHdZoomStatus("idle");
-  }, [zoomPan.zoom, activeItem?.id, is16BitActive, aiBuffer16, previewMaxEdge]);
 
   // Phase 31 + Phase 105: Abortable Sequential ±2 Filmstrip Pre-Cache (never clogs HTTP sockets!)
   useEffect(() => {
@@ -1967,12 +2309,24 @@ export const DevelopView: React.FC = () => {
     };
   }, [aiBuffer16, aiPreviewUrl]);
 
-  // Fetch unified Camera Profile parameters (256x3 Camera Match LUT / Brand Matrix / .dcp Curve)
-  // so WebGL2 Develop Preview matches Python Batch Export 100% WYSIWYG!
+  // Load per-camera default profile map when Profile Browser opens
+  useEffect(() => {
+    if (!showProfileBrowser) return;
+    studioApi
+      .getSystemSettings()
+      .then((res) => {
+        setCameraDefaultProfiles(res.settings.cameraDefaultProfiles ?? {});
+      })
+      .catch(() => {});
+  }, [showProfileBrowser]);
+
+  // Fetch unified Camera Profile parameters (256x3 Camera Match LUT / Brand Matrix / 17^3 .dcp & .icc LUT)
+  // so WebGL2 Develop Preview matches Python Batch Export 100% WYSIWYG — including 60fps Hover-to-Preview!
   useEffect(() => {
     if (!activeItem) return;
+    const effectiveProfile = hoveredProfileId ?? rawSettings.profile;
     // Synchronous RAM hit (zero flicker / zero network wait)
-    const cached = studioApi.getCachedProfileParams(activeItem.id, rawSettings.profile);
+    const cached = studioApi.getCachedProfileParams(activeItem.id, effectiveProfile);
     if (cached && engineRef.current) {
       engineRef.current.setProfileParams(cached);
       if (canvasRef.current && canvasRef.current.width > 0) {
@@ -1983,7 +2337,7 @@ export const DevelopView: React.FC = () => {
     let cancelled = false;
     const controller = new AbortController();
     studioApi
-      .fetchProfileParams(activeItem.id, rawSettings.profile, controller.signal)
+      .fetchProfileParams(activeItem.id, effectiveProfile, controller.signal)
       .then((params) => {
         if (cancelled || !engineRef.current) return;
         engineRef.current.setProfileParams(params);
@@ -2000,7 +2354,7 @@ export const DevelopView: React.FC = () => {
       cancelled = true;
       controller.abort();
     };
-  }, [activeItem?.id, rawSettings.profile, rawDecodeRev]);
+  }, [activeItem?.id, rawSettings.profile, hoveredProfileId, rawDecodeRev]);
 
   // Phase 87: Auto-detect multiple people when Masking panel opens on a photo
   useEffect(() => {
@@ -3783,8 +4137,8 @@ export const DevelopView: React.FC = () => {
               <Copy size={12} /> V-Copy
             </button>
             <button
-              className="btn"
-              style={{ padding: "3px 6px", fontSize: 10.5 }}
+              className="btn btn-ai-accent"
+              style={{ padding: "3px 7px", fontSize: 10.5 }}
               onClick={() => setAiMatchModalOpen(true)}
               disabled={!activeItem || items.length < 2}
               title="AI Batch Match Exposure, White Balance & Skin Tone to selected/other photos"
@@ -3795,8 +4149,8 @@ export const DevelopView: React.FC = () => {
 
             <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
               <span
-                className="brand-badge"
-                style={{ fontSize: 9.5, padding: "2px 5px" }}
+                className={`brand-badge ${is16BitActive ? "badge-16bit" : ""}`}
+                style={{ fontSize: 9.5, padding: "2px 6px" }}
                 title={
                   is16BitActive
                     ? "16-bit Precision RAW Pipeline (WebGL2 RGBA16F)"
@@ -3929,9 +4283,17 @@ export const DevelopView: React.FC = () => {
                     background: hdZoomStatus === "loading" ? "#38bdf8" : "#34d399",
                   }}
                 />
-                {hdZoomStatus === "loading"
-                  ? "Loading 1:1..."
-                  : `1:1 HD · ${contentSize.width}×${contentSize.height}`}
+                {tileOverlayInfo?.totalChunks
+                  ? `1:1 Chunks · ${tileOverlayInfo.readyChunks ?? 0}/${tileOverlayInfo.totalChunks}${
+                      tileOverlayInfo.source
+                        ? ` · ${tileOverlayInfo.source === "dht" ? "DHT" : tileOverlayInfo.source === "disk" ? "Disk" : "Local"}`
+                        : ""
+                    } (${tileOverlayInfo.chunkSize ?? 512}px)`
+                  : hdZoomStatus === "loading"
+                    ? "Loading 1:1 Tile..."
+                    : tileOverlayInfo
+                      ? `1:1 Tile · ${tileOverlayInfo.w}×${tileOverlayInfo.h} (Native ${tileOverlayInfo.fullW}×${tileOverlayInfo.fullH})`
+                      : `1:1 HD · ${contentSize.width}×${contentSize.height}`}
               </div>
             )}
             {/* Phase 58: Auto Sync Active Safety Banner */}
@@ -4004,18 +4366,50 @@ export const DevelopView: React.FC = () => {
                       }
                 }
               >
-                {/* Left/Top Pane (Phase 42: Pro Reference View — WYSIWYG Edited + Synced Zoom/Pan + Upload + Match) */}
+                {/* Left/Top Pane (Phase 121 Pro Reference View — Slim Header + Independent Zoom/Pan + Drag-Drop + Copy Recipe) */}
                 {refCompareMode && (
                   <div
+                    onDragOver={(e) => {
+                      const hasPhoto =
+                        e.dataTransfer.types.includes("text/amezi-photo-id") ||
+                        e.dataTransfer.types.includes("Files");
+                      if (!hasPhoto) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "copy";
+                      if (!refDropActive) setRefDropActive(true);
+                    }}
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                      setRefDropActive(false);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setRefDropActive(false);
+                      const photoId = e.dataTransfer.getData("text/amezi-photo-id");
+                      if (photoId && items.some((it) => it.id === photoId)) {
+                        setRefExternal(null);
+                        setRefPhotoId(photoId);
+                        return;
+                      }
+                      const file = e.dataTransfer.files?.[0];
+                      if (file && file.type.startsWith("image/")) {
+                        const url = URL.createObjectURL(file);
+                        setRefExternal((prev) => {
+                          if (prev?.url) URL.revokeObjectURL(prev.url);
+                          return { file, url, name: file.name };
+                        });
+                      }
+                    }}
                     style={{
                       position: "relative",
                       overflow: "hidden",
                       display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
+                      flexDirection: "column",
                       background: "#121316",
                       width: "100%",
                       height: "100%",
+                      borderRight: refLayout === "lr" ? "1px solid var(--border)" : undefined,
+                      borderBottom: refLayout === "tb" ? "1px solid var(--border)" : undefined,
                     }}
                   >
                     <input
@@ -4034,63 +4428,30 @@ export const DevelopView: React.FC = () => {
                         e.target.value = "";
                       }}
                     />
-                    {(() => {
-                      const imgSrc = refExternal
-                        ? refExternal.url
-                        : refLoadedUrl === refEditedUrl && refEditedUrl
-                          ? refEditedUrl
-                          : refPhotoId
-                            ? studioApi.proxyUrl(refPhotoId)
-                            : null;
-                      const relScale =
-                        refSyncZoom && zoomPan.fitScale > 0
-                          ? zoomPan.effectiveScale / zoomPan.fitScale
-                          : 1;
-                      return imgSrc ? (
-                        <img
-                          src={imgSrc}
-                          alt="Reference photo"
-                          style={{
-                            maxWidth: "100%",
-                            maxHeight: "100%",
-                            objectFit: "contain",
-                            display: "block",
-                            userSelect: "none",
-                            pointerEvents: "none",
-                            transform: refSyncZoom
-                              ? `translate(${zoomPan.pan.x}px, ${zoomPan.pan.y}px) scale(${relScale})`
-                              : "none",
-                            transformOrigin: "center center",
-                            willChange: "transform",
-                          }}
-                        />
-                      ) : (
-                        <span style={{ fontSize: 12, color: "var(--text-2)" }}>
-                          Select or upload a reference photo
-                        </span>
-                      );
-                    })()}
+
+                    {/* Slim Non-Overlapping REF Header Bar */}
                     <div
                       style={{
-                        position: "absolute",
-                        top: 8,
-                        left: 8,
-                        right: 8,
+                        flexShrink: 0,
                         display: "flex",
                         alignItems: "center",
                         flexWrap: "wrap",
-                        gap: 5,
-                        pointerEvents: "auto",
+                        gap: 4,
+                        padding: "4px 8px",
+                        background: "var(--bg-1)",
+                        borderBottom: "1px solid var(--border)",
+                        zIndex: 4,
                       }}
                     >
                       <span
                         style={{
-                          padding: "3px 7px",
+                          padding: "2px 6px",
                           borderRadius: 4,
                           fontSize: 10,
                           fontWeight: 700,
-                          background: "rgba(59,130,246,0.88)",
-                          color: "#fff",
+                          background: "rgba(56, 189, 248, 0.22)",
+                          border: "1px solid rgba(56, 189, 248, 0.45)",
+                          color: "#7dd3fc",
                         }}
                       >
                         REF{refLoading ? " ···" : ""}
@@ -4104,10 +4465,10 @@ export const DevelopView: React.FC = () => {
                             fontSize: 11,
                             padding: "2px 7px",
                             borderRadius: 4,
-                            background: "rgba(15,17,22,0.88)",
+                            background: "var(--bg-0)",
                             border: "1px solid var(--border)",
                             color: "#e2e8f0",
-                            maxWidth: 165,
+                            maxWidth: 155,
                           }}
                         >
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -4131,32 +4492,78 @@ export const DevelopView: React.FC = () => {
                           </button>
                         </span>
                       ) : (
-                        <select
-                          className="select"
-                          style={{ maxWidth: 165, fontSize: 11, padding: "2px 6px", background: "rgba(15,17,22,0.88)" }}
-                          value={refPhotoId ?? ""}
-                          onChange={(e) => setRefPhotoId(e.target.value || null)}
-                        >
-                          {items.map((it) => (
-                            <option key={it.id} value={it.id}>
-                              {it.fileName}
-                            </option>
-                          ))}
-                        </select>
+                        <>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "2px 5px", fontSize: 10 }}
+                            disabled={items.length < 2}
+                            onClick={() => {
+                              const idx = items.findIndex((it) => it.id === refPhotoId);
+                              const nextIdx = idx <= 0 ? items.length - 1 : idx - 1;
+                              setRefPhotoId(items[nextIdx].id);
+                            }}
+                            title="Previous Reference photo"
+                          >
+                            ◀
+                          </button>
+                          <select
+                            className="select"
+                            style={{ maxWidth: 150, height: 24, fontSize: 11, padding: "1px 6px" }}
+                            value={refPhotoId ?? ""}
+                            onChange={(e) => setRefPhotoId(e.target.value || null)}
+                          >
+                            {items.map((it) => (
+                              <option key={it.id} value={it.id}>
+                                {it.fileName}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "2px 5px", fontSize: 10 }}
+                            disabled={items.length < 2}
+                            onClick={() => {
+                              const idx = items.findIndex((it) => it.id === refPhotoId);
+                              const nextIdx = idx < 0 || idx >= items.length - 1 ? 0 : idx + 1;
+                              setRefPhotoId(items[nextIdx].id);
+                            }}
+                            title="Next Reference photo"
+                          >
+                            ▶
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "2px 6px", fontSize: 10.5 }}
+                            disabled={!refPhotoId || !activeItem || refPhotoId === activeItem.id}
+                            onClick={() => {
+                              if (!refPhotoId || !activeItem) return;
+                              const prevActive = activeItem.id;
+                              const prevRef = refPhotoId;
+                              setRefPhotoId(prevActive);
+                              setActiveId(prevRef);
+                            }}
+                            title="Swap Reference photo with Active photo"
+                          >
+                            ⇄ Swap
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
                         className="btn"
-                        style={{ padding: "2px 6px", fontSize: 10.5, background: "rgba(15,17,22,0.88)" }}
+                        style={{ padding: "2px 6px", fontSize: 10.5 }}
                         onClick={() => refFileInputRef.current?.click()}
-                        title="Upload external moodboard / client reference photo"
+                        title="Upload external moodboard / client reference photo (or drag & drop)"
                       >
                         <Upload size={11} /> Upload
                       </button>
                       <button
                         type="button"
                         className="btn"
-                        style={{ padding: "2px 6px", fontSize: 10.5, background: "rgba(15,17,22,0.88)" }}
+                        style={{ padding: "2px 6px", fontSize: 10.5 }}
                         onClick={() => setRefLayout((l) => (l === "lr" ? "tb" : "lr"))}
                         title="Toggle Side-by-Side (L|R) / Top-Bottom (T/B) layout"
                       >
@@ -4165,19 +4572,56 @@ export const DevelopView: React.FC = () => {
                       <button
                         type="button"
                         className={`btn ${refSyncZoom ? "btn-primary" : ""}`}
-                        style={{
-                          padding: "2px 6px",
-                          fontSize: 10.5,
-                          background: refSyncZoom ? undefined : "rgba(15,17,22,0.88)",
+                        style={{ padding: "2px 6px", fontSize: 10.5 }}
+                        onClick={() => {
+                          setRefSyncZoom((z) => !z);
+                          setRefPan({ x: 0, y: 0 });
                         }}
-                        onClick={() => setRefSyncZoom((z) => !z)}
-                        title="Sync Zoom & Pan with active photo"
+                        title={
+                          refSyncZoom
+                            ? "Synced Zoom ON (drag Ref to fine-tune alignment offset; double-click to reset)"
+                            : "Independent Zoom ON (wheel & drag Ref freely; double-click to reset)"
+                        }
                       >
-                        Sync Zoom
+                        {refSyncZoom ? "Sync" : `${Math.round(refZoom * 100)}%`}
                       </button>
+                      {(Math.abs(refPan.x) > 1 || Math.abs(refPan.y) > 1 || (!refSyncZoom && refZoom > 1.01)) && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "2px 5px", fontSize: 10 }}
+                          onClick={() => {
+                            setRefZoom(1.0);
+                            setRefPan({ x: 0, y: 0 });
+                          }}
+                          title="Reset Ref zoom & pan offset"
+                        >
+                          Reset View
+                        </button>
+                      )}
+                      {!refExternal && refItem && activeItem && refItem.id !== activeItem.id && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "2px 6px", fontSize: 10.5 }}
+                          onClick={() => {
+                            const cur = getLatestRecipe();
+                            const copied = {
+                              ...refItem.recipe,
+                              crop: cur.crop,
+                            };
+                            void updateActiveRecipe(copied, true, `Copy Recipe from ${refItem.fileName}`);
+                            setSyncNotice(`Copied recipe from ${refItem.fileName}`);
+                            window.setTimeout(() => setSyncNotice(null), 2200);
+                          }}
+                          title={`Copy color & tone recipe from ${refItem.fileName} (keeps current crop)`}
+                        >
+                          <ClipboardCopy size={11} /> Copy Recipe
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="btn btn-primary"
+                        className="btn btn-ai-accent"
                         style={{ padding: "2px 7px", fontSize: 10.5 }}
                         disabled={refMatching || (!refExternal && (!refPhotoId || refPhotoId === activeItem.id))}
                         onClick={() => void handleMatchFromRef()}
@@ -4185,6 +4629,132 @@ export const DevelopView: React.FC = () => {
                       >
                         <Sparkles size={11} /> {refMatching ? "Matching..." : "Match Color"}
                       </button>
+                    </div>
+
+                    {/* Ref Image Viewport (Independent Zoom/Pan or Synced + Alignment Offset) */}
+                    <div
+                      onWheel={(e) => {
+                        if (refSyncZoom) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+                        setRefZoom((z) => {
+                          const next = Math.max(1.0, Math.min(6.0, Number((z * factor).toFixed(3))));
+                          if (next <= 1.01) setRefPan({ x: 0, y: 0 });
+                          return next;
+                        });
+                      }}
+                      onDoubleClick={() => {
+                        setRefZoom(1.0);
+                        setRefPan({ x: 0, y: 0 });
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.button !== 0) return;
+                        if (!refSyncZoom && refZoom <= 1.01) return;
+                        e.preventDefault();
+                        refDragRef.current = {
+                          active: true,
+                          sx: e.clientX,
+                          sy: e.clientY,
+                          ox: refPan.x,
+                          oy: refPan.y,
+                        };
+                        setRefDragging(true);
+                        const onMove = (ev: MouseEvent) => {
+                          if (!refDragRef.current.active) return;
+                          setRefPan({
+                            x: refDragRef.current.ox + (ev.clientX - refDragRef.current.sx),
+                            y: refDragRef.current.oy + (ev.clientY - refDragRef.current.sy),
+                          });
+                        };
+                        const onUp = () => {
+                          refDragRef.current.active = false;
+                          setRefDragging(false);
+                          window.removeEventListener("mousemove", onMove);
+                          window.removeEventListener("mouseup", onUp);
+                        };
+                        window.addEventListener("mousemove", onMove);
+                        window.addEventListener("mouseup", onUp);
+                      }}
+                      style={{
+                        flex: 1,
+                        minHeight: 0,
+                        position: "relative",
+                        overflow: "hidden",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        padding: 8,
+                        cursor:
+                          refSyncZoom || refZoom > 1.01
+                            ? refDragging
+                              ? "grabbing"
+                              : "grab"
+                            : "default",
+                      }}
+                    >
+                      {(() => {
+                        const imgSrc = refExternal
+                          ? refExternal.url
+                          : refLoadedUrl === refEditedUrl && refEditedUrl
+                            ? refEditedUrl
+                            : refPhotoId
+                              ? studioApi.proxyUrl(refPhotoId)
+                              : null;
+                        const relScale =
+                          refSyncZoom && zoomPan.fitScale > 0
+                            ? zoomPan.effectiveScale / zoomPan.fitScale
+                            : refZoom;
+                        const tx = refSyncZoom ? zoomPan.pan.x + refPan.x : refPan.x;
+                        const ty = refSyncZoom ? zoomPan.pan.y + refPan.y : refPan.y;
+                        return imgSrc ? (
+                          <img
+                            src={imgSrc}
+                            alt="Reference photo"
+                            draggable={false}
+                            style={{
+                              maxWidth: "100%",
+                              maxHeight: "100%",
+                              objectFit: "contain",
+                              display: "block",
+                              userSelect: "none",
+                              pointerEvents: "none",
+                              transform:
+                                Math.abs(relScale - 1) > 0.002 || Math.abs(tx) > 0.5 || Math.abs(ty) > 0.5
+                                  ? `translate(${tx}px, ${ty}px) scale(${relScale})`
+                                  : "none",
+                              transformOrigin: "center center",
+                              willChange: "transform",
+                            }}
+                          />
+                        ) : (
+                          <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                            Drag a photo from Filmstrip or drop an image file here
+                          </span>
+                        );
+                      })()}
+
+                      {refDropActive && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            inset: 8,
+                            borderRadius: 8,
+                            border: "2px dashed var(--accent)",
+                            background: "rgba(56, 189, 248, 0.14)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: "#e0f2fe",
+                            fontSize: 13,
+                            fontWeight: 600,
+                            pointerEvents: "none",
+                            zIndex: 10,
+                          }}
+                        >
+                          Drop photo to set as Reference
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -4271,17 +4841,114 @@ export const DevelopView: React.FC = () => {
                     <canvas
                       ref={canvasRef}
                       onClick={handleCanvasClick}
+                      onMouseMove={(e) => {
+                        if (!curveTatActive || !engineRef.current || !canvasRef.current) return;
+                        const rect = canvasRef.current.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return;
+                        const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                        const [r, g, b] = engineRef.current.samplePixel(nx, ny);
+                        const val =
+                          curveChannel === "r"
+                            ? r
+                            : curveChannel === "g"
+                              ? g
+                              : curveChannel === "b"
+                                ? b
+                                : curveChannel === "rgb"
+                                  ? (r + g + b) / 3
+                                  : 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        setCurveTatHoverVal(Math.max(0, Math.min(1, val)));
+                      }}
+                      onMouseLeave={() => {
+                        if (curveTatActive) setCurveTatHoverVal(null);
+                      }}
+                      onMouseDown={(e) => {
+                        if (!curveTatActive || e.button !== 0 || !engineRef.current || !canvasRef.current) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rect = canvasRef.current.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return;
+                        const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                        const [r, g, b] = engineRef.current.samplePixel(nx, ny);
+                        const rawVal =
+                          curveChannel === "r"
+                            ? r
+                            : curveChannel === "g"
+                              ? g
+                              : curveChannel === "b"
+                                ? b
+                                : curveChannel === "rgb"
+                                  ? (r + g + b) / 3
+                                  : 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        const sampleX = Number(Math.max(0.02, Math.min(0.98, rawVal)).toFixed(4));
+                        const baseRec = getLatestRecipe();
+                        const curPts = [...(baseRec.toneCurve[curveChannel] ?? [[0, 0], [1, 1]])].sort((a, b) => a[0] - b[0]);
+                        const evalSpline = buildMonotoneSplineEvaluator(curPts);
+                        let targetIdx = curPts.findIndex(([px], idx) => idx > 0 && idx < curPts.length - 1 && Math.abs(px - sampleX) < 0.05);
+                        let workingPts: [number, number][];
+                        let baseY: number;
+                        if (targetIdx >= 0) {
+                          workingPts = curPts.map(([px, py]) => [px, py] as [number, number]);
+                          baseY = workingPts[targetIdx][1];
+                        } else {
+                          baseY = Number(Math.max(0, Math.min(1, evalSpline(sampleX))).toFixed(4));
+                          workingPts = [...curPts, [sampleX, baseY] as [number, number]].sort((a, b) => a[0] - b[0]);
+                          targetIdx = workingPts.findIndex(([px, py]) => px === sampleX && py === baseY);
+                        }
+                        const startY = e.clientY;
+                        const onMove = (ev: MouseEvent) => {
+                          if (targetIdx < 0) return;
+                          const sens = ev.altKey ? 0.001 : 0.0035;
+                          const nextY = Number(Math.max(0, Math.min(1, baseY - (ev.clientY - startY) * sens)).toFixed(4));
+                          const updatedPts = workingPts.map((pt, idx) =>
+                            idx === targetIdx ? ([pt[0], nextY] as [number, number]) : pt
+                          );
+                          const latest = getLatestRecipe();
+                          void updateActiveRecipe(
+                            { ...latest, toneCurve: { ...latest.toneCurve, [curveChannel]: updatedPts } },
+                            false
+                          );
+                        };
+                        const onUp = () => {
+                          window.removeEventListener("mousemove", onMove);
+                          window.removeEventListener("mouseup", onUp);
+                          commitRecipe();
+                        };
+                        window.addEventListener("mousemove", onMove);
+                        window.addEventListener("mouseup", onUp);
+                      }}
                       style={{
+                        width: contentSize.width > 0 ? contentSize.width : undefined,
+                        height: contentSize.height > 0 ? contentSize.height : undefined,
                         maxWidth: "none",
                         maxHeight: "none",
                         display: "block",
-                        cursor:
-                          eyedropperActive || pcPickerActive || focusPickActive || lightPickActive
+                        cursor: curveTatActive
+                          ? "ns-resize"
+                          : eyedropperActive || pcPickerActive || focusPickActive || lightPickActive
                             ? "crosshair"
                             : undefined,
                       }}
                     />
-                    {(focusPickActive || lightPickActive || pcPickerActive || eyedropperActive) && (
+                    {/* Phase 126: Zero-Flicker Native 1:1 Viewport Tile Overlay */}
+                    {tileOverlayRect && zoomPan.zoom !== "fit" && !cropMode && !aiBuffer16 && (
+                      <canvas
+                        ref={tileCanvasRef}
+                        style={{
+                          position: "absolute",
+                          left: `${tileOverlayRect[0] * 100}%`,
+                          top: `${tileOverlayRect[1] * 100}%`,
+                          width: `${tileOverlayRect[2] * 100}%`,
+                          height: `${tileOverlayRect[3] * 100}%`,
+                          pointerEvents: "none",
+                          display: "block",
+                          zIndex: 2,
+                        }}
+                      />
+                    )}
+                    {(focusPickActive || lightPickActive || pcPickerActive || eyedropperActive || curveTatActive) && (
                       <div
                         style={{
                           position: "fixed",
@@ -4300,7 +4967,9 @@ export const DevelopView: React.FC = () => {
                           boxShadow: "0 4px 16px rgba(0,0,0,0.45)",
                         }}
                       >
-                        {focusPickActive
+                        {curveTatActive
+                          ? `Tone Curve TAT (${curveChannel.toUpperCase()}) — Click & drag up/down on photo (Alt = fine · Esc to exit)`
+                          : focusPickActive
                           ? "Click on photo to set AI Lens Blur Focus Point (Esc to cancel)"
                           : lightPickActive
                           ? "Click on photo to place 3D Studio Key Light (Esc to cancel)"
@@ -4678,6 +5347,7 @@ export const DevelopView: React.FC = () => {
           {/* Lightroom Classic Tool Strip directly under Histogram */}
           <div className="tool-strip">
             <button
+              data-tool="crop"
               className={`tool-strip-btn ${cropMode ? "active" : ""}`}
               disabled={!activeItem}
               onClick={() => {
@@ -4694,6 +5364,7 @@ export const DevelopView: React.FC = () => {
               <span>Crop</span>
             </button>
             <button
+              data-tool="heal"
               className={`tool-strip-btn ${healMode ? "active" : ""}`}
               disabled={!activeItem}
               onClick={() => {
@@ -4716,6 +5387,7 @@ export const DevelopView: React.FC = () => {
               )}
             </button>
             <button
+              data-tool="mask"
               className={`tool-strip-btn ${maskMode ? "active" : ""}`}
               disabled={!activeItem}
               onClick={() => {
@@ -4741,6 +5413,7 @@ export const DevelopView: React.FC = () => {
               )}
             </button>
             <button
+              data-tool="wb"
               className={`tool-strip-btn ${eyedropperActive ? "active" : ""}`}
               disabled={!activeItem}
               onClick={() => {
@@ -4773,6 +5446,7 @@ export const DevelopView: React.FC = () => {
             ).map(([id, label, mod]) => (
               <button
                 key={id}
+                data-cat={id}
                 className={`dev-cat-tab ${devTab === id ? "active" : ""}`}
                 onClick={() => {
                   setDevTab(id);
@@ -4897,9 +5571,10 @@ export const DevelopView: React.FC = () => {
 
           {/* Pro RAW & Camera Profile Panel */}
           {showColor && (
-          <>
+          <div className="dev-group-color">
           <CollapsiblePanel
             panelId="raw_profile"
+            accent="raw"
             title={`RAW & Profile${detectedBrand ? ` (${detectedBrand})` : ""}`}
             defaultOpen={true}
             onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), raw: defaultRawSettings() }, true)}
@@ -4920,19 +5595,60 @@ export const DevelopView: React.FC = () => {
               }}
             />
             <div style={{ marginBottom: 8 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4, gap: 4 }}>
                 <label className="label-sm" style={{ marginBottom: 0 }}>
                   Camera Profile
                 </label>
-                <button
-                  className="btn"
-                  style={{ padding: "1px 6px", fontSize: 10 }}
-                  onClick={() => dcpInputRef.current?.click()}
-                  title="Import Adobe .dcp Camera Profile"
-                >
-                  + Import .dcp
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    className="btn"
+                    style={{ padding: "1px 6px", fontSize: 10 }}
+                    onClick={() => setShowProfileBrowser((v) => !v)}
+                    title="Open Profile Browser with 60fps Hover-to-Preview & Favorites"
+                  >
+                    Browse
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ padding: "1px 6px", fontSize: 10 }}
+                    onClick={() => dcpInputRef.current?.click()}
+                    title="Import Adobe .dcp or Capture One .icc / .icm Camera Profile"
+                  >
+                    + .dcp/.icc
+                  </button>
+                </div>
               </div>
+              <ProfileBrowserModal
+                open={showProfileBrowser}
+                profiles={cameraProfiles}
+                activeProfileId={rawSettings.profile}
+                cameraModel={activeItem?.cameraModel}
+                cameraDefaultProfileId={
+                  activeItem?.cameraModel ? cameraDefaultProfiles[activeItem.cameraModel] ?? null : null
+                }
+                onSelectProfile={(id) => {
+                  setHoveredProfileId(null);
+                  patchRaw({ profile: id }, true);
+                }}
+                onHoverProfile={(id) => setHoveredProfileId(id)}
+                onImportProfile={() => dcpInputRef.current?.click()}
+                onSetCameraDefault={
+                  activeItem?.cameraModel
+                    ? async (profId) => {
+                        const cm = activeItem.cameraModel!;
+                        const nextMap = { ...cameraDefaultProfiles, [cm]: profId };
+                        const updated = await studioApi.updateSystemSettings({
+                          cameraDefaultProfiles: nextMap,
+                        });
+                        setCameraDefaultProfiles(updated.settings.cameraDefaultProfiles ?? nextMap);
+                      }
+                    : undefined
+                }
+                onClose={() => {
+                  setHoveredProfileId(null);
+                  setShowProfileBrowser(false);
+                }}
+              />
               <select
                 className="select"
                 value={rawSettings.profile}
@@ -4952,6 +5668,7 @@ export const DevelopView: React.FC = () => {
                   ))
                 ) : (
                   <>
+                    <option value="pro_standard">Pro Standard (Capture One Engine)</option>
                     <option value="camera_match">Camera Match (As Shot)</option>
                     <option value="standard">Lumina Standard</option>
                     <option value="portrait">Lumina Studio Portrait</option>
@@ -4959,6 +5676,40 @@ export const DevelopView: React.FC = () => {
                     <option value="flat">Lumina Flat / Log</option>
                   </>
                 )}
+              </select>
+            </div>
+
+            {/* Phase 125: Capture One Base Characteristics — Independent Base Curve */}
+            <div style={{ marginBottom: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label className="label-sm" style={{ marginBottom: 0 }}>
+                  Base Curve
+                </label>
+                {rawSettings.profile === "camera_match" && (
+                  <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>Auto (Camera Match)</span>
+                )}
+              </div>
+              <select
+                className="select"
+                disabled={rawSettings.profile === "camera_match"}
+                style={rawSettings.profile === "camera_match" ? { opacity: 0.55 } : undefined}
+                value={rawSettings.baseCurve ?? "film_standard"}
+                onChange={(e) =>
+                  patchRaw(
+                    { baseCurve: e.target.value as NonNullable<RawSettings["baseCurve"]> },
+                    true
+                  )
+                }
+                title={
+                  rawSettings.profile === "camera_match"
+                    ? "Switch Color Profile to Pro Standard (or .dcp / .icc) to customize Base Curve"
+                    : "Capture One Base Characteristics Tone Curve"
+                }
+              >
+                <option value="film_standard">Film Standard (Capture One Default)</option>
+                <option value="film_high_contrast">Film High Contrast (Editorial / Studio)</option>
+                <option value="film_extra_shadow">Film Extra Shadow (Backlit / Wedding)</option>
+                <option value="linear">Linear Response (Flat / Custom Grading)</option>
               </select>
             </div>
 
@@ -5158,6 +5909,7 @@ export const DevelopView: React.FC = () => {
               min={-5}
               max={5}
               step={0.05}
+              gradientClass="lr-grad-tone"
               formatValue={(v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2))}
               onChange={(v) => patchBasic("exposure", v)}
               onCommit={commitRecipe}
@@ -5167,6 +5919,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.contrast}
               min={-100}
               max={100}
+              gradientClass="lr-grad-contrast"
               onChange={(v) => patchBasic("contrast", v)}
               onCommit={commitRecipe}
             />
@@ -5175,6 +5928,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.brightness ?? 0}
               min={-100}
               max={100}
+              gradientClass="lr-grad-tone"
               onChange={(v) => patchBasic("brightness", v)}
               onCommit={commitRecipe}
             />
@@ -5183,6 +5937,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.highlights}
               min={-100}
               max={100}
+              gradientClass="lr-grad-tone"
               onChange={(v) => patchBasic("highlights", v)}
               onCommit={commitRecipe}
             />
@@ -5191,6 +5946,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.shadows}
               min={-100}
               max={100}
+              gradientClass="lr-grad-tone"
               onChange={(v) => patchBasic("shadows", v)}
               onCommit={commitRecipe}
             />
@@ -5199,6 +5955,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.whites}
               min={-100}
               max={100}
+              gradientClass="lr-grad-tone"
               onChange={(v) => patchBasic("whites", v)}
               onCommit={commitRecipe}
             />
@@ -5207,6 +5964,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.blacks}
               min={-100}
               max={100}
+              gradientClass="lr-grad-tone"
               onChange={(v) => patchBasic("blacks", v)}
               onCommit={commitRecipe}
             />
@@ -5247,7 +6005,7 @@ export const DevelopView: React.FC = () => {
               value={recipe.basic.vibrance}
               min={-100}
               max={100}
-              gradientClass="lr-grad-sat"
+              gradientClass="lr-grad-vibrance"
               onChange={(v) => patchBasic("vibrance", v)}
               onCommit={commitRecipe}
             />
@@ -5277,66 +6035,187 @@ export const DevelopView: React.FC = () => {
           >
             <ToneCurveEditor
               value={recipe.toneCurve}
-              onChange={(toneCurve) => void updateActiveRecipe({ ...recipe, toneCurve }, false)}
+              onChange={(toneCurve) => void updateActiveRecipe({ ...getLatestRecipe(), toneCurve }, false)}
               onCommit={commitRecipe}
+              sourceCanvas={canvasRef.current}
+              histRev={histRev}
+              channel={curveChannel}
+              onChannelChange={setCurveChannel}
+              tatActive={curveTatActive}
+              onToggleTat={() => {
+                setCurveTatActive((v) => {
+                  const next = !v;
+                  if (next) {
+                    setEyedropperActive(false);
+                    setPcPickerActive(false);
+                    setFocusPickActive(false);
+                    setLightPickActive(false);
+                  } else {
+                    setCurveTatHoverVal(null);
+                  }
+                  return next;
+                });
+              }}
+              tatHoverValue={curveTatHoverVal}
             />
           </CollapsiblePanel>
 
-          {/* 8-Band HSL / Color Mixer */}
+          {/* 8-Band HSL / Color Mixer (Lightroom-Style Gradient Tracks + Per-Color Swatch Mode) */}
           <CollapsiblePanel
             title="HSL / Color Mixer"
             defaultOpen={false}
             onReset={() => void updateActiveRecipe({ ...getLatestRecipe(), hsl: defaultRecipe().hsl }, true)}
             rightSlot={
               <div className="mode-tabs">
-                {(["hue", "saturation", "luminance"] as const).map((t) => (
+                {(["hue", "saturation", "luminance", "color"] as const).map((t) => (
                   <button
                     key={t}
                     className={`mode-tab ${hslTab === t ? "active" : ""}`}
                     style={{ padding: "2px 6px", fontSize: 10 }}
                     onClick={() => setHslTab(t)}
                   >
-                    {t === "hue" ? "H" : t === "saturation" ? "S" : "L"}
+                    {t === "hue" ? "H" : t === "saturation" ? "S" : t === "luminance" ? "L" : "Color"}
                   </button>
                 ))}
               </div>
             }
           >
-            {HSL_BANDS.map(({ key, label, color }) => (
-              <div key={key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <span
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: "50%",
-                    background: color,
-                    flexShrink: 0,
-                    marginBottom: 8,
-                  }}
-                />
-                <div style={{ flex: 1 }}>
-                  <SliderControl
-                    label={label}
-                    value={recipe.hsl[hslTab][key]}
-                    min={-100}
-                    max={100}
-                    onChange={(v) =>
-                      void updateActiveRecipe(
-                        {
-                          ...recipe,
-                          hsl: {
-                            ...recipe.hsl,
-                            [hslTab]: { ...recipe.hsl[hslTab], [key]: v },
+            {hslTab === "color" ? (() => {
+              const activeBand = HSL_BANDS.find((b) => b.key === hslSelectedBand) ?? HSL_BANDS[1];
+              const bandHasEdits = (k: keyof HSLChannels) =>
+                Math.abs(recipe.hsl.hue[k]) > 1e-4 ||
+                Math.abs(recipe.hsl.saturation[k]) > 1e-4 ||
+                Math.abs(recipe.hsl.luminance[k]) > 1e-4;
+              return (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      {HSL_BANDS.map((band) => {
+                        const sel = band.key === activeBand.key;
+                        const edited = bandHasEdits(band.key);
+                        return (
+                          <button
+                            key={band.key}
+                            type="button"
+                            title={band.label}
+                            onClick={() => setHslSelectedBand(band.key)}
+                            style={{
+                              position: "relative",
+                              width: 20,
+                              height: 20,
+                              borderRadius: "50%",
+                              border: sel ? "2px solid #ffffff" : "1px solid rgba(255,255,255,0.22)",
+                              background: band.color,
+                              cursor: "pointer",
+                              padding: 0,
+                              boxShadow: sel ? `0 0 0 2px ${band.color}66` : "none",
+                            }}
+                          >
+                            {edited && (
+                              <span
+                                style={{
+                                  position: "absolute",
+                                  bottom: -4,
+                                  left: "50%",
+                                  transform: "translateX(-50%)",
+                                  width: 4,
+                                  height: 4,
+                                  borderRadius: "50%",
+                                  background: "var(--accent)",
+                                }}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {bandHasEdits(activeBand.key) && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ padding: "2px 6px", fontSize: 10 }}
+                        onClick={() => {
+                          const latest = getLatestRecipe();
+                          void updateActiveRecipe(
+                            {
+                              ...latest,
+                              hsl: {
+                                hue: { ...latest.hsl.hue, [activeBand.key]: 0 },
+                                saturation: { ...latest.hsl.saturation, [activeBand.key]: 0 },
+                                luminance: { ...latest.hsl.luminance, [activeBand.key]: 0 },
+                              },
+                            },
+                            true
+                          );
+                        }}
+                      >
+                        Reset {activeBand.label}
+                      </button>
+                    )}
+                  </div>
+                  {(["hue", "saturation", "luminance"] as const).map((ch) => (
+                    <SliderControl
+                      key={ch}
+                      label={`${activeBand.label} ${ch === "hue" ? "Hue" : ch === "saturation" ? "Saturation" : "Luminance"}`}
+                      value={recipe.hsl[ch][activeBand.key]}
+                      min={-100}
+                      max={100}
+                      trackGradient={getHslTrackGradient(activeBand, ch)}
+                      onChange={(v) =>
+                        void updateActiveRecipe(
+                          {
+                            ...recipe,
+                            hsl: {
+                              ...recipe.hsl,
+                              [ch]: { ...recipe.hsl[ch], [activeBand.key]: v },
+                            },
                           },
-                        },
-                        false
-                      )
-                    }
-                    onCommit={commitRecipe}
-                  />
+                          false
+                        )
+                      }
+                      onCommit={commitRecipe}
+                    />
+                  ))}
                 </div>
-              </div>
-            ))}
+              );
+            })() : (
+              HSL_BANDS.map((band) => (
+                <div key={band.key} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: "50%",
+                      background: band.color,
+                      flexShrink: 0,
+                      marginBottom: 8,
+                    }}
+                  />
+                  <div style={{ flex: 1 }}>
+                    <SliderControl
+                      label={band.label}
+                      value={recipe.hsl[hslTab][band.key]}
+                      min={-100}
+                      max={100}
+                      trackGradient={getHslTrackGradient(band, hslTab)}
+                      onChange={(v) =>
+                        void updateActiveRecipe(
+                          {
+                            ...recipe,
+                            hsl: {
+                              ...recipe.hsl,
+                              [hslTab]: { ...recipe.hsl[hslTab], [band.key]: v },
+                            },
+                          },
+                          false
+                        )
+                      }
+                      onCommit={commitRecipe}
+                    />
+                  </div>
+                </div>
+              ))
+            )}
           </CollapsiblePanel>
 
           {/* Point Color (Lightroom 2024+ Targeted 3D Swatch Grading) */}
@@ -5617,12 +6496,12 @@ export const DevelopView: React.FC = () => {
               onCommit={commitRecipe}
             />
           </CollapsiblePanel>
-          </>
+          </div>
           )}
 
           {/* Kumoo-Style AI Portrait Retouch */}
           {showAi && (
-          <>
+          <div className="dev-group-ai">
           <CollapsiblePanel
             title="AI Portrait & Backdrop (Kumoo)"
             defaultOpen={true}
@@ -7361,11 +8240,11 @@ export const DevelopView: React.FC = () => {
           </CollapsiblePanel>
 
           {/* Detail & Crop */}
-          </>
+          </div>
           )}
 
           {showFx && (
-          <>
+          <div className="dev-group-fx">
           <CollapsiblePanel
             title="Effects & Optical Lab"
             defaultOpen={false}
@@ -8252,7 +9131,7 @@ export const DevelopView: React.FC = () => {
               onCommit={commitRecipe}
             />
           </CollapsiblePanel>
-          </>
+          </div>
           )}
           </div>
 

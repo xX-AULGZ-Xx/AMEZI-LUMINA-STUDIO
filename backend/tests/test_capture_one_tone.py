@@ -113,3 +113,70 @@ def test_clipped_white_sky_stays_clean_white_at_highlights_minus_100() -> None:
     assert np.isclose(clipped_sky[0], clipped_sky[2], atol=1e-4)
     # Recoverable blue sky still recovers strongly with rich blue saturation
     assert float(blue_sky[2] - blue_sky[0]) > 0.28
+
+
+def test_positive_exposure_preserves_skin_and_lantern_hue_without_green_shift() -> None:
+    # Linear warm skin tone & warm lantern pushed +1.8 EV (would hard-clip Red & turn yellow-green before!)
+    skin_lin = np.array([[[0.42, 0.26, 0.19]]], dtype=np.float32)
+    stage = ColorToneStage()
+    ctx = PipelineContext(metadata={"is_linear_raw": True, "auto_raw_capture_sharpening": False})
+
+    rec_base = EditRecipe(basic=BasicSettings(exposure=0.0), raw=RawSettings(profile="neutral", profileAmount=0.0))
+    rec_boost = EditRecipe(basic=BasicSettings(exposure=1.8), raw=RawSettings(profile="neutral", profileAmount=0.0))
+
+    srgb_base = stage.run(skin_lin.copy(), rec_base, ctx)[0, 0]
+    srgb_boost = stage.run(skin_lin.copy(), rec_boost, ctx)[0, 0]
+
+    # Convert back to linear to measure hue ratio (R - B) / (G - B)
+    lin_b = np.power(np.clip(srgb_boost, 0.0, 1.0), 2.2)
+    orig_ratio = (0.42 - 0.19) / (0.26 - 0.19)  # 3.286
+    boost_ratio = float((lin_b[0] - lin_b[2]) / max(lin_b[1] - lin_b[2], 1e-5))
+    # Must stay strictly warm skin (>= 2.85) rather than collapsing to ~1.9 (yellow-green clip skew)
+    assert boost_ratio > 2.85, f"Skin hue skewed yellow-green at +1.8 EV: ratio={boost_ratio:.2f} (orig={orig_ratio:.2f})"
+    assert float(srgb_boost[0]) > float(srgb_base[0]) and float(srgb_boost[0]) < 0.995
+
+
+def test_hybrid_exposure_anchors_deep_black_while_lifting_midtones() -> None:
+    # Patch 0: deep night black (0.002), Patch 1: midtone (0.18), Patch 2: bright highlight (0.85)
+    img = np.array([[[0.002, 0.002, 0.002], [0.18, 0.18, 0.18], [0.85, 0.85, 0.85]]], dtype=np.float32)
+    stage = ColorToneStage()
+    ctx = PipelineContext(metadata={"is_linear_raw": True, "auto_raw_capture_sharpening": False})
+
+    rec_pos = EditRecipe(basic=BasicSettings(exposure=1.85), raw=RawSettings(profile="neutral", profileAmount=0.0))
+    out = stage.run(img.copy(), rec_pos, ctx)[0]
+
+    # Deep night black stays anchored well below naive linear 0.002 * 2^1.85 = 0.0072 -> sRGB 0.107
+    naive_black_srgb = (0.002 * (2.0 ** 1.85)) ** (1.0 / 2.2)
+    assert float(out[0, 0]) < naive_black_srgb - 0.025, f"Deep black lifted too much: {out[0, 0]:.3f} vs naive {naive_black_srgb:.3f}"
+    # Midtone 0.18 lifts strongly (close to full +1.85 EV -> ~0.65 lin -> ~0.82 sRGB)
+    assert float(out[1, 0]) > 0.78
+    # Bright highlight 0.85 stays strictly > midtone and < 0.995 (smooth shoulder, no flat clip)
+    assert float(out[2, 0]) > float(out[1, 0]) and float(out[2, 0]) < 0.995
+    # Strictly neutral on neutral gray inputs
+    assert np.allclose(out[:, 0], out[:, 1], atol=1e-5)
+    assert np.allclose(out[:, 1], out[:, 2], atol=1e-5)
+
+
+def test_hybrid_exposure_negative_recovers_highlights_without_crushing_shadows() -> None:
+    img = np.array([[[0.005, 0.005, 0.005], [2.4, 2.4, 2.4]]], dtype=np.float32)
+    stage = ColorToneStage()
+    ctx = PipelineContext(metadata={"is_linear_raw": True, "auto_raw_capture_sharpening": False})
+
+    rec_neg = EditRecipe(basic=BasicSettings(exposure=-2.0), raw=RawSettings(profile="neutral", profileAmount=0.0))
+    out = stage.run(img.copy(), rec_neg, ctx)[0]
+
+    # Shadow cushion keeps deep shadow slightly higher than naive 0.005 * 0.25 = 0.00125 -> sRGB 0.048
+    naive_sh_srgb = (0.005 * 0.25) ** (1.0 / 2.2)
+    assert float(out[0, 0]) > naive_sh_srgb + 0.005
+    # Bright highlight 2.4 pulls cleanly down to 0.60 linear -> ~0.793 sRGB
+    assert 0.75 < float(out[1, 0]) < 0.83
+
+
+def test_hybrid_exposure_zero_is_exact_identity() -> None:
+    img = np.array([[[0.002, 0.002, 0.002], [0.18, 0.12, 0.09], [0.95, 0.80, 0.60]]], dtype=np.float32)
+    stage = ColorToneStage()
+    ctx = PipelineContext(metadata={"is_linear_raw": True, "auto_raw_capture_sharpening": False})
+    rec_zero = EditRecipe(basic=BasicSettings(exposure=0.0), raw=RawSettings(profile="neutral", profileAmount=0.0))
+    out = stage.run(img.copy(), rec_zero, ctx)
+    expected = _filmic_to_srgb_np(img)
+    assert np.allclose(out, expected, atol=1e-5)

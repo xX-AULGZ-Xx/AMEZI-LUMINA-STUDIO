@@ -1272,6 +1272,94 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <option value="fast">Fast — Half-Size Preview (&gt;20MP faster decode)</option>
                         </select>
                       </div>
+                      <div>
+                        <label className="field-label">Default RAW Color Profile &amp; Base Curve (applied on import)</label>
+                        <div style={{ display: "grid", gridTemplateColumns: "1.3fr 1fr", gap: 8 }}>
+                        <select
+                          className="select"
+                          style={{ width: "100%" }}
+                          value={settings.defaultRawProfile ?? "pro_standard"}
+                          onChange={(e) => void patchSettings({ defaultRawProfile: e.target.value })}
+                        >
+                          <optgroup label="Base Characteristics (Capture One Engine v6)">
+                            <option value="pro_standard">Pro Standard — Auto Brand Calibrated (Recommended)</option>
+                            <option value="camera_match">Camera Match (As Shot — Embedded JPEG)</option>
+                          </optgroup>
+                          <optgroup label="Capture One Film Curves">
+                            <option value="capture_one_film">Capture One Film Standard (Pro Filmic)</option>
+                            <option value="capture_one_high_contrast">Capture One Film High Contrast</option>
+                            <option value="capture_one_extra_shadow">Capture One Film Extra Shadow</option>
+                            <option value="capture_one_linear">Capture One Linear Response (Flat)</option>
+                          </optgroup>
+                          <optgroup label="Lumina Built-in">
+                            <option value="standard">Lumina Standard</option>
+                            <option value="portrait">Lumina Studio Portrait</option>
+                            <option value="neutral">Lumina Neutral</option>
+                            <option value="flat">Lumina Flat / Log</option>
+                          </optgroup>
+                          <optgroup label="Creative & Analog Film">
+                            <option value="film_portra_400">Kodak Portra 400</option>
+                            <option value="film_gold_200">Kodak Gold 200</option>
+                            <option value="film_cinestill_800t">CineStill 800T</option>
+                            <option value="film_leica_mono">Leica Monochrome</option>
+                          </optgroup>
+                        </select>
+                        <select
+                          className="select"
+                          style={{ width: "100%" }}
+                          value={settings.defaultRawBaseCurve ?? "film_standard"}
+                          onChange={(e) => void patchSettings({ defaultRawBaseCurve: e.target.value })}
+                          title="Default Capture One Base Curve"
+                        >
+                          <option value="film_standard">Film Standard</option>
+                          <option value="film_high_contrast">Film High Contrast</option>
+                          <option value="film_extra_shadow">Film Extra Shadow</option>
+                          <option value="linear">Linear Response</option>
+                        </select>
+                        </div>
+                        {settings.cameraDefaultProfiles &&
+                          Object.keys(settings.cameraDefaultProfiles).length > 0 && (
+                            <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                              {Object.entries(settings.cameraDefaultProfiles).map(([cam, prof]) => (
+                                <span
+                                  key={cam}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    fontSize: 10.5,
+                                    padding: "2px 7px",
+                                    borderRadius: 999,
+                                    background: "var(--bg-2)",
+                                    border: "1px solid var(--border)",
+                                    color: "var(--text-1)",
+                                  }}
+                                >
+                                  <strong>{cam}:</strong> {prof.startsWith("dcp:") || prof.startsWith("icc:") ? prof.split(/[\\/]/).pop() : prof}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = { ...(settings.cameraDefaultProfiles ?? {}) };
+                                      delete next[cam];
+                                      void patchSettings({ cameraDefaultProfiles: next });
+                                    }}
+                                    style={{
+                                      background: "transparent",
+                                      border: "none",
+                                      color: "var(--text-2)",
+                                      cursor: "pointer",
+                                      padding: 0,
+                                      fontSize: 11,
+                                    }}
+                                    title={`Remove camera default for ${cam}`}
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                      </div>
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "end" }}>
                         <label style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 }}>
                           Default Highlight Reconstruction (rawpy)

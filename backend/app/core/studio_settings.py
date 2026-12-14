@@ -34,6 +34,9 @@ class StudioSettings(BaseModel):
     defaultOrganizeBy: Literal["flat", "date_ymd", "date_flat"] = "date_ymd"
     autoBuildRaw16AfterImport: bool = True
     rawDemosaicQuality: Literal["high", "fast"] = "high"
+    defaultRawProfile: str = "pro_standard"
+    defaultRawBaseCurve: Literal["film_standard", "film_high_contrast", "film_extra_shadow", "linear"] = "film_standard"
+    cameraDefaultProfiles: dict[str, str] = Field(default_factory=dict)
     defaultRawHighlightMode: Literal["blend", "clip", "rebuild"] = "blend"
     defaultRawAutoCa: bool = True
     defaultRawHotPixelClean: bool = False

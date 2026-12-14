@@ -16,7 +16,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 
 from app.core.xmp_lut import apply_3d_lut
 
@@ -202,6 +202,198 @@ BRAND_PROFILES: dict[str, dict[str, Any]] = {
         "saturation": 0.84,
         "gamma": 1.01,
     },
+    "fuji_classic_neg": {
+        "name": "Fuji Classic Negative",
+        "brand": "Fujifilm",
+        "group": "Camera Matching",
+        "matrix": [
+            [1.04, -0.01, -0.03],
+            [-0.02, 1.01, 0.01],
+            [-0.03, 0.05, 0.98],
+        ],
+        "contrast": 1.15,
+        "saturation": 0.92,
+        "gamma": 1.03,
+        "sCurve": 0.06,
+    },
+    "fuji_velvia": {
+        "name": "Fuji VELVIA / Vivid",
+        "brand": "Fujifilm",
+        "group": "Camera Matching",
+        "matrix": [
+            [1.09, -0.05, -0.04],
+            [-0.03, 1.08, -0.05],
+            [-0.03, -0.03, 1.06],
+        ],
+        "contrast": 1.16,
+        "saturation": 1.24,
+        "gamma": 0.98,
+        "sCurve": 0.05,
+    },
+    "fuji_acros": {
+        "name": "Fuji ACROS B&W",
+        "brand": "Fujifilm",
+        "group": "Camera Matching",
+        "matrix": [
+            [0.30, 0.59, 0.11],
+            [0.30, 0.59, 0.11],
+            [0.30, 0.59, 0.11],
+        ],
+        "contrast": 1.18,
+        "saturation": 0.0,
+        "gamma": 1.02,
+        "sCurve": 0.07,
+    },
+    "canon_r_portrait": {
+        "name": "Canon R-Series Faithful Portrait",
+        "brand": "Canon",
+        "group": "Camera Matching",
+        "matrix": [
+            [1.03, -0.01, -0.02],
+            [0.01, 1.00, -0.01],
+            [-0.01, 0.02, 0.99],
+        ],
+        "contrast": 0.98,
+        "saturation": 1.05,
+        "gamma": 0.98,
+        "sCurve": 0.035,
+    },
+    "sony_scinetone": {
+        "name": "Sony S-Cinetone",
+        "brand": "Sony",
+        "group": "Camera Matching",
+        "matrix": [
+            [1.02, 0.01, -0.03],
+            [0.00, 1.01, -0.01],
+            [-0.02, 0.02, 1.00],
+        ],
+        "contrast": 0.94,
+        "saturation": 0.94,
+        "gamma": 0.96,
+        "sCurve": 0.04,
+    },
+    "nikon_rich_portrait": {
+        "name": "Nikon Rich Tone Portrait",
+        "brand": "Nikon",
+        "group": "Camera Matching",
+        "matrix": [
+            [1.035, -0.015, -0.02],
+            [0.005, 1.005, -0.01],
+            [-0.01, 0.015, 0.995],
+        ],
+        "contrast": 0.99,
+        "saturation": 1.04,
+        "gamma": 0.98,
+        "sCurve": 0.04,
+    },
+}
+
+# Pro Studio & Analog Film Profiles (available for all camera brands)
+CREATIVE_PROFILES: dict[str, dict[str, Any]] = {
+    "capture_one_film": {
+        "name": "Capture One — Film Standard",
+        "group": "Studio / Capture One",
+        "matrix": [
+            [1.035, -0.020, -0.015],
+            [-0.010, 1.020, -0.010],
+            [-0.018, 0.004, 1.014],
+        ],
+        "gamma": 1.03,
+        "sCurve": 0.068,
+        "contrast": 1.05,
+        "saturation": 1.10,
+    },
+    "capture_one_high_contrast": {
+        "name": "Capture One — Film High Contrast",
+        "group": "Studio / Capture One",
+        "matrix": [
+            [1.050, -0.030, -0.020],
+            [-0.015, 1.030, -0.015],
+            [-0.020, 0.000, 1.020],
+        ],
+        "gamma": 1.06,
+        "sCurve": 0.095,
+        "contrast": 1.14,
+        "saturation": 1.12,
+    },
+    "capture_one_extra_shadow": {
+        "name": "Capture One — Film Extra Shadow",
+        "group": "Studio / Capture One",
+        "matrix": [
+            [1.025, -0.015, -0.010],
+            [-0.005, 1.015, -0.010],
+            [-0.012, 0.004, 1.008],
+        ],
+        "gamma": 0.92,
+        "sCurve": 0.045,
+        "contrast": 0.96,
+        "saturation": 1.06,
+    },
+    "capture_one_linear": {
+        "name": "Capture One — Linear Response",
+        "group": "Studio / Capture One",
+        "matrix": [
+            [1.00, 0.00, 0.00],
+            [0.00, 1.00, 0.00],
+            [0.00, 0.00, 1.00],
+        ],
+        "gamma": 1.00,
+        "sCurve": 0.0,
+        "contrast": 0.88,
+        "saturation": 0.96,
+    },
+    "film_portra_400": {
+        "name": "Kodak Portra 400",
+        "group": "Pro Film",
+        "matrix": [
+            [1.03, 0.01, -0.04],
+            [0.01, 1.00, -0.01],
+            [-0.02, 0.03, 0.99],
+        ],
+        "gamma": 0.97,
+        "sCurve": 0.045,
+        "contrast": 0.96,
+        "saturation": 1.04,
+    },
+    "film_gold_200": {
+        "name": "Kodak Gold 200",
+        "group": "Pro Film",
+        "matrix": [
+            [1.06, 0.01, -0.07],
+            [0.01, 1.01, -0.02],
+            [-0.03, 0.01, 1.02],
+        ],
+        "gamma": 1.01,
+        "sCurve": 0.055,
+        "contrast": 1.05,
+        "saturation": 1.12,
+    },
+    "film_cinestill_800t": {
+        "name": "CineStill 800T",
+        "group": "Pro Film",
+        "matrix": [
+            [1.04, -0.03, -0.01],
+            [-0.02, 1.01, 0.01],
+            [-0.03, 0.04, 0.99],
+        ],
+        "gamma": 1.02,
+        "sCurve": 0.065,
+        "contrast": 1.08,
+        "saturation": 1.06,
+    },
+    "film_leica_mono": {
+        "name": "Leica Monochrome",
+        "group": "Pro Film",
+        "matrix": [
+            [0.24, 0.66, 0.10],
+            [0.24, 0.66, 0.10],
+            [0.24, 0.66, 0.10],
+        ],
+        "gamma": 1.05,
+        "sCurve": 0.085,
+        "contrast": 1.22,
+        "saturation": 0.0,
+    },
 }
 
 
@@ -229,15 +421,20 @@ def detect_brand(camera_model: str | None) -> str | None:
 
 def parse_dcp_metadata(dcp_path: Path) -> dict[str, Any]:
     """
-    Lightweight TIFF-IFD parser for Adobe .dcp (DNG Camera Profile) files.
-    Extracts ProfileName (tag 50936), UniqueCameraModelRestriction (50708),
-    and ProfileToneCurve (50940) if present.
+    Phase 119 Full TIFF-IFD parser for Adobe .dcp (DNG Camera Profile) files.
+    Extracts ProfileName (50936), UniqueCameraModelRestriction (50708),
+    ProfileToneCurve (50940), ProfileHueSatMapDims/Data1/2 (50937/50938/50939),
+    and ProfileLookTableDims/Data (50981/50982).
     """
     meta: dict[str, Any] = {
         "id": f"dcp:{dcp_path.resolve()}",
         "name": dcp_path.stem,
         "cameraRestriction": None,
         "toneCurve": None,
+        "hueSatDims": None,
+        "hueSatData": None,
+        "lookDims": None,
+        "lookData": None,
         "path": str(dcp_path.resolve()),
     }
     try:
@@ -265,15 +462,192 @@ def parse_dcp_metadata(dcp_path: Path) -> dict[str, Any]:
                 elif tag == 50708 and text:
                     meta["cameraRestriction"] = text
             elif tag == 50940 and typ == 11 and count >= 4 and count % 2 == 0:
-                # FLOAT32 pairs (x, y) for ProfileToneCurve
                 byte_len = count * 4
                 if val_off + byte_len <= len(data):
                     floats = struct.unpack(f"{endian}{count}f", data[val_off : val_off + byte_len])
-                    pts = [[float(floats[i]), float(floats[i + 1])] for i in range(0, count, 2)]
-                    meta["toneCurve"] = pts
+                    meta["toneCurve"] = [[float(floats[i]), float(floats[i + 1])] for i in range(0, count, 2)]
+            elif tag in (50937, 50981) and typ == 4 and count == 3:
+                if val_off + 12 <= len(data):
+                    dims = list(struct.unpack(f"{endian}3I", data[val_off : val_off + 12]))
+                    if tag == 50937:
+                        meta["hueSatDims"] = dims
+                    else:
+                        meta["lookDims"] = dims
+            elif tag in (50938, 50939, 50982) and typ == 11 and count >= 3 and count % 3 == 0:
+                byte_len = count * 4
+                if val_off + byte_len <= len(data):
+                    arr = np.frombuffer(
+                        data[val_off : val_off + byte_len],
+                        dtype=np.dtype(f"{endian}f4"),
+                    ).astype(np.float32, copy=True)
+                    if tag == 50982:
+                        meta["lookData"] = arr
+                    elif tag == 50939 or meta["hueSatData"] is None:
+                        # Prefer Illuminant 2 (D65 daylight) when present
+                        meta["hueSatData"] = arr
     except Exception:
         pass
     return meta
+
+
+def _apply_dng_hsv_table(rgb: np.ndarray, dims: list[int], flat_data: np.ndarray) -> np.ndarray:
+    """Apply a DNG 3D HSV table (ProfileHueSatMap or ProfileLookTable) to RGB float32 [0..1] array."""
+    h_div, s_div, v_div = int(dims[0]), int(dims[1]), int(dims[2])
+    if h_div < 1 or s_div < 1 or v_div < 1:
+        return rgb
+    expected = v_div * h_div * s_div * 3
+    if flat_data.size < expected:
+        return rgb
+    table = flat_data[:expected].reshape(v_div, h_div, s_div, 3)
+
+    orig_shape = rgb.shape
+    pts = np.clip(rgb.reshape(-1, 1, 3), 0.0, 1.0).astype(np.float32)
+    hsv = cv2.cvtColor(pts, cv2.COLOR_RGB2HSV).reshape(-1, 3)
+    h_deg = hsv[:, 0]  # 0..360
+    s_val = hsv[:, 1]  # 0..1
+    v_val = hsv[:, 2]  # 0..1
+
+    # Continuous coordinates in table (H wraps circularly, S and V clamp)
+    fh = (h_deg / 360.0) * h_div
+    h0 = np.floor(fh).astype(np.int32) % h_div
+    h1 = (h0 + 1) % h_div
+    th = (fh - np.floor(fh)).astype(np.float32)[:, None]
+
+    fs = np.clip(s_val, 0.0, 1.0) * max(1, s_div - 1)
+    s0 = np.clip(np.floor(fs).astype(np.int32), 0, s_div - 1)
+    s1 = np.clip(s0 + 1, 0, s_div - 1)
+    ts = (fs - s0).astype(np.float32)[:, None]
+
+    fv = np.clip(v_val, 0.0, 1.0) * max(1, v_div - 1)
+    v0 = np.clip(np.floor(fv).astype(np.int32), 0, v_div - 1)
+    v1 = np.clip(v0 + 1, 0, v_div - 1)
+    tv = (fv - v0).astype(np.float32)[:, None]
+
+    c000 = table[v0, h0, s0]
+    c001 = table[v0, h0, s1]
+    c010 = table[v0, h1, s0]
+    c011 = table[v0, h1, s1]
+    c100 = table[v1, h0, s0]
+    c101 = table[v1, h0, s1]
+    c110 = table[v1, h1, s0]
+    c111 = table[v1, h1, s1]
+
+    c00 = c000 * (1.0 - ts) + c001 * ts
+    c01 = c010 * (1.0 - ts) + c011 * ts
+    c10 = c100 * (1.0 - ts) + c101 * ts
+    c11 = c110 * (1.0 - ts) + c111 * ts
+    c0 = c00 * (1.0 - th) + c01 * th
+    c1 = c10 * (1.0 - th) + c11 * th
+    delta = c0 * (1.0 - tv) + c1 * tv
+
+    hsv[:, 0] = (h_deg + delta[:, 0]) % 360.0
+    hsv[:, 1] = np.clip(s_val * np.clip(delta[:, 1], 0.0, 3.0), 0.0, 1.0)
+    hsv[:, 2] = np.clip(v_val * np.clip(delta[:, 2], 0.0, 3.0), 0.0, 1.0)
+    out_rgb = cv2.cvtColor(hsv.reshape(-1, 1, 3), cv2.COLOR_HSV2RGB).reshape(orig_shape)
+    return np.clip(out_rgb, 0.0, 1.0).astype(np.float32)
+
+
+@lru_cache(maxsize=24)
+def bake_dcp_profile_lut17(dcp_path_str: str) -> np.ndarray | None:
+    """Bake an Adobe .dcp profile (HueSatMap + LookTable + ToneCurve) into a 17x17x17x3 float32 LUT."""
+    dcp_path = Path(dcp_path_str)
+    if not dcp_path.exists():
+        return None
+    meta = parse_dcp_metadata(dcp_path)
+    has_hs = meta.get("hueSatDims") is not None and meta.get("hueSatData") is not None
+    has_look = meta.get("lookDims") is not None and meta.get("lookData") is not None
+    tc = meta.get("toneCurve")
+    has_tc = tc is not None and len(tc) >= 2
+    if not (has_hs or has_look or has_tc):
+        return None
+
+    n = 17
+    axis = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    rr, gg, bb = np.meshgrid(axis, axis, axis, indexing="ij")
+    grid = np.stack([rr, gg, bb], axis=-1).astype(np.float32)
+
+    if has_hs:
+        grid = _apply_dng_hsv_table(grid, meta["hueSatDims"], meta["hueSatData"])
+    if has_look:
+        grid = _apply_dng_hsv_table(grid, meta["lookDims"], meta["lookData"])
+    if has_tc:
+        xs = np.array([p[0] for p in tc], dtype=np.float32)
+        ys = np.array([p[1] for p in tc], dtype=np.float32)
+        for c in range(3):
+            grid[..., c] = np.clip(np.interp(grid[..., c], xs, ys), 0.0, 1.0).astype(np.float32)
+    return np.clip(grid, 0.0, 1.0).astype(np.float32)
+
+
+@lru_cache(maxsize=24)
+def bake_icc_profile_lut17(icc_path_str: str) -> np.ndarray | None:
+    """Bake an .icc / .icm camera/display profile (including Capture One .icm) into a 17x17x17x3 sRGB LUT."""
+    icc_path = Path(icc_path_str)
+    if not icc_path.exists():
+        return None
+    try:
+        src_prof = ImageCms.getOpenProfile(str(icc_path))
+        dst_prof = ImageCms.createProfile("sRGB")
+        n = 17
+        axis = np.linspace(0, 255, n).round().astype(np.uint8)
+        rr, gg, bb = np.meshgrid(axis, axis, axis, indexing="ij")
+        rgb_strip = np.stack([rr, gg, bb], axis=-1).reshape(n * n, n, 3)
+        pil_in = Image.fromarray(rgb_strip, mode="RGB")
+        pil_out = ImageCms.profileToProfile(
+            pil_in,
+            src_prof,
+            dst_prof,
+            renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
+            outputMode="RGB",
+        )
+        if pil_out is None:
+            return None
+        out_arr = (np.asarray(pil_out, dtype=np.float32) / 255.0).reshape(n, n, n, 3)
+        return np.clip(out_arr, 0.0, 1.0).astype(np.float32)
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=4)
+def scan_icc_profiles(camera_model: str | None = None) -> list[dict[str, Any]]:
+    """Scan user profiles directory and Capture One Windows Color Profiles for .icc / .icm files."""
+    search_roots = [get_user_profiles_dir()]
+    c1_base = Path(r"C:\Program Files\Capture One")
+    if c1_base.exists():
+        for sub in c1_base.iterdir():
+            cp = sub / "Color Profiles"
+            if cp.exists():
+                search_roots.append(cp)
+
+    found: list[dict[str, Any]] = []
+    cam_low = (camera_model or "").lower().strip()
+    cam_tokens = [t for t in cam_low.replace("eos ", "").split() if len(t) >= 2]
+
+    for root in search_roots:
+        if not root.exists():
+            continue
+        is_c1 = "Capture One" in str(root)
+        candidates = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in (".icc", ".icm")]
+        if is_c1 and cam_tokens:
+            candidates = [p for p in candidates if all(t in p.stem.lower() for t in cam_tokens[-2:])]
+        for icc in sorted(candidates)[:32]:
+            name = icc.stem
+            try:
+                prof = ImageCms.getOpenProfile(str(icc))
+                desc = (ImageCms.getProfileDescription(prof) or "").strip()
+                if desc:
+                    name = desc
+            except Exception:
+                pass
+            found.append(
+                {
+                    "id": f"icc:{icc.resolve()}",
+                    "name": name,
+                    "group": "Capture One / Custom .icc" if is_c1 else "Adobe / Custom .dcp & .icc",
+                    "cameraRestriction": None,
+                    "path": str(icc.resolve()),
+                }
+            )
+    return found
 
 
 @lru_cache(maxsize=4)
@@ -310,30 +684,75 @@ def scan_dcp_profiles(camera_model: str | None = None) -> list[dict[str, Any]]:
     return found
 
 
+# Phase 125: Brand-Calibrated Capture One-Style Pro Standard Color Matrices (exact 1.000 row sums = zero grey cast)
+PRO_STANDARD_MATRICES: dict[str, list[list[float]]] = {
+    "Canon": [
+        [1.032, -0.022, -0.010],
+        [-0.012, 1.022, -0.010],
+        [-0.008, -0.018, 1.026],
+    ],
+    "Sony": [
+        [1.040, -0.028, -0.012],
+        [-0.016, 1.012, 0.004],
+        [-0.010, -0.020, 1.030],
+    ],
+    "Nikon": [
+        [1.028, -0.018, -0.010],
+        [-0.010, 1.020, -0.010],
+        [-0.008, -0.014, 1.022],
+    ],
+    "Fujifilm": [
+        [1.030, -0.020, -0.010],
+        [-0.008, 1.018, -0.010],
+        [-0.006, -0.016, 1.022],
+    ],
+    "Generic": [
+        [1.024, -0.016, -0.008],
+        [-0.008, 1.016, -0.008],
+        [-0.006, -0.012, 1.018],
+    ],
+}
+
+
 def list_profiles_for_camera(camera_model: str | None = None) -> dict[str, Any]:
     """Return grouped list of Camera Profiles tailored to the detected camera model."""
     brand = detect_brand(camera_model)
     profiles: list[dict[str, Any]] = [
         {
+            "id": "pro_standard",
+            "name": f"{brand or 'Generic'} Pro Standard (Capture One Engine)",
+            "group": "Base Characteristics",
+        },
+        {
             "id": "camera_match",
             "name": f"Camera Match (As Shot{f' — {brand}' if brand else ''})",
-            "group": "Camera Auto-Match",
+            "group": "Base Characteristics",
         },
-        {"id": "capture_one_film", "name": "Capture One — Film Standard", "group": "Adobe / Lumina"},
-        {"id": "adobe_color", "name": "Adobe Color", "group": "Adobe / Lumina"},
-        {"id": "adobe_portrait", "name": "Adobe Portrait", "group": "Adobe / Lumina"},
-        {"id": "neutral", "name": "Adobe Neutral", "group": "Adobe / Lumina"},
-        {"id": "flat", "name": "Flat / Log", "group": "Adobe / Lumina"},
     ]
+
+    # Studio / Capture One & Pro Film profiles
+    for pid, spec in CREATIVE_PROFILES.items():
+        profiles.append({"id": pid, "name": spec["name"], "group": spec["group"]})
+
+    profiles.extend(
+        [
+            {"id": "adobe_color", "name": "Adobe Color", "group": "Adobe / Lumina"},
+            {"id": "adobe_portrait", "name": "Adobe Portrait", "group": "Adobe / Lumina"},
+            {"id": "neutral", "name": "Adobe Neutral", "group": "Adobe / Lumina"},
+            {"id": "flat", "name": "Flat / Log", "group": "Adobe / Lumina"},
+        ]
+    )
 
     # Brand-specific Camera Matching profiles
     for pid, spec in BRAND_PROFILES.items():
         if brand is None or spec["brand"] == brand:
             profiles.append({"id": pid, "name": spec["name"], "group": f"Camera Matching ({spec['brand']})"})
 
-    # Discovered Adobe / Custom .dcp profiles
+    # Discovered Adobe / Custom .dcp & .icc/.icm profiles
     for dcp in scan_dcp_profiles(camera_model):
         profiles.append(dcp)
+    for icc in scan_icc_profiles(camera_model):
+        profiles.append(icc)
 
     return {
         "cameraModel": camera_model,
@@ -508,20 +927,19 @@ def fit_camera_match_3d_lut(
 
 
 def _filmic_to_srgb_np(lin: np.ndarray) -> np.ndarray:
-    """Exact match to WebGL2 filmicToSrgb and ColorToneStage Luma-Preserving Filmic Shoulder."""
+    """Exact match to WebGL2 filmicToSrgb and ColorToneStage Hue-Exact Filmic Shoulder."""
     lin_pos = np.maximum(lin.astype(np.float32, copy=False), 0.0)
     knee = 0.76
     span = 1.0 - knee
     over_c = np.maximum(lin_pos - knee, 0.0)
     rgb_chan = np.where(lin_pos > knee, knee + span * (over_c / (over_c + span)), lin_pos)
-    y_lin = np.maximum(0.2126 * lin_pos[..., 0] + 0.7152 * lin_pos[..., 1] + 0.0722 * lin_pos[..., 2], 1e-6)
-    over_y = np.maximum(y_lin - knee, 0.0)
-    y_mapped = np.where(y_lin > knee, knee + span * (over_y / (over_y + span)), y_lin)
-    rgb_luma = np.minimum(lin_pos * (y_mapped / y_lin)[..., None], 1.0)
-    max_ch = np.max(lin_pos, axis=-1, keepdims=True)
-    t_s = np.clip((max_ch - 1.25) / (2.85 - 1.25), 0.0, 1.0)
-    w_spec = np.clip(0.15 + 0.85 * (t_s * t_s * (3.0 - 2.0 * t_s)), 0.0, 1.0)
-    mapped = rgb_luma * (1.0 - w_spec) + rgb_chan * w_spec
+    max_ch = np.maximum(np.max(lin_pos, axis=-1, keepdims=True), 1e-6)
+    over_m = np.maximum(max_ch - knee, 0.0)
+    m_mapped = np.where(max_ch > knee, knee + span * (over_m / (over_m + span)), max_ch)
+    rgb_hue_exact = lin_pos * (m_mapped / max_ch)
+    t_s = np.clip((max_ch - 1.15) / (3.20 - 1.15), 0.0, 1.0)
+    w_spec = np.clip(t_s * t_s * (3.0 - 2.0 * t_s), 0.0, 1.0)
+    mapped = rgb_hue_exact * (1.0 - w_spec) + rgb_chan * w_spec
     return np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
 
 
@@ -560,29 +978,30 @@ def fit_camera_match_curve256(
     lit_mask = (src_y > 0.025) & (ref_y > 0.025)
     use_lit = is_lowlight and int(lit_mask.sum()) >= 256
 
-    for c in range(3):
+    # Phase 122b Luma-Anchored Camera Match v4:
+    # 1) Fit a clean Master Luminance Tone Curve (src_y -> ref_y) so exposure/contrast/highlights match camera JPEG 100%.
+    def _fit_1d_curve(src_arr: np.ndarray, ref_arr: np.ndarray) -> np.ndarray:
         if use_lit:
             q_dark = np.linspace(0.0, 0.40, 17, dtype=np.float32)
             q_lit = np.linspace(0.02, 0.995, 48, dtype=np.float32)
             sq = np.concatenate(
                 [
-                    np.quantile(src_s[..., c], q_dark).astype(np.float32),
-                    np.quantile(src_s[..., c][lit_mask], q_lit).astype(np.float32),
+                    np.quantile(src_arr, q_dark).astype(np.float32),
+                    np.quantile(src_arr[lit_mask], q_lit).astype(np.float32),
                 ]
             )
             rq = np.concatenate(
                 [
-                    np.quantile(ref_s[..., c], q_dark).astype(np.float32),
-                    np.quantile(ref_s[..., c][lit_mask], q_lit).astype(np.float32),
+                    np.quantile(ref_arr, q_dark).astype(np.float32),
+                    np.quantile(ref_arr[lit_mask], q_lit).astype(np.float32),
                 ]
             )
             order = np.argsort(sq)
             sq = sq[order]
             rq = rq[order]
         else:
-            sq = np.quantile(src_s[..., c], qs).astype(np.float32)
-            rq = np.quantile(ref_s[..., c], qs).astype(np.float32)
-
+            sq = np.quantile(src_arr, qs).astype(np.float32)
+            rq = np.quantile(ref_arr, qs).astype(np.float32)
         for _ in range(2):
             rq_pad = np.pad(rq, (1, 1), mode="edge")
             rq = np.convolve(rq_pad, kernel, mode="valid").astype(np.float32)
@@ -591,15 +1010,42 @@ def fit_camera_match_curve256(
         sq[0], sq[-1] = 0.0, 1.0
         rq[0] = min(rq[0], 0.015)
         rq[-1] = max(rq[-1], 0.98)
-        lut256[:, c] = np.clip(np.interp(grid, sq, rq), 0.0, 1.0).astype(np.float32)
+        return np.clip(np.interp(grid, sq, rq), 0.0, 1.0).astype(np.float32)
 
-    # Neutralize deep-shadow toe (grid < 0.14) toward the luminance curve so high-ISO night photos
-    # never develop purple/green/red shadow color casts when lifting Shadows or Exposure!
-    luma_curve = (0.2126 * lut256[:, 0] + 0.7152 * lut256[:, 1] + 0.0722 * lut256[:, 2]).astype(np.float32)
-    t_toe = np.clip((grid - 0.01) / 0.13, 0.0, 1.0)
-    toe_neutral_w = (1.0 - (t_toe * t_toe * (3.0 - 2.0 * t_toe))) * (0.85 if is_lowlight else 0.45)
+    master_luma = _fit_1d_curve(src_y, ref_y)
+    chan_lut = np.zeros((256, 3), dtype=np.float32)
     for c in range(3):
-        lut256[:, c] = np.clip(lut256[:, c] * (1.0 - toe_neutral_w) + luma_curve * toe_neutral_w, 0.0, 1.0)
+        chan_lut[:, c] = _fit_1d_curve(src_s[..., c], ref_s[..., c])
+
+    # 2) Detect dominant-color scenes (e.g., red lanterns, neon signs, stage lighting) where per-channel
+    #    quantile matching can diverge wildly and inject a green/yellow cast into neutral skin & white clothes.
+    ch_q85 = [float(np.quantile(src_s[..., c], 0.85)) for c in range(3)]
+    chroma_imbalance = (max(ch_q85) - min(ch_q85)) / max(max(ch_q85), 0.08)
+    is_dominant_color = chroma_imbalance > 0.35
+
+    deltas = chan_lut - master_luma[:, None]
+    # Damp Green-vs-Magenta tint axis divergence so neutral skin/white clothing stays clean
+    gm_axis = deltas[:, 1] - 0.5 * (deltas[:, 0] + deltas[:, 2])
+    gm_keep = 0.18 if (is_lowlight or is_dominant_color) else 0.60
+    gm_remove = gm_axis * (1.0 - gm_keep)
+    deltas[:, 1] -= gm_remove * (2.0 / 3.0)
+    deltas[:, 0] += gm_remove * (1.0 / 3.0)
+    deltas[:, 2] += gm_remove * (1.0 / 3.0)
+
+    # Smooth tanh soft-clamp on per-channel chromatic delta around Master Luminance Curve
+    max_delta = 0.016 if (is_lowlight or is_dominant_color) else 0.042
+    bounded_deltas = max_delta * np.tanh(deltas / max(max_delta, 1e-4))
+    for c in range(3):
+        lut256[:, c] = np.maximum.accumulate(np.clip(master_luma + bounded_deltas[:, c], 0.0, 1.0))
+
+    # 3) Neutralize deep-shadow toe (grid < 0.14) toward the master luminance curve so high-ISO night photos
+    #    never develop purple/green/red shadow color casts when lifting Shadows or Exposure!
+    t_toe = np.clip((grid - 0.01) / 0.13, 0.0, 1.0)
+    toe_neutral_w = (1.0 - (t_toe * t_toe * (3.0 - 2.0 * t_toe))) * (0.90 if (is_lowlight or is_dominant_color) else 0.50)
+    for c in range(3):
+        lut256[:, c] = np.maximum.accumulate(
+            np.clip(lut256[:, c] * (1.0 - toe_neutral_w) + master_luma * toe_neutral_w, 0.0, 1.0)
+        )
 
     if cache_path is not None:
         try:
@@ -616,6 +1062,7 @@ def get_camera_profile_params(
     cache_dir: Path | None = None,
     file_hash: str | None = None,
     neutral_srgb: np.ndarray | None = None,
+    camera_model: str | None = None,
 ) -> dict[str, Any]:
     """
     Return unified, GPU-compatible Camera Profile parameters used identically by BOTH
@@ -635,11 +1082,20 @@ def get_camera_profile_params(
         "offset": 0.0,
         "scale": 1.0,
         "lut256": None,
+        "lut3d": None,
+        "lut3dSize": 17,
     }
 
-    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW -> sRGB camera JPEG
+    # 0. Phase 125: Brand-Calibrated Capture One-Style Pro Standard Color Matrix
+    if profile_id == "pro_standard":
+        brand = detect_brand(camera_model) or "Generic"
+        params["matrix"] = PRO_STANDARD_MATRICES.get(brand, PRO_STANDARD_MATRICES["Generic"])
+        params["saturation"] = 1.03
+        return params
+
+    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW v6 -> sRGB camera JPEG
     if profile_id == "camera_match":
-        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v3.npy") if (cache_dir and file_hash) else None
+        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v5.npy") if (cache_dir and file_hash) else None
         if cache_path is not None and cache_path.exists():
             try:
                 cached = np.load(cache_path).astype(np.float32)
@@ -670,18 +1126,24 @@ def get_camera_profile_params(
                     params["lut256"] = lut256.tolist()
         return params
 
-    # 2. Adobe / Custom .dcp Profile
+    # 2. Adobe / Custom .dcp Profile (Full 3D HueSatMap + LookTable + ToneCurve baked into 17^3 LUT)
     if profile_id.startswith("dcp:"):
         dcp_path = Path(profile_id[4:])
         if dcp_path.exists():
-            meta = parse_dcp_metadata(dcp_path)
-            tc = meta.get("toneCurve")
-            if tc and len(tc) >= 2:
-                xs = np.array([p[0] for p in tc], dtype=np.float32)
-                ys = np.array([p[1] for p in tc], dtype=np.float32)
-                grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-                curve = np.clip(np.interp(grid, xs, ys), 0.0, 1.0).astype(np.float32)
-                params["lut256"] = np.stack([curve, curve, curve], axis=-1).tolist()
+            lut3d = bake_dcp_profile_lut17(str(dcp_path.resolve()))
+            if lut3d is not None:
+                params["lut3d"] = np.round(lut3d.reshape(-1), 4).tolist()
+                params["lut3dSize"] = int(lut3d.shape[0])
+        return params
+
+    # 2b. ICC / ICM Camera Profile (Capture One .icm / Custom .icc baked into 17^3 LUT)
+    if profile_id.startswith("icc:"):
+        icc_path = Path(profile_id[4:])
+        if icc_path.exists():
+            lut3d = bake_icc_profile_lut17(str(icc_path.resolve()))
+            if lut3d is not None:
+                params["lut3d"] = np.round(lut3d.reshape(-1), 4).tolist()
+                params["lut3dSize"] = int(lut3d.shape[0])
         return params
 
     # 3. Brand-Aware Camera Matching Profiles (Canon, Sony, Nikon, Fuji)
@@ -691,21 +1153,21 @@ def get_camera_profile_params(
         params["gamma"] = float(spec["gamma"])
         params["contrast"] = float(spec["contrast"])
         params["saturation"] = float(spec["saturation"])
+        params["sCurve"] = float(spec.get("sCurve", 0.0))
         return params
 
-    # 4. Built-in Adobe / Lumina / Capture One Studio Profiles
-    if profile_id == "capture_one_film":
-        # Phase 116: Capture One Film Standard — crisp deep blacks, punchy midtone S-curve, clean cerulean blues
-        params["matrix"] = [
-            [1.035, -0.020, -0.015],
-            [-0.010, 1.020, -0.010],
-            [-0.018, 0.004, 1.014],
-        ]
-        params["gamma"] = 1.03
-        params["sCurve"] = 0.068
-        params["contrast"] = 1.05
-        params["saturation"] = 1.10
-    elif profile_id in ("adobe_color", "standard"):
+    # 3b. Studio / Capture One & Pro Film Profiles
+    if profile_id in CREATIVE_PROFILES:
+        spec = CREATIVE_PROFILES[profile_id]
+        params["matrix"] = spec["matrix"]
+        params["gamma"] = float(spec["gamma"])
+        params["contrast"] = float(spec["contrast"])
+        params["saturation"] = float(spec["saturation"])
+        params["sCurve"] = float(spec.get("sCurve", 0.0))
+        return params
+
+    # 4. Built-in Adobe / Lumina Studio Profiles
+    if profile_id in ("adobe_color", "standard"):
         params["matrix"] = [
             [1.03, -0.015, -0.015],
             [-0.005, 1.01, -0.005],
@@ -760,6 +1222,7 @@ def apply_camera_profile(
     amount: float = 1.0,
     cache_dir: Path | None = None,
     file_hash: str | None = None,
+    camera_model: str | None = None,
 ) -> np.ndarray:
     """Apply unified Camera Profile parameters (100% identical math to WebGL2 Develop shader)."""
     if amount <= 1e-4:
@@ -771,6 +1234,7 @@ def apply_camera_profile(
         src_path=src_path,
         cache_dir=cache_dir,
         file_hash=file_hash,
+        camera_model=camera_model,
     )
     img = orig.copy()
 
@@ -806,12 +1270,19 @@ def apply_camera_profile(
         luma = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2])[..., None]
         img = np.clip(luma + (img - luma) * sat, 0.0, 1.0)
 
-    # 7. 256x3 Monotonic RGB Profile LUT (Camera Match / .dcp)
+    # 7. 256x3 Monotonic RGB Profile LUT (Camera Match)
     lut256_raw = params.get("lut256")
     if lut256_raw is not None:
         lut256 = np.asarray(lut256_raw, dtype=np.float32)
         grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
         for c in range(3):
             img[..., c] = np.interp(np.clip(img[..., c], 0.0, 1.0), grid, lut256[:, c]).astype(np.float32)
+
+    # 8. 17x17x17 3D Profile LUT (.dcp HueSatMap/LookTable/ToneCurve or .icc/.icm)
+    lut3d_raw = params.get("lut3d")
+    if lut3d_raw is not None:
+        n = int(params.get("lut3dSize", 17))
+        lut3d = np.asarray(lut3d_raw, dtype=np.float32).reshape(n, n, n, 3)
+        img = apply_3d_lut(img, lut3d, intensity=1.0)
 
     return np.clip(orig + (img - orig) * amount, 0.0, 1.0)

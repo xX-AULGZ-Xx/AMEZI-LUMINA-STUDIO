@@ -573,7 +573,7 @@ export const BackdropView: React.FC = () => {
   };
 
   return (
-    <div style={{ flex: 1, display: "flex", overflow: "hidden", background: "var(--bg-0)" }}>
+    <div className="workspace-backdrop" style={{ flex: 1, display: "flex", overflow: "hidden", background: "var(--bg-0)" }}>
       {/* LEFT PANEL: Overlays / Photo Lab Pending Queue / Catalog Strip */}
       <aside
         style={{

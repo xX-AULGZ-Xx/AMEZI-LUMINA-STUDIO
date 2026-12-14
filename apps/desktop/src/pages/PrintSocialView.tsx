@@ -17,7 +17,6 @@ import {
   ImagePlus,
   Layers,
   LayoutGrid,
-  Maximize2,
   Minimize2,
   Move,
   Palette,
@@ -611,13 +610,23 @@ export const PrintSocialView: React.FC = () => {
   const [paddingPct, setPaddingPct] = useState(initPrefs.paddingPct);
   const [carouselFormat, setCarouselFormat] = useState<"jpeg" | "png">(initPrefs.carouselFormat);
 
-  // Preview Navigation & Zoom
+  // Preview Navigation & Stage Zoom/Pan (Phase 121: Cursor-Anchored Zoom + Collage Gesture-Safe Pan)
   const [previewPage, setPreviewPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [previewSlide, setPreviewSlide] = useState(0); // 0 = full strip
   const [totalSlides, setTotalSlides] = useState(3);
   const [previewItemIdx, setPreviewItemIdx] = useState(0);
-  const [zoomActual, setZoomActual] = useState(false);
+  const [stageZoom, setStageZoom] = useState<"fit" | number>("fit");
+  const [stagePan, setStagePan] = useState({ x: 0, y: 0 });
+  const [isStagePanning, setIsStagePanning] = useState(false);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const stagePanRef = useRef<{ active: boolean; sx: number; sy: number; ox: number; oy: number }>({
+    active: false,
+    sx: 0,
+    sy: 0,
+    ox: 0,
+    oy: 0,
+  });
 
   // Saved Custom Print Presets
   const [userPresets, setUserPresets] = useState<PrintPresetConfig[]>(() => loadSavedPresets());
@@ -850,21 +859,78 @@ export const PrintSocialView: React.FC = () => {
     }
   }, []);
 
-  // Ctrl+C shortcut copies current Print & Social rendered image when not typing in an input
+  // Track Space key for Collage stage panning + Ctrl+0 / Ctrl+1 / Ctrl++ / Ctrl+- zoom shortcuts + Ctrl+C copy
   useEffect(() => {
+    const isTyping = () => {
+      const tag = (document.activeElement?.tagName || "").toLowerCase();
+      return tag === "input" || tag === "textarea" || tag === "select";
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyC" && !e.shiftKey && !e.altKey) {
-        const tag = (document.activeElement?.tagName || "").toLowerCase();
-        if (tag === "input" || tag === "textarea" || tag === "select") return;
-        const sel = window.getSelection()?.toString();
-        if (sel) return;
-        e.preventDefault();
-        void handleCopyPreviewImage();
+      if (e.code === "Space" && !e.repeat && !isTyping()) {
+        setSpaceHeld(true);
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !isTyping()) {
+        if (e.code === "KeyC" && !e.shiftKey) {
+          const sel = window.getSelection()?.toString();
+          if (sel) return;
+          e.preventDefault();
+          void handleCopyPreviewImage();
+          return;
+        }
+        if (e.key === "0") {
+          e.preventDefault();
+          setStageZoom("fit");
+          setStagePan({ x: 0, y: 0 });
+          return;
+        }
+        if (e.key === "1") {
+          e.preventDefault();
+          setStageZoom(1.0);
+          setStagePan({ x: 0, y: 0 });
+          return;
+        }
+        if (e.key === "=" || e.key === "+") {
+          e.preventDefault();
+          setStageZoom((prev) => {
+            const base = prev === "fit" ? fitScaleRef.current : prev;
+            return Math.max(0.25, Math.min(4.0, Number((base * 1.25).toFixed(3))));
+          });
+          return;
+        }
+        if (e.key === "-") {
+          e.preventDefault();
+          setStageZoom((prev) => {
+            const base = prev === "fit" ? fitScaleRef.current : prev;
+            const next = Number((base / 1.25).toFixed(3));
+            if (next <= fitScaleRef.current * 1.02) {
+              setStagePan({ x: 0, y: 0 });
+              return "fit";
+            }
+            return Math.max(0.25, next);
+          });
+          return;
+        }
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpaceHeld(false);
+    };
+    const onBlur = () => setSpaceHeld(false);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
   }, [handleCopyPreviewImage]);
+
+  // Reset Print stage zoom/pan when switching Print mode
+  useEffect(() => {
+    setStageZoom("fit");
+    setStagePan({ x: 0, y: 0 });
+  }, [printMode]);
 
   const handleResetAllDefaults = () => {
     const d = resetPrintSocialPrefs();
@@ -981,16 +1047,46 @@ export const PrintSocialView: React.FC = () => {
     return () => ro.disconnect();
   }, []);
 
+  const fitScale = useMemo(() => {
+    if (!previewNatSize.w || !previewNatSize.h || !stageSize.w || !stageSize.h) return 1;
+    return Math.min(stageSize.w / previewNatSize.w, stageSize.h / previewNatSize.h);
+  }, [previewNatSize, stageSize]);
+  const fitScaleRef = useRef(1);
+  fitScaleRef.current = fitScale;
+
   const fittedPreviewBox = useMemo(() => {
-    if (zoomActual || !previewNatSize.w || !previewNatSize.h || !stageSize.w || !stageSize.h) {
+    if (!previewNatSize.w || !previewNatSize.h || !stageSize.w || !stageSize.h) {
       return null;
     }
-    const scale = Math.min(stageSize.w / previewNatSize.w, stageSize.h / previewNatSize.h);
     return {
-      w: Math.max(1, Math.floor(previewNatSize.w * scale)),
-      h: Math.max(1, Math.floor(previewNatSize.h * scale)),
+      w: Math.max(1, Math.floor(previewNatSize.w * fitScale)),
+      h: Math.max(1, Math.floor(previewNatSize.h * fitScale)),
     };
-  }, [zoomActual, previewNatSize, stageSize]);
+  }, [previewNatSize, stageSize, fitScale]);
+
+  const effectiveStageScale = stageZoom === "fit" ? fitScale : stageZoom;
+  const stageRelScale = fitScale > 0 ? effectiveStageScale / fitScale : 1;
+  const isStageZoomed = stageZoom !== "fit" && Math.abs(stageRelScale - 1) > 0.02;
+
+  const zoomStageAtClientPoint = useCallback(
+    (targetScale: number, clientX?: number, clientY?: number) => {
+      const clamped = Math.max(0.25, Math.min(4.0, Number(targetScale.toFixed(3))));
+      const nextRel = fitScale > 0 ? clamped / fitScale : 1;
+      const prevRel = stageRelScale;
+      if (clientX !== undefined && clientY !== undefined && stageRef.current) {
+        const rect = stageRef.current.getBoundingClientRect();
+        const cx = clientX - (rect.left + rect.width / 2);
+        const cy = clientY - (rect.top + rect.height / 2);
+        const ratio = nextRel / Math.max(0.01, prevRel);
+        setStagePan((p) => ({
+          x: cx - (cx - p.x) * ratio,
+          y: cy - (cy - p.y) * ratio,
+        }));
+      }
+      setStageZoom(clamped);
+    },
+    [fitScale, stageRelScale]
+  );
 
   useEffect(() => {
     if (fittedPreviewBox) {
@@ -1357,7 +1453,7 @@ export const PrintSocialView: React.FC = () => {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
+    <div className="workspace-print" style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
       <div style={{ display: "flex", flex: 1, minHeight: 0, overflow: "hidden" }}>
         {/* Center WYSIWYG Stage */}
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, background: "#121316" }}>
@@ -1525,14 +1621,78 @@ export const PrintSocialView: React.FC = () => {
               >
                 All ({items.length})
               </button>
-              <button
-                className="btn"
-                style={{ fontSize: 11, padding: "4px 7px" }}
-                onClick={() => setZoomActual((z) => !z)}
-                title={zoomActual ? "Fit preview to stage" : "Inspect preview at 100%"}
-              >
-                {zoomActual ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <button
+                  className="btn"
+                  style={{ fontSize: 11, padding: "4px 6px" }}
+                  onClick={() => {
+                    const next = effectiveStageScale / 1.25;
+                    if (next <= fitScale * 1.02) {
+                      setStageZoom("fit");
+                      setStagePan({ x: 0, y: 0 });
+                    } else {
+                      setStageZoom(Math.max(0.25, Number(next.toFixed(3))));
+                    }
+                  }}
+                  title="Zoom Out (Ctrl+-)"
+                >
+                  −
+                </button>
+                <select
+                  className="zoom-select"
+                  style={{ fontSize: 10.5, padding: "3px 5px", height: 26 }}
+                  value={
+                    stageZoom === "fit"
+                      ? "fit"
+                      : [0.5, 1, 1.5, 2, 3].find((z) => Math.abs(stageZoom - z) < 0.03)
+                        ? String([0.5, 1, 1.5, 2, 3].find((z) => Math.abs(stageZoom - z) < 0.03))
+                        : "custom"
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "fit") {
+                      setStageZoom("fit");
+                      setStagePan({ x: 0, y: 0 });
+                    } else if (v !== "custom") {
+                      setStageZoom(Number(v));
+                      setStagePan({ x: 0, y: 0 });
+                    }
+                  }}
+                  title="Stage Zoom Level (Ctrl+0 = Fit, Ctrl+1 = 100%)"
+                >
+                  <option value="fit">Fit ({Math.round(fitScale * 100)}%)</option>
+                  <option value="0.5">50%</option>
+                  <option value="1">100%</option>
+                  <option value="1.5">150%</option>
+                  <option value="2">200%</option>
+                  <option value="3">300%</option>
+                  {stageZoom !== "fit" &&
+                    ![0.5, 1, 1.5, 2, 3].some((z) => Math.abs(stageZoom - z) < 0.03) && (
+                      <option value="custom">{Math.round(stageZoom * 100)}%</option>
+                    )}
+                </select>
+                <button
+                  className="btn"
+                  style={{ fontSize: 11, padding: "4px 6px" }}
+                  onClick={() => setStageZoom(Math.min(4.0, Number((effectiveStageScale * 1.25).toFixed(3))))}
+                  title="Zoom In (Ctrl++)"
+                >
+                  +
+                </button>
+                {isStageZoomed && (
+                  <button
+                    className="btn"
+                    style={{ fontSize: 10.5, padding: "4px 6px" }}
+                    onClick={() => {
+                      setStageZoom("fit");
+                      setStagePan({ x: 0, y: 0 });
+                    }}
+                    title="Reset Zoom to Fit (Ctrl+0)"
+                  >
+                    <Minimize2 size={11} />
+                  </button>
+                )}
+              </div>
               {activeRawIds.length > 0 && (
                 <button
                   className="btn"
@@ -1556,17 +1716,80 @@ export const PrintSocialView: React.FC = () => {
             </div>
           </div>
 
-          {/* Live Preview Canvas */}
+          {/* Live Preview Canvas (Phase 121: Cursor-Anchored Zoom + Collage Gesture-Safe Pan) */}
           <div
             ref={stageRef}
+            onWheel={(e) => {
+              if (!previewUrl) return;
+              // In Collage mode, normal Wheel zooms inside collage slots; Ctrl+Wheel zooms the entire Print stage!
+              if (printMode === "collage" && !e.ctrlKey && !e.metaKey) return;
+              e.preventDefault();
+              const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+              const nextScale = effectiveStageScale * factor;
+              if (nextScale <= fitScale * 1.02 && factor < 1) {
+                setStageZoom("fit");
+                setStagePan({ x: 0, y: 0 });
+              } else {
+                zoomStageAtClientPoint(nextScale, e.clientX, e.clientY);
+              }
+            }}
+            onDoubleClick={(e) => {
+              if (!previewUrl || printMode === "collage") return;
+              if (isStageZoomed) {
+                setStageZoom("fit");
+                setStagePan({ x: 0, y: 0 });
+              } else {
+                zoomStageAtClientPoint(1.0, e.clientX, e.clientY);
+              }
+            }}
+            onMouseDown={(e) => {
+              if (!previewUrl) return;
+              const isMiddle = e.button === 1;
+              const isLeft = e.button === 0;
+              if (!isMiddle && !isLeft) return;
+              // In Collage mode, pan stage with Space+Drag, Middle-Drag, or dragging outside the preview box
+              if (printMode === "collage" && isLeft && !spaceHeld && e.target !== e.currentTarget) {
+                return;
+              }
+              if (!isStageZoomed && !isMiddle && !spaceHeld) return;
+              e.preventDefault();
+              stagePanRef.current = {
+                active: true,
+                sx: e.clientX,
+                sy: e.clientY,
+                ox: stagePan.x,
+                oy: stagePan.y,
+              };
+              setIsStagePanning(true);
+              const onMove = (ev: MouseEvent) => {
+                if (!stagePanRef.current.active) return;
+                setStagePan({
+                  x: stagePanRef.current.ox + (ev.clientX - stagePanRef.current.sx),
+                  y: stagePanRef.current.oy + (ev.clientY - stagePanRef.current.sy),
+                });
+              };
+              const onUp = () => {
+                stagePanRef.current.active = false;
+                setIsStagePanning(false);
+                window.removeEventListener("mousemove", onMove);
+                window.removeEventListener("mouseup", onUp);
+              };
+              window.addEventListener("mousemove", onMove);
+              window.addEventListener("mouseup", onUp);
+            }}
             style={{
               flex: 1,
               position: "relative",
               display: "flex",
-              alignItems: zoomActual ? "flex-start" : "center",
-              justifyContent: zoomActual ? "flex-start" : "center",
+              alignItems: "center",
+              justifyContent: "center",
               padding: 24,
-              overflow: "auto",
+              overflow: "hidden",
+              cursor: isStagePanning
+                ? "grabbing"
+                : spaceHeld || (isStageZoomed && printMode !== "collage")
+                  ? "grab"
+                  : "default",
             }}
           >
             {items.length === 0 ? (
@@ -1584,10 +1807,16 @@ export const PrintSocialView: React.FC = () => {
                   display: "block",
                   width: fittedPreviewBox ? fittedPreviewBox.w : undefined,
                   height: fittedPreviewBox ? fittedPreviewBox.h : undefined,
-                  maxWidth: zoomActual ? "none" : "100%",
-                  maxHeight: zoomActual ? "none" : "100%",
+                  maxWidth: "100%",
+                  maxHeight: "100%",
                   flexShrink: 0,
                   lineHeight: 0,
+                  transform:
+                    Math.abs(stageRelScale - 1) > 0.002 || Math.abs(stagePan.x) > 0.5 || Math.abs(stagePan.y) > 0.5
+                      ? `translate(${stagePan.x}px, ${stagePan.y}px) scale(${stageRelScale})`
+                      : "none",
+                  transformOrigin: "center center",
+                  willChange: "transform",
                 }}
               >
                 <img
@@ -1610,8 +1839,8 @@ export const PrintSocialView: React.FC = () => {
                     display: "block",
                     width: fittedPreviewBox ? "100%" : "auto",
                     height: fittedPreviewBox ? "100%" : "auto",
-                    maxWidth: zoomActual ? "none" : "100%",
-                    maxHeight: zoomActual ? "none" : "100%",
+                    maxWidth: "100%",
+                    maxHeight: "100%",
                     borderRadius: 4,
                     boxShadow: "0 18px 50px rgba(0, 0, 0, 0.55)",
                     opacity: previewLoading && liveSlotIdx === null ? 0.78 : 1,
@@ -1622,7 +1851,7 @@ export const PrintSocialView: React.FC = () => {
 
                 {/* 60fps Real-Time Interactive Slot Overlay (Collage & Story Mode) */}
                 {printMode === "collage" &&
-                  !zoomActual &&
+                  !spaceHeld &&
                   collageLayout &&
                   previewRenderSize.w > 0 &&
                   previewRenderSize.h > 0 && (
@@ -1858,7 +2087,7 @@ export const PrintSocialView: React.FC = () => {
               <div style={{ color: "var(--text-2)", fontSize: 12.5 }}>Rendering WYSIWYG preview...</div>
             )}
 
-            {printMode === "collage" && previewUrl && !zoomActual && (
+            {printMode === "collage" && previewUrl && (
               <div
                 style={{
                   position: "absolute",

@@ -68,6 +68,8 @@ export interface CameraProfileParams {
   offset: number;
   scale: number;
   lut256: number[][] | null;
+  lut3d?: number[] | null;
+  lut3dSize?: number;
 }
 
 const VERT_SRC = `#version 300 es
@@ -92,7 +94,14 @@ uniform sampler2D u_beforeMatchLut;
 uniform sampler2D u_maskTex0;
 uniform sampler2D u_maskTex1;
 uniform sampler3D u_lut3d;
+uniform sampler3D u_profileLut3d;
+uniform sampler2D u_tileTex;
+uniform int u_tileMode;
+uniform vec4 u_tileViewRect;
+uniform vec4 u_tileSrcRect;
 uniform int u_hasLut3d;
+uniform int u_hasProfileLut3d;
+uniform float u_profileLut3dSize;
 uniform float u_lutIntensity;
 uniform float u_lutSize;
 uniform vec3 u_lutDomainMin;
@@ -119,6 +128,7 @@ uniform float u_profileSat;
 uniform float u_profileOffset;
 uniform float u_profileScale;
 uniform float u_profileAmount;
+uniform int u_baseCurveMode; // Phase 125: 0=film_standard, 1=film_high_contrast, 2=film_extra_shadow, 3=linear/off
 uniform mat3 u_wbMat; // Phase 68: Luminance-preserving Bradford LMS WB matrix
 uniform float u_exposure;
 uniform float u_contrast;
@@ -170,6 +180,8 @@ in vec2 v_uv;
 out vec4 outColor;
 
 const float HSL_CENTERS[8] = float[8](0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 285.0, 330.0);
+const float HSL_LEFT_SPANS[8] = float[8](30.0, 30.0, 30.0, 60.0, 60.0, 60.0, 45.0, 45.0);
+const float HSL_RIGHT_SPANS[8] = float[8](30.0, 30.0, 60.0, 60.0, 60.0, 45.0, 45.0, 30.0);
 
 vec3 rgb2hsv(vec3 c) {
   vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -226,14 +238,15 @@ vec3 filmicToSrgb(vec3 lin) {
   vec3 overC = max(linPos - vec3(knee), vec3(0.0));
   vec3 rgbChan = mix(linPos, vec3(knee) + span * (overC / (overC + vec3(span))), step(vec3(knee), linPos));
 
-  float yLin = max(dot(linPos, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-  float overY = max(yLin - knee, 0.0);
-  float yMapped = (yLin > knee) ? (knee + span * (overY / (overY + span))) : yLin;
-  vec3 rgbLuma = min(linPos * (yMapped / yLin), vec3(1.0));
+  // Phase 122c: Hue-Exact Max-Channel Filmic Shoulder + Soft Specular White Rolloff
+  // Prevents per-channel 1.0 clipping that shifts skin & warm/red highlights green-yellow when raising Exposure!
+  float maxCh = max(max(linPos.r, max(linPos.g, linPos.b)), 1e-6);
+  float overM = max(maxCh - knee, 0.0);
+  float mMapped = (maxCh > knee) ? (knee + span * (overM / (overM + span))) : maxCh;
+  vec3 rgbHueExact = linPos * (mMapped / maxCh);
 
-  float maxCh = max(linPos.r, max(linPos.g, linPos.b));
-  float wSpec = clamp(0.15 + 0.85 * smoothstep(1.25, 2.85, maxCh), 0.0, 1.0);
-  vec3 mapped = mix(rgbLuma, rgbChan, wSpec);
+  float wSpec = clamp(smoothstep(1.15, 3.20, maxCh), 0.0, 1.0);
+  vec3 mapped = mix(rgbHueExact, rgbChan, wSpec);
   return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
 }
 
@@ -310,9 +323,34 @@ vec2 transformGeoUv(vec2 uvIn) {
   return uv;
 }
 
+// Phase 123: Capture One / Lightroom Hybrid Filmic Exposure (Natural & Balanced)
+// +EV: Black-Toe Anchored (<1.5% linear stays deep, zero night haze) + Highlight Headroom Taper + Midtone Chroma Preserve
+// -EV: Full Highlight Recovery + Shadow-Toe Cushion + Deep-Shadow Chroma Guard
+vec3 applyHybridFilmicExposure(vec3 lin, float ev) {
+  if (abs(ev) < 0.0001) return lin;
+  float y0 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+  if (ev > 0.0) {
+    float toeKeep = smoothstep(0.0005, 0.018, y0);
+    float anchorAmt = 0.62 * min(ev / 2.0, 1.0);
+    float hiTaper = smoothstep(0.28, 1.10, y0) * 0.28 * min(ev / 2.5, 1.0);
+    float effEv = ev * mix(1.0 - anchorAmt, 1.0, toeKeep) * (1.0 - hiTaper);
+    vec3 outLin = lin * pow(2.0, effEv);
+    float y1 = max(dot(outLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float midW = smoothstep(0.03, 0.18, y1) * (1.0 - smoothstep(0.65, 1.25, y1));
+    float satGain = 1.0 + 0.07 * min(ev / 2.0, 1.0) * midW;
+    return max(vec3(y1) + (outLin - vec3(y1)) * satGain, vec3(0.0));
+  } else {
+    float shCushion = 1.0 - 0.30 * min(-ev / 2.5, 1.0) * (1.0 - smoothstep(0.002, 0.030, y0));
+    vec3 outLin = lin * pow(2.0, ev * shCushion);
+    float y1 = max(dot(outLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float shDesat = 0.06 * min(-ev / 2.5, 1.0) * (1.0 - smoothstep(0.002, 0.025, y1));
+    return max(mix(outLin, vec3(y1), shDesat), vec3(0.0));
+  }
+}
+
 // Phase 60: Fast 8-tap radial bilateral illumination sampler (~1.2% radius, sigmaRange=0.14)
 // Preserves crisp edges & local micro-contrast during Capture One Highlights/Shadows recovery.
-float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, mat3 wbMat, float expMult) {
+float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, mat3 wbMat, float ev) {
   float sumW = 1.0;
   float sumP = centerPLuma;
   const float inv2Sigma2 = 1.0 / (2.0 * 0.14 * 0.14);
@@ -331,7 +369,7 @@ float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, mat3 wbMat, float expM
     vec2 suv = clamp(uv + offsets[i], vec2(0.001), vec2(0.999));
     vec3 sOrig = texture(u_tex, suv).rgb;
     vec3 sLin = (u_isLinear == 1) ? max(sOrig, vec3(0.0)) : pow(clamp(sOrig, 0.0, 1.0), vec3(2.2));
-    sLin = max(wbMat * sLin, vec3(0.0)) * expMult;
+    sLin = applyHybridFilmicExposure(max(wbMat * sLin, vec3(0.0)), ev);
     float sY = max(dot(sLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
     float sP = sY / (sY + 0.5);
     float diff = sP - centerPLuma;
@@ -344,7 +382,9 @@ float sampleEdgeAwareBaseLuma(vec2 uv, float centerPLuma, mat3 wbMat, float expM
 }
 
 void main() {
-  vec2 geoUv = transformGeoUv(v_uv);
+  vec2 tileLocalUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec2 screenUv = (u_tileMode == 1) ? (u_tileViewRect.xy + tileLocalUv * u_tileViewRect.zw) : v_uv;
+  vec2 geoUv = transformGeoUv(screenUv);
 
   // Out-of-bounds area during interactive straighten shows clean dark backdrop
   if (geoUv.x < 0.0 || geoUv.x > 1.0 || geoUv.y < 0.0 || geoUv.y > 1.0) {
@@ -353,21 +393,32 @@ void main() {
   }
 
   // u_compare: 0 = After, 1 = Split Wipe (left = Before), 2 = Full-Screen Before
-  if (u_compare == 2 || (u_compare == 1 && v_uv.x < u_split)) {
+  if (u_compare == 2 || (u_compare == 1 && screenUv.x < u_split)) {
     outColor = vec4(sampleBeforeColor(geoUv), 1.0);
     return;
   }
 
-  vec3 orig = texture(u_tex, geoUv).rgb;
+  vec3 orig;
+  if (
+    u_tileMode == 1 &&
+    geoUv.x >= u_tileSrcRect.x &&
+    geoUv.x <= (u_tileSrcRect.x + u_tileSrcRect.z) &&
+    geoUv.y >= u_tileSrcRect.y &&
+    geoUv.y <= (u_tileSrcRect.y + u_tileSrcRect.w)
+  ) {
+    vec2 tileUv = (geoUv - u_tileSrcRect.xy) / max(u_tileSrcRect.zw, vec2(1e-5));
+    orig = texture(u_tileTex, clamp(tileUv, 0.0, 1.0)).rgb;
+  } else {
+    orig = texture(u_tex, geoUv).rgb;
+  }
 
   // 1-4. TRUE SCENE-REFERRED LINEAR BASIC CONTROLS (BEFORE display clipping or camera profile!)
   // When u_isLinear == 1, orig holds unclipped Linear RAW [0.0 .. 4.0+] so pulling
   // Exposure / Highlights recovers genuine sensor highlight detail instead of flat grey!
   vec3 lin = (u_isLinear == 1) ? max(orig, vec3(0.0)) : pow(clamp(orig, 0.0, 1.0), vec3(2.2));
 
-  // Phase 68: Luminance-Preserving Bradford LMS White Balance + Linear Exposure
-  float expMult = pow(2.0, u_exposure);
-  lin = max(u_wbMat * lin, vec3(0.0)) * expMult;
+  // Phase 68 + Phase 123: Luminance-Preserving Bradford LMS White Balance + Hybrid Filmic Exposure
+  lin = applyHybridFilmicExposure(max(u_wbMat * lin, vec3(0.0)), u_exposure);
 
   // Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
   if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001 || abs(u_whites) > 0.001 || abs(u_blacks) > 0.001) {
@@ -375,7 +426,7 @@ void main() {
     float pLuma = linLuma / (linLuma + 0.5);
     float pBase = pLuma;
     if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001) {
-      pBase = sampleEdgeAwareBaseLuma(geoUv, pLuma, u_wbMat, expMult);
+      pBase = sampleEdgeAwareBaseLuma(geoUv, pLuma, u_wbMat, u_exposure);
     }
     float pGuide = mix(pLuma, pBase, 0.72);
     float detail = pLuma - pBase;
@@ -464,7 +515,25 @@ void main() {
   // Filmic highlight shoulder + sRGB OETF
   vec3 col = filmicToSrgb(lin);
 
-  // Camera Profile applied AFTER linear highlight recovery (100% WYSIWYG match with Python Batch Export!)
+  // Phase 125: Capture One Base Curve (Film Standard / High Contrast / Extra Shadow / Linear)
+  if (u_isLinear == 1 && u_baseCurveMode != 3 && u_profileAmount > 0.0001) {
+    vec3 bc = clamp(col, 0.0, 1.0);
+    if (u_baseCurveMode == 1) {
+      bc = pow(bc, vec3(0.90));
+      bc = clamp(bc + 0.115 * sin(3.14159265 * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0);
+    } else if (u_baseCurveMode == 2) {
+      bc = pow(bc, vec3(0.84));
+      vec3 shW = smoothstep(0.01, 0.12, bc) * (1.0 - smoothstep(0.18, 0.52, bc));
+      bc = clamp(bc + 0.075 * shW, 0.0, 1.0);
+      bc = clamp(bc + 0.030 * sin(3.14159265 * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0);
+    } else {
+      bc = pow(bc, vec3(0.88));
+      bc = clamp(bc + 0.055 * sin(3.14159265 * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0);
+    }
+    col = bc;
+  }
+
+  // Camera Profile applied AFTER linear highlight recovery & Base Curve (100% WYSIWYG match with Python Batch Export!)
   if (u_profileAmount > 0.0001) {
     vec3 profCol = clamp(u_profileMat * col, 0.0, 1.0);
     if (abs(u_profileGamma - 1.0) > 0.0001) {
@@ -496,6 +565,13 @@ void main() {
         texture(u_profileLut, vec2(gx, 0.5)).g,
         texture(u_profileLut, vec2(bx, 0.5)).b
       );
+    }
+    if (u_hasProfileLut3d == 1) {
+      float pScale = (u_profileLut3dSize - 1.0) / max(u_profileLut3dSize, 2.0);
+      float pOff = 0.5 / max(u_profileLut3dSize, 2.0);
+      vec3 pCoord = clamp(profCol, 0.0, 1.0) * pScale + pOff;
+      // Backend lut3d is flattened in [r][g][b] order -> fastest axis x=b, y=g, z=r
+      profCol = texture(u_profileLut3d, pCoord.bgr).rgb;
     }
     col = clamp(col + (profCol - col) * u_profileAmount, 0.0, 1.0);
   }
@@ -573,35 +649,40 @@ void main() {
   col.g = texture(u_curveLut, vec2((clamp(col.g, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).g;
   col.b = texture(u_curveLut, vec2((clamp(col.b, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).b;
 
-  // 8. Phase 117: C2 Raised-Cosine Perceptual 8-Band HSL / Color Mixer (BT.709 Luma-Locked Hue/Sat)
-  // Eliminates blotchy hue seams across Aqua/Blue skies & Red/Orange/Yellow skin tones!
+  // 8. Phase 118: Partition-of-Unity Asymmetric Neighbor-to-Neighbor 8-Band HSL / Color Mixer
+  // Exact 1:1 parity with Python ColorToneStage (zero Red/Yellow bleed, true -100% desat, perceptual Lum)
   float origYHsl = dot(col, vec3(0.2126, 0.7152, 0.0722));
   vec3 hsv = rgb2hsv(clamp(col, 0.0, 1.0));
   float satGate = smoothstep(0.035, 0.16, hsv.y);
-  float hiGate = 1.0 - smoothstep(0.90, 0.995, hsv.z);
+  float hiGate = 1.0 - smoothstep(0.92, 0.996, hsv.z);
   float hslGate = satGate * hiGate;
 
   float hDeg = hsv.x * 360.0;
   float dhSum = 0.0;
-  float dsSum = 0.0;
-  float dlSum = 0.0;
+  float dsNorm = 0.0;
+  float dlNorm = 0.0;
   for (int i = 0; i < 8; i++) {
-    float dist = abs(mod(hDeg - HSL_CENTERS[i] + 180.0, 360.0) - 180.0);
-    float uNorm = clamp(dist / 52.0, 0.0, 1.0);
+    float dSigned = mod(hDeg - HSL_CENTERS[i] + 180.0, 360.0) - 180.0;
+    float span = (dSigned < 0.0) ? HSL_LEFT_SPANS[i] : HSL_RIGHT_SPANS[i];
+    float uNorm = clamp(abs(dSigned) / span, 0.0, 1.0);
     float w = 0.5 * (1.0 + cos(3.14159265 * uNorm)) * hslGate;
-    dhSum += w * (u_hslHue[i] / 100.0) * 30.0;
-    dsSum += w * (u_hslSat[i] / 100.0) * 0.65;
-    dlSum += w * (u_hslLum[i] / 100.0) * 0.35;
+    float hShiftSpan = min(38.0, ((u_hslHue[i] < 0.0) ? HSL_LEFT_SPANS[i] : HSL_RIGHT_SPANS[i]) * 0.72);
+    dhSum += w * (u_hslHue[i] / 100.0) * hShiftSpan;
+    dsNorm += w * (u_hslSat[i] / 100.0);
+    dlNorm += w * (u_hslLum[i] / 100.0);
   }
-  if (abs(dhSum) > 0.0001 || abs(dsSum) > 0.0001 || abs(dlSum) > 0.0001) {
+  if (abs(dhSum) > 0.0001 || abs(dsNorm) > 0.0001 || abs(dlNorm) > 0.0001) {
     hsv.x = fract((hDeg + dhSum) / 360.0);
-    hsv.y = clamp(hsv.y * (1.0 + dsSum), 0.0, 1.0);
-    hsv.z = clamp(hsv.z * (1.0 + dlSum), 0.0, 1.0);
+    float sNeg = hsv.y * clamp(1.0 + dsNorm, 0.0, 1.0);
+    float sPos = hsv.y + (1.0 - hsv.y) * clamp(dsNorm, 0.0, 1.0) * 0.75 * smoothstep(0.0, 0.22, hsv.y);
+    hsv.y = clamp((dsNorm < 0.0) ? sNeg : sPos, 0.0, 1.0);
     vec3 rgbHsl = clamp(hsv2rgb(hsv), 0.0, 1.0);
     float newYHsl = dot(rgbHsl, vec3(0.2126, 0.7152, 0.0722));
-    float targetY = clamp(origYHsl * (1.0 + dlSum * 0.85), 0.0, 1.0);
-    float lumaRatio = clamp(targetY / max(newYHsl, 1e-4), 0.65, 1.45);
-    col = clamp(rgbHsl * (0.45 + 0.55 * lumaRatio), 0.0, 1.0);
+    float lumMult = (dlNorm < 0.0) ? pow(2.0, dlNorm * 1.15) : (1.0 + dlNorm * 0.58);
+    float targetY = clamp(origYHsl * lumMult, 0.0, 1.0);
+    float lumaRatio = clamp(targetY / max(newYHsl, 1e-4), 0.35, 1.85);
+    float lockW = 0.55 + 0.35 * clamp(abs(dlNorm) * 2.0, 0.0, 1.0);
+    col = clamp(rgbHsl * ((1.0 - lockW) + lockW * lumaRatio), 0.0, 1.0);
   }
 
   // 8b. Point Color (Lightroom 2024+ Targeted 3D Hue/Sat/Lum Swatches + Visualize Range)
@@ -1487,7 +1568,32 @@ export class WebGLDevelopEngine {
   private maskTex0: WebGLTexture;
   private maskTex1: WebGLTexture;
   private lut3dTex: WebGLTexture;
+  private profileLut3dTex: WebGLTexture;
+  private tileTex: WebGLTexture;
+  private tileFbo: WebGLFramebuffer;
+  private tileFboTex: WebGLTexture;
+  private tileW = 0;
+  private tileH = 0;
+  private tileFboW = 0;
+  private tileFboH = 0;
+  private tileSrcRect: [number, number, number, number] = [0, 0, 1, 1];
+  private hasTile = false;
+  private tileImageData: ImageData | null = null;
+  // Phase 127: GPU Texture LRU Pool (max 64 chunks) for Lightroom-style 0ms pan-back & 60fps chunk compositing
+  private chunkPool: Map<
+    string,
+    {
+      tex: WebGLTexture;
+      width: number;
+      height: number;
+      srcRect: [number, number, number, number];
+      source: "disk" | "dht" | "local";
+    }
+  > = new Map();
+  private readonly maxChunkPoolSize = 64;
   private hasLut3d = false;
+  private hasProfileLut3d = false;
+  private profileLut3dSize = 17;
   private lut3dSize = 2;
   private lutDomainMin: [number, number, number] = [0, 0, 0];
   private lutDomainMax: [number, number, number] = [1, 1, 1];
@@ -1706,6 +1812,340 @@ export class WebGLDevelopEngine {
     ]);
     gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 2, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, idCube);
     this.lut3dTex = l3tex;
+
+    // Phase 119: Dedicated 3D Profile LUT texture (TEXTURE8) for .dcp / .icc / .icm profiles
+    const p3tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_3D, p3tex);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 2, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, idCube);
+    this.profileLut3dTex = p3tex;
+
+    // Phase 126: Dedicated 1:1 Native Viewport Tile texture (TEXTURE9) + offscreen FBO
+    const tTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    this.tileTex = tTex;
+
+    const tfTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tfTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const tfbo = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tfbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tfTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.tileFboTex = tfTex;
+    this.tileFbo = tfbo;
+  }
+
+  /** Phase 126: Upload a native 1:1 RGB16F ROI tile onto TEXTURE9 without touching the main 2048px canvas. */
+  uploadTileFloat16(
+    data: Uint16Array,
+    width: number,
+    height: number,
+    srcRect: [number, number, number, number]
+  ): void {
+    if (width <= 0 || height <= 0 || data.length !== width * height * 3) return;
+    const gl = this.gl;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, this.tileTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, width, height, 0, gl.RGB, gl.HALF_FLOAT, data);
+    gl.activeTexture(gl.TEXTURE0);
+    this.tileW = width;
+    this.tileH = height;
+    this.tileSrcRect = srcRect;
+    this.hasTile = true;
+  }
+
+  clearTile(): void {
+    this.hasTile = false;
+    this.tileW = 0;
+    this.tileH = 0;
+  }
+
+  /** Phase 126: Render the uploaded 1:1 native tile through the exact same Develop shader into a 2D overlay canvas. */
+  renderTileTo2DCanvas(
+    targetCanvas: HTMLCanvasElement,
+    viewRect: [number, number, number, number]
+  ): void {
+    if (!this.hasTile || this.tileW <= 0 || this.tileH <= 0) return;
+    const gl = this.gl;
+    const w = this.tileW;
+    const h = this.tileH;
+    if (this.tileFboW !== w || this.tileFboH !== h) {
+      // Bind tileFboTex on TEXTURE10 so we NEVER overwrite TEXTURE0..TEXTURE9 (prevents WebGL2 feedback loop!)
+      gl.activeTexture(gl.TEXTURE10);
+      gl.bindTexture(gl.TEXTURE_2D, this.tileFboTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.tileFboW = w;
+      this.tileFboH = h;
+    }
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+    // Explicitly bind all texture units so tile pass is 100% self-contained even after optical FBO passes
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.hasAiTexture ? this.texture : this.origTexture);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.profileTex);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.origTexture);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.beforeMatchTex);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex0);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex1);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_3D, this.lut3dTex);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_3D, this.profileLut3dTex);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, this.tileTex);
+
+    const u = (name: string) => gl.getUniformLocation(this.program, name);
+    gl.uniform1i(u("u_tileTex"), 9);
+    gl.uniform1i(u("u_tileMode"), 1);
+    gl.uniform4f(u("u_tileViewRect"), viewRect[0], viewRect[1], viewRect[2], viewRect[3]);
+    gl.uniform4f(u("u_tileSrcRect"), this.tileSrcRect[0], this.tileSrcRect[1], this.tileSrcRect[2], this.tileSrcRect[3]);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileFbo);
+    gl.viewport(0, 0, w, h);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    if (!this.tileImageData || this.tileImageData.width !== w || this.tileImageData.height !== h) {
+      this.tileImageData = new ImageData(w, h);
+    }
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.tileImageData.data);
+
+    // Restore normal main canvas state
+    gl.uniform1i(u("u_tileMode"), 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+    gl.activeTexture(gl.TEXTURE0);
+
+    if (targetCanvas.width !== w || targetCanvas.height !== h) {
+      targetCanvas.width = w;
+      targetCanvas.height = h;
+    }
+    const ctx2d = targetCanvas.getContext("2d");
+    if (ctx2d) {
+      ctx2d.putImageData(this.tileImageData, 0, 0);
+    }
+  }
+
+  /** Phase 127: Check whether a chunk key is already resident in the GPU Texture LRU Pool (0ms hit). */
+  hasChunk(key: string): boolean {
+    const entry = this.chunkPool.get(key);
+    if (!entry) return false;
+    // Refresh LRU recency
+    this.chunkPool.delete(key);
+    this.chunkPool.set(key, entry);
+    return true;
+  }
+
+  getChunkSource(key: string): "disk" | "dht" | "local" | null {
+    return this.chunkPool.get(key)?.source ?? null;
+  }
+
+  /** Phase 127: Upload a 512px/768px RGB16F chunk into the GPU Texture LRU Pool (max 64 textures). */
+  uploadChunkFloat16(
+    key: string,
+    data: Uint16Array,
+    width: number,
+    height: number,
+    srcRect: [number, number, number, number],
+    source: "disk" | "dht" | "local" = "local"
+  ): void {
+    if (width <= 0 || height <= 0 || data.length !== width * height * 3) return;
+    const gl = this.gl;
+    let entry = this.chunkPool.get(key);
+    if (entry) {
+      this.chunkPool.delete(key);
+    } else {
+      const tex = gl.createTexture();
+      if (!tex) return;
+      entry = { tex, width, height, srcRect, source };
+    }
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, entry.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, width, height, 0, gl.RGB, gl.HALF_FLOAT, data);
+    gl.activeTexture(gl.TEXTURE0);
+
+    entry.width = width;
+    entry.height = height;
+    entry.srcRect = srcRect;
+    entry.source = source;
+    this.chunkPool.set(key, entry);
+
+    while (this.chunkPool.size > this.maxChunkPoolSize) {
+      const oldestKey = this.chunkPool.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.chunkPool.get(oldestKey);
+      if (oldest) gl.deleteTexture(oldest.tex);
+      this.chunkPool.delete(oldestKey);
+    }
+  }
+
+  /** Phase 127: Release all cached GPU chunk textures (called when switching photos or force RAW re-decode). */
+  clearChunks(): void {
+    const gl = this.gl;
+    for (const entry of this.chunkPool.values()) {
+      gl.deleteTexture(entry.tex);
+    }
+    this.chunkPool.clear();
+  }
+
+  /**
+   * Phase 127: Composite all currently-resident visible chunks into targetCanvas in a single GPU pass.
+   * Missing chunks stay transparent so the sharp 2048px base canvas shows seamlessly underneath (zero flicker!).
+   */
+  renderChunksTo2DCanvas(
+    targetCanvas: HTMLCanvasElement,
+    viewRect: [number, number, number, number],
+    outW: number,
+    outH: number,
+    visibleChunks: Array<{ key: string; screenRect: [number, number, number, number] }>
+  ): number {
+    const w = Math.max(2, Math.round(outW));
+    const h = Math.max(2, Math.round(outH));
+    const ready: Array<{
+      tex: WebGLTexture;
+      srcRect: [number, number, number, number];
+      screenRect: [number, number, number, number];
+    }> = [];
+    for (const item of visibleChunks) {
+      const entry = this.chunkPool.get(item.key);
+      if (entry) {
+        ready.push({ tex: entry.tex, srcRect: entry.srcRect, screenRect: item.screenRect });
+      }
+    }
+    if (ready.length === 0) return 0;
+
+    const gl = this.gl;
+    if (this.tileFboW !== w || this.tileFboH !== h) {
+      gl.activeTexture(gl.TEXTURE10);
+      gl.bindTexture(gl.TEXTURE_2D, this.tileFboTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.tileFboW = w;
+      this.tileFboH = h;
+    }
+
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.hasAiTexture ? this.texture : this.origTexture);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.profileTex);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.origTexture);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.beforeMatchTex);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex0);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, this.maskTex1);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_3D, this.lut3dTex);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_3D, this.profileLut3dTex);
+
+    const u = (name: string) => gl.getUniformLocation(this.program, name);
+    gl.uniform1i(u("u_tileTex"), 9);
+    gl.uniform1i(u("u_tileMode"), 1);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileFbo);
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    const [vx, vy, vw, vh] = viewRect;
+    const vx1 = vx + vw;
+    const vy1 = vy + vh;
+
+    let drawn = 0;
+    for (const chunk of ready) {
+      const [sx, sy, sw, sh] = chunk.screenRect;
+      const ix0 = Math.max(vx, sx);
+      const iy0 = Math.max(vy, sy);
+      const ix1 = Math.min(vx1, sx + sw);
+      const iy1 = Math.min(vy1, sy + sh);
+      if (ix1 - ix0 <= 1e-5 || iy1 - iy0 <= 1e-5) continue;
+
+      const px0 = Math.max(0, Math.floor(((ix0 - vx) / vw) * w));
+      const py0 = Math.max(0, Math.floor(((iy0 - vy) / vh) * h));
+      const px1 = Math.min(w, Math.ceil(((ix1 - vx) / vw) * w));
+      const py1 = Math.min(h, Math.ceil(((iy1 - vy) / vh) * h));
+      const pw = px1 - px0;
+      const ph = py1 - py0;
+      if (pw <= 0 || ph <= 0) continue;
+
+      // Align sub-rect uniforms to the exact integer pixel boundaries of gl.viewport so chunks seam with 0px gap!
+      const ux0 = vx + (px0 / w) * vw;
+      const uy0 = vy + (py0 / h) * vh;
+      const uw = (pw / w) * vw;
+      const uh = (ph / h) * vh;
+
+      gl.activeTexture(gl.TEXTURE9);
+      gl.bindTexture(gl.TEXTURE_2D, chunk.tex);
+      gl.uniform4f(u("u_tileViewRect"), ux0, uy0, uw, uh);
+      gl.uniform4f(
+        u("u_tileSrcRect"),
+        chunk.srcRect[0],
+        chunk.srcRect[1],
+        chunk.srcRect[2],
+        chunk.srcRect[3]
+      );
+      gl.viewport(px0, py0, pw, ph);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      drawn += 1;
+    }
+
+    if (drawn > 0) {
+      if (!this.tileImageData || this.tileImageData.width !== w || this.tileImageData.height !== h) {
+        this.tileImageData = new ImageData(w, h);
+      }
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, this.tileImageData.data);
+    }
+
+    gl.uniform1i(u("u_tileMode"), 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+    gl.activeTexture(gl.TEXTURE0);
+
+    if (drawn > 0) {
+      if (targetCanvas.width !== w || targetCanvas.height !== h) {
+        targetCanvas.width = w;
+        targetCanvas.height = h;
+      }
+      const ctx2d = targetCanvas.getContext("2d");
+      if (ctx2d && this.tileImageData) {
+        ctx2d.putImageData(this.tileImageData, 0, 0);
+      }
+    }
+    return drawn;
   }
 
   uploadLut3D(
@@ -1722,6 +2162,10 @@ export class WebGLDevelopEngine {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.activeTexture(gl.TEXTURE7);
     gl.bindTexture(gl.TEXTURE_3D, this.lut3dTex);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_3D, this.profileLut3dTex);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, this.tileTex);
     gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, size, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
     this.lut3dSize = size;
     this.lutDomainMin = domainMin;
@@ -1819,6 +2263,7 @@ export class WebGLDevelopEngine {
       this.profileOffset = 0.0;
       this.profileScale = 1.0;
       this.hasProfileLut = false;
+      this.hasProfileLut3d = false;
       return;
     }
     const m = params.matrix;
@@ -1850,6 +2295,29 @@ export class WebGLDevelopEngine {
       this.hasProfileLut = true;
     } else {
       this.hasProfileLut = false;
+    }
+
+    // Phase 119: Upload baked 17x17x17 3D Profile LUT (.dcp HueSatMap/LookTable/ToneCurve or .icc/.icm)
+    const n3 = params.lut3dSize ?? 17;
+    if (params.lut3d && params.lut3d.length === n3 * n3 * n3 * 3) {
+      const count = n3 * n3 * n3;
+      const rgba = new Uint8Array(count * 4);
+      const src = params.lut3d;
+      for (let i = 0; i < count; i++) {
+        rgba[i * 4 + 0] = Math.round(Math.max(0, Math.min(1, src[i * 3 + 0])) * 255);
+        rgba[i * 4 + 1] = Math.round(Math.max(0, Math.min(1, src[i * 3 + 1])) * 255);
+        rgba[i * 4 + 2] = Math.round(Math.max(0, Math.min(1, src[i * 3 + 2])) * 255);
+        rgba[i * 4 + 3] = 255;
+      }
+      const gl = this.gl;
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_3D, this.profileLut3dTex);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, n3, n3, n3, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      this.profileLut3dSize = n3;
+      this.hasProfileLut3d = true;
+    } else {
+      this.hasProfileLut3d = false;
     }
   }
 
@@ -2169,6 +2637,10 @@ export class WebGLDevelopEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.maskTex1);
     gl.activeTexture(gl.TEXTURE7);
     gl.bindTexture(gl.TEXTURE_3D, this.lut3dTex);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_3D, this.profileLut3dTex);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, this.tileTex);
 
     const u = (name: string) => gl.getUniformLocation(this.program, name);
     const b = recipe.basic;
@@ -2235,6 +2707,13 @@ export class WebGLDevelopEngine {
     gl.uniform1i(u("u_maskTex0"), 5);
     gl.uniform1i(u("u_maskTex1"), 6);
     gl.uniform1i(u("u_lut3d"), 7);
+    gl.uniform1i(u("u_profileLut3d"), 8);
+    gl.uniform1i(u("u_tileTex"), 9);
+    gl.uniform1i(u("u_tileMode"), 0);
+    gl.uniform4f(u("u_tileViewRect"), 0, 0, 1, 1);
+    gl.uniform4f(u("u_tileSrcRect"), 0, 0, 1, 1);
+    gl.uniform1i(u("u_hasProfileLut3d"), this.hasProfileLut3d ? 1 : 0);
+    gl.uniform1f(u("u_profileLut3dSize"), this.profileLut3dSize);
     const lutActive = this.hasLut3d && Boolean(recipe.lut?.path) && (recipe.lut?.intensity ?? 0) > 1e-4;
     gl.uniform1i(u("u_hasLut3d"), lutActive ? 1 : 0);
     gl.uniform1f(u("u_lutIntensity"), recipe.lut?.intensity ?? 1.0);
@@ -2265,6 +2744,17 @@ export class WebGLDevelopEngine {
     gl.uniform1f(u("u_profileOffset"), this.profileOffset);
     gl.uniform1f(u("u_profileScale"), this.profileScale);
     gl.uniform1f(u("u_profileAmount"), recipe.raw?.profileAmount ?? 1.0);
+    const rawProf = recipe.raw?.profile ?? "pro_standard";
+    const bcStr = recipe.raw?.baseCurve ?? "film_standard";
+    const bcMode =
+      rawProf === "camera_match" || bcStr === "linear"
+        ? 3
+        : bcStr === "film_high_contrast"
+          ? 1
+          : bcStr === "film_extra_shadow"
+            ? 2
+            : 0;
+    gl.uniform1i(u("u_baseCurveMode"), bcMode);
     const cal = recipe.calibration;
     const hasCalPrimaries = Boolean(
       cal &&
@@ -2617,6 +3107,7 @@ export class WebGLDevelopEngine {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.bindVertexArray(null);
       gl.useProgram(null);
+      this.clearChunks();
       for (const tex of [
         this.texture,
         this.origTexture,
@@ -2626,6 +3117,9 @@ export class WebGLDevelopEngine {
         this.maskTex0,
         this.maskTex1,
         this.lut3dTex,
+        this.profileLut3dTex,
+        this.tileTex,
+        this.tileFboTex,
         this.fboMainTex,
         this.fboBloomATex,
         this.fboBloomBTex,
@@ -2633,7 +3127,7 @@ export class WebGLDevelopEngine {
       ]) {
         if (tex) gl.deleteTexture(tex);
       }
-      for (const fbo of [this.fboMain, this.fboBloomA, this.fboBloomB, this.fboHalA]) {
+      for (const fbo of [this.fboMain, this.fboBloomA, this.fboBloomB, this.fboHalA, this.tileFbo]) {
         if (fbo) gl.deleteFramebuffer(fbo);
       }
       if (this.vao) gl.deleteVertexArray(this.vao);

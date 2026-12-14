@@ -1,10 +1,26 @@
-# AMEZI Lumina Studio (`v2.8.9`) & Mobile (`v1.8.5`)
+# AMEZI Lumina Studio (`v2.9.0`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.8.9` · Mobile `v1.8.5`)
+## Key Highlights (Desktop `v2.9.0` · Mobile `v1.8.6`)
+
+### Lightroom-Style Adaptive Chunked 1:1 Engine, Capture One RAW Engine v6, Pro Color Profiles, Tone Curve Studio & Hybrid Filmic Exposure (`v2.9.0` · `mobile-v1.8.6`)
+- **Lightroom-Style Adaptive Chunked 1:1 Sharpness (`512px / 768px` Grid + Local Bayer Demosaic + Persistent Disk Cache):**
+  - Splits full-resolution 1:1 zoom into an adaptive fixed tile grid (`512×512 px` for `≤24.5MP` cameras, `768×768 px` for `>24.5MP`), loading **Center-First** with 4-way concurrency into a **64-chunk GPU Texture LRU Pool** (`0ms` instant pan-back, `60fps` live slider grading while zoomed in, zero canvas-resize flicker).
+  - **Hybrid 2-Stage Backend Demosaic:** Serves instant **Local Bayer Chunk Demosaic** (`~25–45ms/chunk`, zero wait for full-sensor decode) while silently warming full **LibRaw `DHT`** in the background and automatically upgrading visible chunks (`Local → DHT`) with zero seam, plus **Persistent Disk Chunk Cache (`chunks_v6/*.f16`)** integrated with Settings Cache Stats & LRU Auto-Prune (`~2ms` instant reopen).
+- **Capture One-Grade Sensor-Deterministic RAW Engine v6 & Base Characteristics:**
+  - Removed per-shot embedded-JPEG auto-gain wobble for 100% deterministic Manual-exposure consistency across sequences, upgraded 1:1/Export demosaic priority to **`DHT → DCB+Enhance → AHD`** (8× faster than `DCB+Enhance` with identical sharpness), and added **Brand-Calibrated `Pro Standard` 3×3 Matrices** (Canon, Sony, Nikon, Fujifilm, Generic) + independent **Base Curve** selector (`Film Standard`, `Film High Contrast`, `Film Extra Shadow`, `Linear`) with `Cache-Control: no-store` parity.
+- **Hybrid Filmic Exposure & Hue-Exact Filmic Shoulder (`Desktop + Python Export + Mobile v1.8.6`):**
+  - Added **Black-Toe Anchor (`<1.5%` linear)**, **Highlight Headroom Taper**, **Perceptual Midtone Chroma Preservation**, **`-EV` Shadow-Toe Cushion**, and **Hue-Exact Max-Channel `filmicToSrgb`** — eliminating red/orange clipping into yellow-green and preserving rich skin & night-lantern hues across wide `±EV` pushes.
+  - **Luma-Anchored Camera Match (`_cam_curve256_v5.npy`)**: Prevents night red-lantern scenes from introducing green casts on skin or white clothing.
+- **Pro Tone Curve Studio:** Live **64-bin SVG Histogram Backdrop**, **Targeted Adjustment Tool (TAT)** directly on canvas (hover & vertical drag), **4-Zone Parametric Sliders** (`Highlights / Lights / Darks / Shadows`), `Alt+Drag` fine control, Arrow-key `1/255` nudge, editable `In/Out (0–255)`, and 8 Quick Presets.
+- **Pro Color Profile Engine v2 (`.dcp` / `.icc` / `.icm`) & Profile Browser:** Real Adobe `.dcp` TIFF/DNG parser + LittleCMS `.icc/.icm` 17³ 3D LUT baking on dedicated WebGL2 `TEXTURE8` (`u_profileLut3d`), Lightroom-style **Profile Browser Modal** with 60fps Hover-to-Preview, Favorites, and per-camera Default Profiles.
+- **Pro HSL Color Mixer & RAW Re-decode Speed/RAM Overhaul:**
+  - Enhanced 8-band HSL mixer with perceptual luma stability, plus Smart 2-Tier `half_size` preview decode (`≤2400px`), linear uint16 downsampling before float32 gamut compression, 256-row chunked gamut compression, single-pass `redecode-raw`, and adaptive Import Queue memory management.
+- **Pro Survey, Reference View, Print Stage Zoom & Balanced Studio Vibrant UI:**
+  - **Survey Mode** now displays **all selected photos** (dynamic 1–5 cols, synced zoom/pan, EXIF strip, `Keep Only Picked`, full keyboard culling); **Reference View** gains slim non-overlapping header, `Swap`, `Copy Recipe`, drag-and-drop, and independent Ref zoom/pan; **Print & Social Studio** adds cursor-anchored Stage Zoom/Pan (`Fit / 50%..300%`, `Ctrl+0/1/+/-`, `Space+Drag`); and **Semantic UI Accents** bring balanced color hierarchy across Workspace Tabs, Tool Strips, Collapsible Panels, and Gradient Sliders.
 
 ### Pro Color Gradation Engine — 1-LSB Dithering, Linear Lift/Gamma/Gain & C² Perceptual HSL (`v2.8.9` · `mobile-v1.8.5`)
 - **1-LSB TPDF / IGN Dithering (Zero 8-bit Sky/Backdrop Banding):** Added endpoint-gated 1-LSB **Triangular PDF (TPDF)** dithering on 8-bit Python exports (`JPEG / PNG / WebP / TIFF8`, leaving `TIFF16` pure 16-bit) and **Interleaved Gradient Noise (IGN) TPDF** dithering in both Desktop & Mobile WebGL2 shaders — eliminating visible 8-bit gradient banding on blue skies and smooth studio backdrops while keeping pure black (`0`) and pure white (`255`) bit-exact.

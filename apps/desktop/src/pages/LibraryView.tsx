@@ -159,6 +159,59 @@ export const LibraryView: React.FC = () => {
   const infoOverlayMode = useLayoutStore((s) => s.infoOverlayMode);
   const cycleInfoOverlay = useLayoutStore((s) => s.cycleInfoOverlay);
   const [viewMode, setViewMode] = useState<"grid" | "loupe" | "survey">("grid");
+  const [surveyZoom, setSurveyZoom] = useState(1.0);
+  const [surveyPan, setSurveyPan] = useState({ x: 0, y: 0 });
+  const [surveyDragging, setSurveyDragging] = useState(false);
+  const surveyDragRef = useRef<{ active: boolean; sx: number; sy: number; ox: number; oy: number; w: number; h: number }>({
+    active: false,
+    sx: 0,
+    sy: 0,
+    ox: 0,
+    oy: 0,
+    w: 400,
+    h: 300,
+  });
+  const surveyItems = useMemo(() => {
+    const picked = items.filter((it) => selectedIds.includes(it.id));
+    if (picked.length > 0) return picked;
+    if (activeId) {
+      const act = items.find((it) => it.id === activeId);
+      if (act) return [act];
+    }
+    return items.length > 0 ? [items[0]] : [];
+  }, [items, selectedIds, activeId]);
+  const surveyCols =
+    surveyItems.length <= 1
+      ? 1
+      : surveyItems.length <= 4
+        ? 2
+        : surveyItems.length <= 9
+          ? 3
+          : surveyItems.length <= 16
+            ? 4
+            : 5;
+
+  // Reset Survey zoom/pan when leaving Survey mode
+  useEffect(() => {
+    if (viewMode !== "survey") {
+      setSurveyZoom(1.0);
+      setSurveyPan({ x: 0, y: 0 });
+    }
+  }, [viewMode]);
+
+  const setSurveyZoomClamped = (nextZoom: number) => {
+    const clamped = Math.max(1.0, Math.min(4.0, Number(nextZoom.toFixed(2))));
+    setSurveyZoom(clamped);
+    if (clamped <= 1.01) {
+      setSurveyPan({ x: 0, y: 0 });
+    } else {
+      const maxOff = (clamped - 1) / (2 * clamped);
+      setSurveyPan((p) => ({
+        x: Math.max(-maxOff, Math.min(maxOff, p.x)),
+        y: Math.max(-maxOff, Math.min(maxOff, p.y)),
+      }));
+    }
+  };
   const gridScrollRef = useRef<HTMLDivElement | null>(null);
   const marqueeJustDraggedRef = useRef(false);
   const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -402,6 +455,18 @@ export const LibraryView: React.FC = () => {
             return;
           }
         }
+        if (viewMode === "survey") {
+          if (key === "0") {
+            e.preventDefault();
+            setSurveyZoomClamped(1.0);
+            return;
+          }
+          if (key === "1") {
+            e.preventDefault();
+            setSurveyZoomClamped(2.0);
+            return;
+          }
+        }
         return;
       }
 
@@ -447,6 +512,33 @@ export const LibraryView: React.FC = () => {
           return;
         }
       }
+      if (viewMode === "survey") {
+        if (key === "z") {
+          e.preventDefault();
+          setSurveyZoomClamped(surveyZoom > 1.05 ? 1.0 : 2.0);
+          return;
+        }
+        if (key === "=" || key === "+") {
+          e.preventDefault();
+          setSurveyZoomClamped(surveyZoom * 1.25);
+          return;
+        }
+        if (key === "-") {
+          e.preventDefault();
+          setSurveyZoomClamped(surveyZoom / 1.25);
+          return;
+        }
+        if ((key === "arrowright" || key === "arrowleft" || key === "arrowdown" || key === "arrowup") && surveyItems.length > 0) {
+          e.preventDefault();
+          const curIdx = surveyItems.findIndex((it) => it.id === activeId);
+          const cols = surveyCols;
+          const delta =
+            key === "arrowright" ? 1 : key === "arrowleft" ? -1 : key === "arrowdown" ? cols : -cols;
+          const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + surveyItems.length) % surveyItems.length;
+          setActiveId(surveyItems[nextIdx].id);
+          return;
+        }
+      }
       if (key === "arrowright" && items.length > 0) {
         e.preventDefault();
         stepSelection(1, e.shiftKey);
@@ -458,7 +550,16 @@ export const LibraryView: React.FC = () => {
         return;
       }
 
-      const targetIds = selectedIds.length > 0 ? selectedIds : activeId ? [activeId] : [];
+      const targetIds =
+        viewMode === "survey"
+          ? activeId
+            ? [activeId]
+            : []
+          : selectedIds.length > 0
+            ? selectedIds
+            : activeId
+              ? [activeId]
+              : [];
       if (targetIds.length === 0) return;
       if (key >= "0" && key <= "5" && !e.shiftKey) {
         void batchUpdateCulling(targetIds, { rating: Number(key) });
@@ -500,6 +601,8 @@ export const LibraryView: React.FC = () => {
     zoomPan.resetToFit,
     zoomPan.zoomIn,
     zoomPan.zoomOut,
+    surveyZoom,
+    surveyItems,
   ]);
 
   const handleDrop = (e: React.DragEvent) => {
@@ -1466,155 +1569,388 @@ export const LibraryView: React.FC = () => {
             )}
           </div>
         ) : viewMode === "survey" ? (
-          /* Survey Mode (N Key): Side-by-side 2-6 photo comparison & instant culling */
+          /* Phase 121 Pro Survey Mode (N Key): Exact selected photos, Synced Zoom/Pan, EXIF & Full Culling */
           (() => {
-            const picked = items.filter((it) => selectedIds.includes(it.id));
-            let surveyItems = picked.slice(0, 6);
-            if (surveyItems.length < 2 && items.length > 0) {
-              const start = Math.max(0, activeIndex);
-              surveyItems = items.slice(start, start + 4);
-            }
-            const cols = surveyItems.length <= 2 ? 2 : surveyItems.length <= 4 ? 2 : 3;
+            const cols = surveyCols;
+            const pickedInSurvey = surveyItems.filter((it) => it.pickFlag === "pick");
+            const colorDots: { key: string; hex: string }[] = [
+              { key: "red", hex: "#ef4444" },
+              { key: "yellow", hex: "#eab308" },
+              { key: "green", hex: "#22c55e" },
+              { key: "blue", hex: "#3b82f6" },
+              { key: "purple", hex: "#a855f7" },
+            ];
             return (
-              <div
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  padding: 12,
-                  display: "grid",
-                  gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-                  gap: 10,
-                  overflow: "auto",
-                  background: "#121212",
-                }}
-              >
-                {surveyItems.map((it) => {
-                  const isAct = it.id === activeId;
-                  return (
-                    <div
-                      key={it.id}
-                      onClick={() => setActiveId(it.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (!selectedIds.includes(it.id)) {
-                          setActiveId(it.id);
-                        }
-                        setCtxMenu({ x: e.clientX, y: e.clientY, item: it });
-                      }}
-                      onDoubleClick={() => {
-                        setActiveId(it.id);
-                        setMode("develop");
-                      }}
-                      style={{
-                        position: "relative",
-                        display: "flex",
-                        flexDirection: "column",
-                        background: "#1a1a1a",
-                        borderRadius: 6,
-                        overflow: "hidden",
-                        border: isAct ? "2px solid var(--accent)" : "1px solid var(--border)",
-                        opacity: it.pickFlag === "reject" ? 0.45 : 1,
-                        cursor: "pointer",
-                      }}
+              <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", background: "#121212" }}>
+                {/* Pro Survey Synced Zoom & Culling Toolbar */}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--border)",
+                    background: "var(--bg-1)",
+                    flexShrink: 0,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 11.5 }}>
+                    <strong style={{ color: "var(--sem-library, var(--accent))" }}>
+                      Survey ({surveyItems.length} selected)
+                    </strong>
+                    <span style={{ color: "var(--text-2)", fontSize: 10.5 }}>
+                      Wheel / Drag to Synced Zoom &amp; Pan · Arrows to focus · P/X/1-5 to cull
+                    </span>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <button
+                      className="btn"
+                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      onClick={() => setSurveyZoomClamped(surveyZoom / 1.25)}
+                      disabled={surveyZoom <= 1.01}
+                      title="Zoom Out (-)"
                     >
-                      <div
-                        style={{
-                          flex: 1,
-                          minHeight: 180,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          padding: 8,
-                          background: "#111",
-                          position: "relative",
-                        }}
+                      −
+                    </button>
+                    {([1.0, 1.5, 2.0, 3.0] as const).map((z) => {
+                      const isCur = Math.abs(surveyZoom - z) < 0.06;
+                      return (
+                        <button
+                          key={z}
+                          className={`btn ${isCur ? "btn-primary" : ""}`}
+                          style={{ padding: "2px 7px", fontSize: 10.5 }}
+                          onClick={() => setSurveyZoomClamped(z)}
+                        >
+                          {z === 1.0 ? "Fit" : `${Math.round(z * 100)}%`}
+                        </button>
+                      );
+                    })}
+                    <button
+                      className="btn"
+                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      onClick={() => setSurveyZoomClamped(surveyZoom * 1.25)}
+                      disabled={surveyZoom >= 3.99}
+                      title="Zoom In (+)"
+                    >
+                      +
+                    </button>
+                    {(Math.abs(surveyPan.x) > 0.001 || Math.abs(surveyPan.y) > 0.001) && (
+                      <button
+                        className="btn"
+                        style={{ padding: "2px 7px", fontSize: 10.5 }}
+                        onClick={() => setSurveyPan({ x: 0, y: 0 })}
+                        title="Center synced pan"
                       >
-                        <img
-                          src={
-                            getRecipeEditStatus(it.recipe).anyEdited
-                              ? studioApi.exportPreviewUrl(it.id, 1200, getRecipeSignature(it.recipe))
-                              : studioApi.proxyUrl(it.id)
+                        Center
+                      </button>
+                    )}
+                    <span style={{ width: 1, height: 16, background: "var(--border)", margin: "0 2px" }} />
+                    <button
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: 10.5, color: pickedInSurvey.length > 0 ? "#4ade80" : undefined }}
+                      disabled={pickedInSurvey.length === 0 || pickedInSurvey.length === surveyItems.length}
+                      onClick={() => {
+                        const ids = pickedInSurvey.map((p) => p.id);
+                        setSelectedIds(ids);
+                        if (ids.length > 0 && !ids.includes(activeId ?? "")) {
+                          setActiveId(ids[0]);
+                        }
+                      }}
+                      title="Keep only Picked (P) photos in Survey"
+                    >
+                      Keep Only Picked ({pickedInSurvey.length})
+                    </button>
+                    <button
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: 10.5 }}
+                      onClick={() => setViewMode("grid")}
+                      title="Return to Library Grid (G)"
+                    >
+                      Grid (G)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Survey Grid */}
+                <div
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    padding: 10,
+                    display: "grid",
+                    gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                    gridAutoRows: "minmax(220px, 1fr)",
+                    gap: 10,
+                    overflow: "auto",
+                  }}
+                >
+                  {surveyItems.map((it) => {
+                    const isAct = it.id === activeId;
+                    const exifParts = [
+                      it.iso ? `ISO ${it.iso}` : null,
+                      it.aperture ? `f/${it.aperture}` : null,
+                      it.shutter ? it.shutter : null,
+                      it.focalLength ? `${Math.round(it.focalLength)}mm` : null,
+                    ].filter(Boolean);
+                    const isEdited = getRecipeEditStatus(it.recipe).anyEdited;
+                    const previewEdge = surveyZoom > 1.2 ? 2048 : 1200;
+                    return (
+                      <div
+                        key={it.id}
+                        onClick={() => setActiveId(it.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!selectedIds.includes(it.id)) {
+                            setActiveId(it.id);
                           }
-                          alt={it.fileName}
-                          style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
-                        />
-                        {surveyItems.length > 1 && (
-                          <button
-                            className="btn"
-                            style={{
-                              position: "absolute",
-                              top: 6,
-                              right: 6,
-                              padding: 3,
-                              background: "rgba(0,0,0,0.7)",
-                            }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleSelectId(it.id, true);
-                            }}
-                            title="Dismiss from Survey"
-                          >
-                            <X size={12} />
-                          </button>
-                        )}
-                      </div>
-                      <div
+                          setCtxMenu({ x: e.clientX, y: e.clientY, item: it });
+                        }}
                         style={{
-                          padding: "6px 10px",
+                          position: "relative",
                           display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                          fontSize: 11,
-                          borderTop: "1px solid var(--border)",
+                          flexDirection: "column",
+                          background: "#1a1c21",
+                          borderRadius: 7,
+                          overflow: "hidden",
+                          border: isAct ? "2px solid var(--accent)" : "1px solid var(--border)",
+                          boxShadow: isAct ? "0 0 0 1px rgba(56, 189, 248, 0.3)" : undefined,
+                          opacity: it.pickFlag === "reject" ? 0.48 : 1,
+                          cursor: surveyZoom > 1.01 ? (surveyDragging ? "grabbing" : "grab") : "pointer",
                         }}
                       >
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {it.fileName}
-                        </span>
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          {[1, 2, 3, 4, 5].map((st) => (
-                            <Star
-                              key={st}
-                              size={11}
-                              style={{ cursor: "pointer", color: "var(--accent-warm)" }}
-                              fill={st <= it.rating ? "currentColor" : "none"}
+                        <div
+                          onWheel={(e) => {
+                            e.preventDefault();
+                            const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+                            setSurveyZoomClamped(surveyZoom * factor);
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setSurveyZoomClamped(surveyZoom > 1.05 ? 1.0 : 2.0);
+                          }}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0 || surveyZoom <= 1.01) return;
+                            const target = e.target as HTMLElement | null;
+                            if (target?.closest("button")) return;
+                            e.preventDefault();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            surveyDragRef.current = {
+                              active: true,
+                              sx: e.clientX,
+                              sy: e.clientY,
+                              ox: surveyPan.x,
+                              oy: surveyPan.y,
+                              w: Math.max(100, rect.width),
+                              h: Math.max(100, rect.height),
+                            };
+                            setSurveyDragging(true);
+                            const onMove = (ev: MouseEvent) => {
+                              if (!surveyDragRef.current.active) return;
+                              const maxOff = (surveyZoom - 1) / (2 * surveyZoom);
+                              const dxNorm = (ev.clientX - surveyDragRef.current.sx) / (surveyDragRef.current.w * surveyZoom);
+                              const dyNorm = (ev.clientY - surveyDragRef.current.sy) / (surveyDragRef.current.h * surveyZoom);
+                              setSurveyPan({
+                                x: Math.max(-maxOff, Math.min(maxOff, surveyDragRef.current.ox + dxNorm)),
+                                y: Math.max(-maxOff, Math.min(maxOff, surveyDragRef.current.oy + dyNorm)),
+                              });
+                            };
+                            const onUp = () => {
+                              surveyDragRef.current.active = false;
+                              setSurveyDragging(false);
+                              window.removeEventListener("mousemove", onMove);
+                              window.removeEventListener("mouseup", onUp);
+                            };
+                            window.addEventListener("mousemove", onMove);
+                            window.addEventListener("mouseup", onUp);
+                          }}
+                          style={{
+                            flex: 1,
+                            minHeight: 150,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            padding: 6,
+                            background: "#101114",
+                            position: "relative",
+                            overflow: "hidden",
+                            userSelect: "none",
+                          }}
+                        >
+                          <img
+                            src={
+                              isEdited
+                                ? studioApi.exportPreviewUrl(it.id, previewEdge, getRecipeSignature(it.recipe))
+                                : studioApi.proxyUrl(it.id)
+                            }
+                            alt={it.fileName}
+                            draggable={false}
+                            style={{
+                              maxWidth: "100%",
+                              maxHeight: "100%",
+                              objectFit: "contain",
+                              transform:
+                                surveyZoom > 1.01
+                                  ? `scale(${surveyZoom}) translate(${surveyPan.x * 100}%, ${surveyPan.y * 100}%)`
+                                  : "none",
+                              transformOrigin: "center center",
+                              willChange: "transform",
+                              pointerEvents: "none",
+                            }}
+                          />
+                          <div style={{ position: "absolute", top: 6, right: 6, display: "flex", gap: 4 }}>
+                            <button
+                              className="btn"
+                              style={{ padding: "2px 6px", fontSize: 10, background: "rgba(15,17,22,0.78)" }}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void updateCulling(it.id, { rating: st });
+                                setActiveId(it.id);
+                                setMode("develop");
                               }}
-                            />
-                          ))}
-                          <button
-                            className={`btn ${it.pickFlag === "pick" ? "btn-primary" : ""}`}
-                            style={{ padding: "1px 5px", fontSize: 10 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void updateCulling(it.id, { pickFlag: it.pickFlag === "pick" ? "unflagged" : "pick" });
-                            }}
-                          >
-                            P
-                          </button>
-                          <button
-                            className="btn"
-                            style={{
-                              padding: "1px 5px",
-                              fontSize: 10,
-                              color: it.pickFlag === "reject" ? "#f87171" : undefined,
-                            }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void updateCulling(it.id, { pickFlag: it.pickFlag === "reject" ? "unflagged" : "reject" });
-                            }}
-                          >
-                            X
-                          </button>
+                              title="Open in Develop Studio"
+                            >
+                              Develop
+                            </button>
+                            {surveyItems.length > 1 && (
+                              <button
+                                className="btn"
+                                style={{ padding: 3, background: "rgba(15,17,22,0.78)" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleSelectId(it.id, true);
+                                }}
+                                title="Dismiss from Survey"
+                              >
+                                <X size={12} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* EXIF + Full Culling Footer */}
+                        <div
+                          style={{
+                            padding: "6px 9px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                            fontSize: 11,
+                            borderTop: "1px solid var(--border)",
+                            background: "var(--bg-1)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span
+                              style={{
+                                fontWeight: isAct ? 600 : 500,
+                                color: isAct ? "var(--text-0)" : "var(--text-1)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={it.lensModel ? `${it.fileName} — ${it.lensModel}` : it.fileName}
+                            >
+                              {it.fileName}
+                            </span>
+                            {exifParts.length > 0 && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  color: "var(--text-2)",
+                                  whiteSpace: "nowrap",
+                                  fontVariantNumeric: "tabular-nums",
+                                }}
+                              >
+                                {exifParts.join(" · ")}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            {/* Color Labels */}
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              {colorDots.map((cd) => {
+                                const on = it.colorLabel === cd.key;
+                                return (
+                                  <button
+                                    key={cd.key}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void updateCulling(it.id, { colorLabel: on ? "none" : (cd.key as any) });
+                                    }}
+                                    title={`Color Label: ${cd.key}`}
+                                    style={{
+                                      width: 10,
+                                      height: 10,
+                                      borderRadius: "50%",
+                                      border: on ? "1.5px solid #fff" : "1px solid rgba(255,255,255,0.22)",
+                                      background: cd.hex,
+                                      opacity: on ? 1 : 0.35,
+                                      cursor: "pointer",
+                                      padding: 0,
+                                    }}
+                                  />
+                                );
+                              })}
+                            </div>
+                            {/* Stars + Pick + Reject */}
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                              {[1, 2, 3, 4, 5].map((st) => (
+                                <Star
+                                  key={st}
+                                  size={11}
+                                  style={{ cursor: "pointer", color: "var(--accent-warm)" }}
+                                  fill={st <= it.rating ? "currentColor" : "none"}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void updateCulling(it.id, { rating: it.rating === st ? 0 : st });
+                                  }}
+                                />
+                              ))}
+                              <button
+                                className="btn"
+                                style={{
+                                  padding: "1px 6px",
+                                  fontSize: 10,
+                                  marginLeft: 3,
+                                  background: it.pickFlag === "pick" ? "rgba(34, 197, 94, 0.25)" : undefined,
+                                  borderColor: it.pickFlag === "pick" ? "rgba(74, 222, 128, 0.6)" : undefined,
+                                  color: it.pickFlag === "pick" ? "#86efac" : undefined,
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void updateCulling(it.id, { pickFlag: it.pickFlag === "pick" ? "unflagged" : "pick" });
+                                }}
+                                title="Pick (P)"
+                              >
+                                P
+                              </button>
+                              <button
+                                className="btn"
+                                style={{
+                                  padding: "1px 6px",
+                                  fontSize: 10,
+                                  background: it.pickFlag === "reject" ? "rgba(239, 68, 68, 0.25)" : undefined,
+                                  borderColor: it.pickFlag === "reject" ? "rgba(248, 113, 113, 0.6)" : undefined,
+                                  color: it.pickFlag === "reject" ? "#fca5a5" : undefined,
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void updateCulling(it.id, { pickFlag: it.pickFlag === "reject" ? "unflagged" : "reject" });
+                                }}
+                                title="Reject (X)"
+                              >
+                                X
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             );
           })()

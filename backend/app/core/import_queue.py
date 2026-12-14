@@ -238,7 +238,7 @@ class BackgroundPreviewQueue:
         self._lock = threading.Lock()
         self._queue: deque[tuple[Path, str, RawSettings | None, bool]] = deque()
         self._seen_hashes: set[str] = set()
-        self._executor = ThreadPoolExecutor(max_workers=2)
+        self._executor = ThreadPoolExecutor(max_workers=3)
         self._task: asyncio.Task[None] | None = None
         self._user_paused = False
         self._cancelled = False
@@ -371,8 +371,9 @@ class BackgroundPreviewQueue:
                     await asyncio.sleep(0.5)
                     continue
 
-                # Pick 1 or 2 items based on real free RAM (never compete with active UI)
-                workers = 1 if get_available_ram_gb() < 6.0 else 2
+                # Phase 122: Adaptive RAM-aware concurrency (1-3 workers) — safe & fast with Smart 2-Tier decode
+                avail_gb = get_available_ram_gb()
+                workers = 3 if avail_gb >= 10.0 else (2 if avail_gb >= 5.0 else 1)
                 batch: list[tuple[Path, str, RawSettings | None, bool]] = []
                 with self._lock:
                     self._state["status"] = "running"
@@ -414,7 +415,7 @@ class BackgroundPreviewQueue:
 
                 await asyncio.gather(*(_build_one(p, fh, rs, force) for p, fh, rs, force in batch))
                 processed_since_gc += len(batch)
-                if processed_since_gc >= 6:
+                if processed_since_gc >= 4:
                     gc.collect()
                     processed_since_gc = 0
         finally:
@@ -483,6 +484,7 @@ class ImportJobManager:
         default_raw_settings: RawSettings | None = None,
         raw_override: RawSettings | None = None,
         auto_build_raw16: bool = True,
+        camera_default_profiles: dict[str, str] | None = None,
     ) -> None:
         state = self.jobs[job_id]
         state["status"] = "running"
@@ -567,6 +569,24 @@ class ImportJobManager:
                         state["importedCount"] += 1
                         item_path = Path(item["filePath"])
                         if is_raw_file(item_path):
+                            # Phase 119: Per-camera default profile override when no preset was applied
+                            if camera_default_profiles and preset_recipe is None:
+                                cam_model = (item.get("cameraModel") or "").strip()
+                                if cam_model:
+                                    cam_prof = camera_default_profiles.get(cam_model)
+                                    if not cam_prof:
+                                        cam_low = cam_model.lower()
+                                        for k, v in camera_default_profiles.items():
+                                            if k.strip().lower() == cam_low:
+                                                cam_prof = v
+                                                break
+                                    if cam_prof:
+                                        cur_recipe = EditRecipe.model_validate(item["recipe"])
+                                        if cur_recipe.raw.profile != cam_prof:
+                                            updated = cur_recipe.model_copy(
+                                                update={"raw": cur_recipe.raw.model_copy(update={"profile": cam_prof})}
+                                            )
+                                            self.catalog.update_recipe(item["id"], updated)
                             raw_preview_targets.append((item_path, item["fileHash"], effective_raw))
                 except Exception as exc:
                     state["errors"].append({"file": fpath.name, "error": str(exc)})

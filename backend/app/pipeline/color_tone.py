@@ -16,16 +16,19 @@ from app.pipeline.base import PipelineContext, PipelineStage
 from app.pipeline.white_balance import apply_bradford_wb
 
 # 8 Lightroom HSL hue centers in degrees [0, 360)
-HSL_CENTERS = [
-    ("red", 0.0),
-    ("orange", 30.0),
-    ("yellow", 60.0),
-    ("green", 120.0),
-    ("aqua", 180.0),
-    ("blue", 240.0),
-    ("purple", 285.0),
-    ("magenta", 330.0),
+# Phase 118: Exact Partition-of-Unity Asymmetric Neighbor-to-Neighbor HSL Bands
+# (name, center_deg, left_span_deg, right_span_deg) — sum of all 8 weights === 1.000 at every hue!
+HSL_BAND_SPECS = [
+    ("red", 0.0, 30.0, 30.0),
+    ("orange", 30.0, 30.0, 30.0),
+    ("yellow", 60.0, 30.0, 60.0),
+    ("green", 120.0, 60.0, 60.0),
+    ("aqua", 180.0, 60.0, 60.0),
+    ("blue", 240.0, 60.0, 45.0),
+    ("purple", 285.0, 45.0, 45.0),
+    ("magenta", 330.0, 45.0, 30.0),
 ]
+HSL_CENTERS = [(name, center) for name, center, _, _ in HSL_BAND_SPECS]
 
 
 @lru_cache(maxsize=16)
@@ -348,7 +351,25 @@ class ColorToneStage(PipelineStage):
                 lin = apply_bradford_wb(lin, b.temperature, b.tint)
 
             if abs(b.exposure) > 1e-4:
-                lin *= float(2.0 ** b.exposure)
+                # Phase 123: Capture One / Lightroom Hybrid Filmic Exposure (exact 1:1 parity with WebGL2 & Mobile)
+                ev_val = float(b.exposure)
+                y0 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                if ev_val > 0.0:
+                    toe_keep = _smoothstep(0.0005, 0.018, y0)
+                    anchor_amt = 0.62 * min(ev_val / 2.0, 1.0)
+                    hi_taper = _smoothstep(0.28, 1.10, y0) * 0.28 * min(ev_val / 2.5, 1.0)
+                    eff_ev = ev_val * ((1.0 - anchor_amt) + anchor_amt * toe_keep) * (1.0 - hi_taper)
+                    lin = lin * np.power(2.0, eff_ev, dtype=np.float32)[..., None]
+                    y1 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                    mid_w = _smoothstep(0.03, 0.18, y1) * (1.0 - _smoothstep(0.65, 1.25, y1))
+                    sat_gain = (1.0 + 0.07 * min(ev_val / 2.0, 1.0) * mid_w)[..., None]
+                    lin = np.maximum(y1[..., None] + (lin - y1[..., None]) * sat_gain, 0.0)
+                else:
+                    sh_cushion = 1.0 - 0.30 * min(-ev_val / 2.5, 1.0) * (1.0 - _smoothstep(0.002, 0.030, y0))
+                    lin = lin * np.power(2.0, ev_val * sh_cushion, dtype=np.float32)[..., None]
+                    y1 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                    sh_desat = (0.06 * min(-ev_val / 2.5, 1.0) * (1.0 - _smoothstep(0.002, 0.025, y1)))[..., None]
+                    lin = np.maximum(lin * (1.0 - sh_desat) + y1[..., None] * sh_desat, 0.0)
 
             if any(abs(v) > 1e-4 for v in (b.highlights, b.shadows, b.whites, b.blacks)):
                 # Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
@@ -437,30 +458,45 @@ class ColorToneStage(PipelineStage):
                     lin_ys = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
                     lin = lin * (1.0 - 0.14 * sh_str * sh_ch_w) + lin_ys * (0.14 * sh_str * sh_ch_w)
 
-            # Phase 116: Hybrid Luma-Preserving Rational Filmic Shoulder (knee = 0.76)
-            # Preserves sky blue & warm sunlight saturation while rolling direct sun cores smoothly to white!
+            # Phase 122c: Hue-Exact Max-Channel Filmic Shoulder + Soft Specular White Rolloff (knee = 0.76)
+            # Eliminates green/yellow hue skew when raising +Exposure on skin & warm highlights!
             knee = 0.76
             span = 1.0 - knee
             lin_pos = np.maximum(lin, 0.0)
             over_c = np.maximum(lin_pos - knee, 0.0)
             rgb_chan = np.where(lin_pos > knee, knee + span * (over_c / (over_c + span)), lin_pos)
-            y_lin = np.maximum(0.2126 * lin_pos[..., 0] + 0.7152 * lin_pos[..., 1] + 0.0722 * lin_pos[..., 2], 1e-6)
-            over_y = np.maximum(y_lin - knee, 0.0)
-            y_mapped = np.where(y_lin > knee, knee + span * (over_y / (over_y + span)), y_lin)
-            rgb_luma = np.minimum(lin_pos * (y_mapped / y_lin)[..., None], 1.0)
-            max_ch = np.max(lin_pos, axis=-1, keepdims=True)
-            w_spec = np.clip(0.15 + 0.85 * _smoothstep(1.25, 2.85, max_ch), 0.0, 1.0)
-            lin = rgb_luma * (1.0 - w_spec) + rgb_chan * w_spec
+            max_ch = np.maximum(np.max(lin_pos, axis=-1, keepdims=True), 1e-6)
+            over_m = np.maximum(max_ch - knee, 0.0)
+            m_mapped = np.where(max_ch > knee, knee + span * (over_m / (over_m + span)), max_ch)
+            rgb_hue_exact = lin_pos * (m_mapped / max_ch)
+            w_spec = np.clip(_smoothstep(1.15, 3.20, max_ch), 0.0, 1.0)
+            lin = rgb_hue_exact * (1.0 - w_spec) + rgb_chan * w_spec
             img = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
-        # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery (just like Lightroom!)
-        # Match DevelopView's RAW default: "standard" on a RAW file resolves to "camera_match" (As Shot)
-        # so Develop WebGL2, Export Preview, and Full-Res Batch Export are 100% WYSIWYG identical!
+        # 4a. Phase 125: Capture One Base Curve (Film Standard / High Contrast / Extra Shadow / Linear)
+        # Applied on Linear RAWs when profile != "camera_match" and profileAmount > 0 (100% parity with WebGL2 & Mobile)
         src_path = Path(ctx.metadata["src_path"]) if ctx.metadata.get("src_path") else None
         cache_dir = Path(ctx.metadata["cache_dir"]) if ctx.metadata.get("cache_dir") else None
+        camera_model = ctx.metadata.get("camera_model")
         eff_profile = recipe.raw.profile
-        if is_linear and eff_profile == "standard" and src_path is not None and src_path.exists():
-            eff_profile = "camera_match"
+        base_curve = getattr(recipe.raw, "baseCurve", "film_standard") or "film_standard"
+        if is_linear and eff_profile != "camera_match" and recipe.raw.profileAmount > 1e-4 and base_curve != "linear":
+            c0 = np.clip(img, 0.0, 1.0)
+            if base_curve == "film_high_contrast":
+                bc = np.power(c0, 0.90)
+                bc = np.clip(bc + 0.115 * np.sin(np.pi * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0)
+            elif base_curve == "film_extra_shadow":
+                bc = np.power(c0, 0.84)
+                sh_w = _smoothstep(0.01, 0.12, bc) * (1.0 - _smoothstep(0.18, 0.52, bc))
+                bc = np.clip(bc + 0.075 * sh_w, 0.0, 1.0)
+                bc = np.clip(bc + 0.030 * np.sin(np.pi * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0)
+            else:
+                # film_standard (Capture One signature balanced filmic base curve)
+                bc = np.power(c0, 0.88)
+                bc = np.clip(bc + 0.055 * np.sin(np.pi * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0)
+            img = bc.astype(np.float32, copy=False)
+
+        # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery & Base Curve
         img = apply_camera_profile(
             img,
             eff_profile,
@@ -468,6 +504,7 @@ class ColorToneStage(PipelineStage):
             amount=recipe.raw.profileAmount,
             cache_dir=cache_dir,
             file_hash=ctx.image_hash or None,
+            camera_model=camera_model,
         )
 
         # 4c. Camera Calibration (3x3 white-balance-preserving linear RGB primary matrix + Shadows Tint)
@@ -581,13 +618,14 @@ class ColorToneStage(PipelineStage):
         img[..., 1] = _eval_monotone_cubic_spline(img[..., 1], tc.g)
         img[..., 2] = _eval_monotone_cubic_spline(img[..., 2], tc.b)
 
-        # 9. Phase 117: C2 Raised-Cosine Perceptual 8-Band HSL / Color Mixer (BT.709 Luma-Locked Hue/Sat)
-        # Eliminates blotchy hue seams across Aqua/Blue skies & Red/Orange/Yellow skin tones!
+        # 9. Phase 118: Partition-of-Unity Asymmetric Neighbor-to-Neighbor 8-Band HSL / Color Mixer
+        # Guarantees sum(weights) === 1.0 at every hue (zero Red/Yellow bleed across Orange skin, zero sky/green dip),
+        # true -100% selective desaturation, soft +100% saturation roll-off, and BT.709 perceptual luminance!
         hsl = recipe.hsl
         has_hsl = any(
             abs(getattr(getattr(hsl, prop), cname)) > 1e-4
             for prop in ("hue", "saturation", "luminance")
-            for cname, _ in HSL_CENTERS
+            for cname, _, _, _ in HSL_BAND_SPECS
         )
         if has_hsl:
             orig_y_hsl = (0.2126 * img[..., 0] + 0.7152 * img[..., 1] + 0.0722 * img[..., 2]).astype(np.float32)
@@ -597,36 +635,41 @@ class ColorToneStage(PipelineStage):
             v_ch = hsv[..., 2]
 
             sat_gate = _smoothstep(0.035, 0.16, s_ch)
-            hi_gate = 1.0 - _smoothstep(0.90, 0.995, v_ch)
+            hi_gate = 1.0 - _smoothstep(0.92, 0.996, v_ch)
             hsl_gate = sat_gate * hi_gate
 
             dh = np.zeros_like(h_deg)
-            ds = np.zeros_like(s_ch)
-            dv = np.zeros_like(v_ch)
-            for cname, center in HSL_CENTERS:
+            ds_norm = np.zeros_like(s_ch)
+            dl_norm = np.zeros_like(v_ch)
+            for cname, center, left_span, right_span in HSL_BAND_SPECS:
                 h_val = getattr(hsl.hue, cname)
                 s_val = getattr(hsl.saturation, cname)
                 l_val = getattr(hsl.luminance, cname)
                 if abs(h_val) < 1e-4 and abs(s_val) < 1e-4 and abs(l_val) < 1e-4:
                     continue
-                dist = np.abs(((h_deg - center + 180.0) % 360.0) - 180.0)
-                # C2-continuous Raised-Cosine window (52 deg overlap) for silky seam-free transitions
-                u_norm = np.clip(dist / 52.0, 0.0, 1.0)
+                d_signed = ((h_deg - center + 180.0) % 360.0) - 180.0
+                span = np.where(d_signed < 0.0, left_span, right_span)
+                u_norm = np.clip(np.abs(d_signed) / span, 0.0, 1.0)
                 weight = (0.5 * (1.0 + np.cos(np.pi * u_norm))).astype(np.float32) * hsl_gate
-                dh += weight * (h_val / 100.0) * 30.0
-                ds += weight * (s_val / 100.0) * 0.65
-                dv += weight * (l_val / 100.0) * 0.35
+                h_shift_span = min(38.0, (left_span if h_val < 0.0 else right_span) * 0.72)
+                dh += weight * (h_val / 100.0) * h_shift_span
+                ds_norm += weight * (s_val / 100.0)
+                dl_norm += weight * (l_val / 100.0)
 
             hsv[..., 0] = (h_deg + dh) % 360.0
-            hsv[..., 1] = np.clip(s_ch * (1.0 + ds), 0.0, 1.0)
-            hsv[..., 2] = np.clip(v_ch * (1.0 + dv), 0.0, 1.0)
+            # True -100% selective desaturation + soft vibrance-protected +100% saturation roll-off
+            s_neg = s_ch * np.clip(1.0 + ds_norm, 0.0, 1.0)
+            s_pos = s_ch + (1.0 - s_ch) * np.clip(ds_norm, 0.0, 1.0) * 0.75 * _smoothstep(0.0, 0.22, s_ch)
+            hsv[..., 1] = np.clip(np.where(ds_norm < 0.0, s_neg, s_pos), 0.0, 1.0)
             rgb_hsl = np.clip(cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), 0.0, 1.0)
-            # Stabilize BT.709 perceptual luminance when Hue/Sat shift without Luminance slider
+
+            # Perceptual BT.709 Luminance scaling + Hue/Sat luminance stabilization
             new_y_hsl = (0.2126 * rgb_hsl[..., 0] + 0.7152 * rgb_hsl[..., 1] + 0.0722 * rgb_hsl[..., 2]).astype(np.float32)
-            target_y = np.clip(orig_y_hsl * (1.0 + dv * 0.85), 0.0, 1.0)
-            luma_ratio = np.clip(target_y / np.maximum(new_y_hsl, 1e-4), 0.65, 1.45)[..., None]
-            # Blend 55% toward perceptual BT.709 luma lock to prevent harsh HSV V-steps on blues/yellows
-            img = np.clip(rgb_hsl * (0.45 + 0.55 * luma_ratio), 0.0, 1.0)
+            lum_mult = np.where(dl_norm < 0.0, np.power(2.0, dl_norm * 1.15), 1.0 + dl_norm * 0.58)
+            target_y = np.clip(orig_y_hsl * lum_mult, 0.0, 1.0)
+            luma_ratio = np.clip(target_y / np.maximum(new_y_hsl, 1e-4), 0.35, 1.85)[..., None]
+            lock_w = (0.55 + 0.35 * np.clip(np.abs(dl_norm) * 2.0, 0.0, 1.0))[..., None]
+            img = np.clip(rgb_hsl * ((1.0 - lock_w) + lock_w * luma_ratio), 0.0, 1.0)
 
         # 9b. Point Color (Lightroom 2024+ Targeted 3D Hue/Sat/Lum Swatches, up to 4)
         pc_list = [

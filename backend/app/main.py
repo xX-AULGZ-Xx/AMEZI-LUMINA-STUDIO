@@ -34,6 +34,7 @@ from app.core.camera_profiles import (
     list_profiles_for_camera,
     parse_dcp_metadata,
     scan_dcp_profiles,
+    scan_icc_profiles,
 )
 from app.core.film_presets import get_builtin_film_presets
 from app.core.lens_profiles import (
@@ -73,10 +74,12 @@ from app.core.raw_loader import (
     get_proxy_cache_stats,
     is_raw_file,
     is_supported_image,
+    load_chunk16_rgb_float16,
     load_image_float32,
     linear16_cache_path,
     load_proxy16_rgba_float16,
     load_raw_linear_scene,
+    load_tile16_rgb_float16,
     prune_disk_cache,
     relocate_disk_cache,
     set_disk_cache_limit_gb,
@@ -481,6 +484,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def _default_raw_settings_from_studio() -> RawSettings:
         st = load_studio_settings(settings_file)
         return RawSettings(
+            profile=st.defaultRawProfile or "pro_standard",
+            baseCurve=st.defaultRawBaseCurve or "film_standard",
             highlightMode=st.defaultRawHighlightMode,
             chromaticAberration=bool(st.defaultRawAutoCa),
             hotPixelClean=bool(st.defaultRawHotPixelClean),
@@ -534,6 +539,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "X-Print-Total-Pages",
             "X-Print-Total-Slides",
             "X-Print-Collage-Layout",
+            "X-Tile-X",
+            "X-Tile-Y",
+            "X-Tile-W",
+            "X-Tile-H",
+            "X-Full-Width",
+            "X-Full-Height",
+            "X-Chunk-X",
+            "X-Chunk-Y",
+            "X-Chunk-Size",
+            "X-Chunk-Source",
         ],
     )
 
@@ -643,6 +658,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             default_raw_settings=default_rs,
             raw_override=req.rawSettings,
             auto_build_raw16=auto_build,
+            camera_default_profiles=st.cameraDefaultProfiles,
         )
         return state
 
@@ -1220,11 +1236,103 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "X-Bit-Depth": "16",
             "X-Channels": str(channels),
             "X-Color-Encoding": encoding,
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "no-store",
         }
         if cam_wb is not None:
             headers["X-Camera-Wb-Kelvin"] = str(cam_wb[0])
             headers["X-Camera-Wb-Tint"] = str(cam_wb[1])
+        return Response(
+            content=raw_bytes,
+            media_type="application/octet-stream",
+            headers=headers,
+        )
+
+    @app.get("/api/media/{vc_id}/tile16")
+    def get_tile16(
+        vc_id: str,
+        x: float = Query(default=0.0, ge=0.0, le=1.0),
+        y: float = Query(default=0.0, ge=0.0, le=1.0),
+        w: float = Query(default=1.0, gt=0.0, le=1.0),
+        h: float = Query(default=1.0, gt=0.0, le=1.0),
+        maxEdge: int = Query(default=2048, ge=256, le=4096),
+    ) -> Response:
+        """Phase 126: Return native 1:1 sensor resolution RGB16F ROI tile for Lightroom-style zero-flicker zoom."""
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        recipe = EditRecipe.model_validate(item["recipe"])
+        tw, th, rx, ry, rw, rh, full_w, full_h, raw_bytes, encoding = load_tile16_rgb_float16(
+            Path(item["filePath"]),
+            catalog.cache_dir,
+            item["fileHash"],
+            x=x,
+            y=y,
+            w=w,
+            h=h,
+            raw_settings=recipe.raw,
+            max_edge=maxEdge,
+        )
+        headers: dict[str, str] = {
+            "X-Image-Width": str(tw),
+            "X-Image-Height": str(th),
+            "X-Tile-X": f"{rx:.6f}",
+            "X-Tile-Y": f"{ry:.6f}",
+            "X-Tile-W": f"{rw:.6f}",
+            "X-Tile-H": f"{rh:.6f}",
+            "X-Full-Width": str(full_w),
+            "X-Full-Height": str(full_h),
+            "X-Bit-Depth": "16",
+            "X-Channels": "3",
+            "X-Color-Encoding": encoding,
+            "Cache-Control": "no-store",
+        }
+        return Response(
+            content=raw_bytes,
+            media_type="application/octet-stream",
+            headers=headers,
+        )
+
+    @app.get("/api/media/{vc_id}/chunk16")
+    def get_chunk16(
+        vc_id: str,
+        cx: int = Query(default=0, ge=0),
+        cy: int = Query(default=0, ge=0),
+        size: int | None = Query(default=None, ge=256, le=1024),
+    ) -> Response:
+        """Phase 127: Lightroom-style Adaptive 1:1 Chunked Tile (512px/768px) with Local Bayer Demosaic + Disk Cache."""
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        recipe = EditRecipe.model_validate(item["recipe"])
+        tw, th, rcx, rcy, eff_size, rx, ry, rw, rh, full_w, full_h, raw_bytes, encoding, source = load_chunk16_rgb_float16(
+            Path(item["filePath"]),
+            catalog.cache_dir,
+            item["fileHash"],
+            cx=cx,
+            cy=cy,
+            chunk_size=size,
+            raw_settings=recipe.raw,
+        )
+        headers: dict[str, str] = {
+            "X-Image-Width": str(tw),
+            "X-Image-Height": str(th),
+            "X-Chunk-X": str(rcx),
+            "X-Chunk-Y": str(rcy),
+            "X-Chunk-Size": str(eff_size),
+            "X-Tile-X": f"{rx:.6f}",
+            "X-Tile-Y": f"{ry:.6f}",
+            "X-Tile-W": f"{rw:.6f}",
+            "X-Tile-H": f"{rh:.6f}",
+            "X-Full-Width": str(full_w),
+            "X-Full-Height": str(full_h),
+            "X-Bit-Depth": "16",
+            "X-Channels": "3",
+            "X-Color-Encoding": encoding,
+            "X-Chunk-Source": source,
+            "Cache-Control": "no-store",
+        }
         return Response(
             content=raw_bytes,
             media_type="application/octet-stream",
@@ -1777,35 +1885,42 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             src_path=src_path,
             cache_dir=catalog.cache_dir,
             file_hash=item["fileHash"],
+            camera_model=item.get("cameraModel"),
         )
 
     @app.post("/api/develop/{vc_id}/redecode-raw")
     def redecode_raw(vc_id: str, raw_settings: RawSettings) -> dict[str, Any]:
-        """Re-decode source RAW file with updated Highlight Reconstruction / CA / Hot-Pixel settings."""
+        """Re-decode source RAW file with updated Highlight Reconstruction / CA / Hot-Pixel settings (Single-Pass)."""
         try:
             item = catalog.get_virtual_copy(vc_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         src_path = Path(item["filePath"])
         st = load_studio_settings(settings_file)
-        ensure_develop_preview_16bit(
-            src_path,
-            catalog.cache_dir,
-            item["fileHash"],
-            raw_settings=raw_settings,
-            max_edge=int(st.rawPreviewMaxEdge),
-            force_redecode=True,
-            precompute_camera_match=True,
-        )
-        proxy16_path, _, w, h = ensure_proxy_and_thumbnail(
-            src_path,
-            catalog.cache_dir,
-            item["fileHash"],
-            raw_settings=raw_settings,
-            force_redecode=True,
-        )
+        if is_raw_file(src_path):
+            ensure_develop_preview_16bit(
+                src_path,
+                catalog.cache_dir,
+                item["fileHash"],
+                raw_settings=raw_settings,
+                max_edge=int(st.rawPreviewMaxEdge),
+                force_redecode=True,
+                precompute_camera_match=True,
+                also_write_proxy8=True,
+            )
+            proxy_path = catalog.cache_dir / f"{item['fileHash']}_proxy8.jpg"
+            w = int(item.get("width") or 0)
+            h = int(item.get("height") or 0)
+        else:
+            proxy_path, _, w, h = ensure_proxy_and_thumbnail(
+                src_path,
+                catalog.cache_dir,
+                item["fileHash"],
+                raw_settings=raw_settings,
+                force_redecode=True,
+            )
         invalidate_print_graded_cache(vc_id)
-        return {"ok": True, "proxyPath": str(proxy16_path), "width": w, "height": h}
+        return {"ok": True, "proxyPath": str(proxy_path), "width": w, "height": h}
 
     @app.post("/api/develop/batch-redecode-raw")
     def batch_redecode_raw(body: BatchRedecodeRawReq) -> dict[str, Any]:
@@ -2046,13 +2161,27 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/profiles/import-dcp")
     async def import_dcp_profile(file: UploadFile = File(...)) -> dict[str, Any]:
-        """Import a custom Adobe .dcp camera profile into the user profiles directory."""
+        """Import a custom Adobe .dcp or ICC/ICM (.icc/.icm) camera profile into the user profiles directory."""
         orig_name = Path(file.filename or "custom.dcp").name
+        ext = Path(orig_name).suffix.lower()
+        if ext not in {".dcp", ".icc", ".icm"}:
+            raise HTTPException(status_code=400, detail="Unsupported profile format. Use .dcp, .icc, or .icm")
         dest = get_user_profiles_dir() / orig_name
         with dest.open("wb") as out_f:
             shutil.copyfileobj(file.file, out_f)
         scan_dcp_profiles.cache_clear()
-        return parse_dcp_metadata(dest)
+        scan_icc_profiles.cache_clear()
+        if ext in {".icc", ".icm"}:
+            return {
+                "id": f"icc:{dest.resolve()}",
+                "name": dest.stem.replace("_", " ").strip() or dest.stem,
+                "group": "ICC / Capture One Profiles",
+                "path": str(dest.resolve()),
+            }
+        meta = parse_dcp_metadata(dest)
+        meta["id"] = f"dcp:{dest.resolve()}"
+        meta["group"] = "Adobe DCP Profiles"
+        return meta
 
     # --- Hybrid Lens Profile Corrections (Built-in + Adobe .lcp) ---
     @app.get("/api/develop/{vc_id}/lens-profiles")
