@@ -476,6 +476,9 @@ void main() {
     }
   } else {
     orig = texture(u_tex, geoUv).rgb;
+    if (u_rawAutoSharp == 1) {
+      orig = applyRawCaptureSharpen(u_tex, geoUv, orig);
+    }
   }
 
   // 1-4. TRUE SCENE-REFERRED LINEAR BASIC CONTROLS (BEFORE display clipping or camera profile!)
@@ -2944,9 +2947,9 @@ export class WebGLDevelopEngine {
     const activeIsLinear = this.hasAiTexture ? this.isLinear : this.origIsLinear;
     const useAutoRawSharp =
       activeIsLinear && this.autoRawCaptureSharpening && userSharp <= 0.001;
-    const effSharpAmt = useAutoRawSharp ? 18.0 : userSharp;
+    const effSharpAmt = useAutoRawSharp ? 22.0 : userSharp;
     const effSharpRad = useAutoRawSharp ? 0.85 : (det?.sharpeningRadius ?? 1.0);
-    const effSharpThr = useAutoRawSharp ? 18.0 : (det?.sharpeningThreshold ?? 12.0);
+    const effSharpThr = useAutoRawSharp ? 14.0 : (det?.sharpeningThreshold ?? 12.0);
     const effHaloSup = useAutoRawSharp ? 55.0 : (det?.haloSuppression ?? 35.0);
     const texVal = b.texture ?? 0;
     const structVal = b.structure ?? 0;
