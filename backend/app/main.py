@@ -126,6 +126,7 @@ from app.core.mobile_sync import MobileSyncManager
 from app.core.tether import TetherManager
 from app.models.registry import ModelRegistry
 from app.pipeline.ai_denoise import AiDenoiseStage
+from app.pipeline.ai_orchestrator import AiPipelineOrchestrator
 from app.pipeline.backdrop_replace import BackdropReplaceStage
 from app.pipeline.base import PipelineContext, StageRegistry
 from app.pipeline.body_reshape import BodyReshapeStage
@@ -145,6 +146,7 @@ from app.pipeline.relighting import RelightingStage
 from app.pipeline.skin_retouch import SkinRetouchStage, render_mask_overlay
 from app.pipeline.sky_replace import SkyReplaceStage
 from app.pipeline.spot_heal import SpotHealStage
+from app.services.reference_library import ColorReferenceLibrary
 
 
 class ImportRequest(BaseModel):
@@ -448,6 +450,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     stage_registry.register(LensBlurStage(model_registry))
     stage_registry.register(ColorTransferStage())
     stage_registry.register(ColorToneStage())
+    ai_orchestrator = AiPipelineOrchestrator(stage_registry)
 
     # Seed built-in studio presets if empty
     if not catalog.list_presets():
@@ -507,6 +510,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     managed_imports_dir.mkdir(parents=True, exist_ok=True)
     references_dir = root_dir / "references"
     references_dir.mkdir(parents=True, exist_ok=True)
+    ref_library = ColorReferenceLibrary(references_dir)
     luts_dir = root_dir / "luts"
     luts_dir.mkdir(parents=True, exist_ok=True)
     watermarks_dir = root_dir / "watermarks"
@@ -533,6 +537,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "X-Camera-Wb-Kelvin",
             "X-Camera-Wb-Tint",
             "X-AI-Engine",
+            "X-AI-Timing-Ms",
+            "X-AI-Cache-Hits",
+            "X-AI-Stage-Trace",
             "X-Lut-Size",
             "X-Domain-Min",
             "X-Domain-Max",
@@ -2054,47 +2061,23 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             excess = np.maximum(lin_in - 1.0, 0.0)
             srgb_in = np.power(np.clip(lin_in, 0.0, 1.0), 1.0 / 2.2)
 
-            out_srgb = stage_registry._stages["ai_denoise"].run(srgb_in, body.recipe, ctx)
-            out_srgb = stage_registry._stages["face_parse"].run(out_srgb, body.recipe, ctx)
-            out_srgb = stage_registry._stages["face_reshape"].run(out_srgb, body.recipe, ctx)
-            if body.recipe.faceReshape.enabled and float(excess.max()) > 1e-4:
-                excess = stage_registry._stages["face_reshape"].run(np.clip(excess / 4.0, 0.0, 1.0), body.recipe, ctx) * 4.0
-            out_srgb = stage_registry._stages["body_reshape"].run(out_srgb, body.recipe, ctx)
-            if body.recipe.bodyReshape.enabled and float(excess.max()) > 1e-4:
-                from app.pipeline.body_reshape import apply_body_reshape_to_excess
-
-                excess = apply_body_reshape_to_excess(
-                    excess, ctx, protect_background=body.recipe.bodyReshape.protectBackground
-                )
-            out_srgb = stage_registry._stages["skin_retouch"].run(out_srgb, body.recipe, ctx)
-            out_srgb = stage_registry._stages["makeup"].run(out_srgb, body.recipe, ctx)
-            out_srgb = stage_registry._stages["backdrop_replace"].run(out_srgb, body.recipe, ctx)
-            if body.recipe.backdropReplace.enabled and float(excess.max()) > 1e-4:
-                br_alpha = ctx.masks.get("backdrop_replace_alpha", ctx.masks.get("subject"))
-                if br_alpha is not None:
-                    excess = excess * np.clip(br_alpha, 0.0, 1.0)[..., None]
-            out_srgb = stage_registry._stages["sky_replace"].run(out_srgb, body.recipe, ctx)
-            if body.recipe.skyReplace.enabled:
-                if body.recipe.skyReplace.visualizeMask:
-                    excess = np.zeros_like(excess)
-                elif "sky" in ctx.masks and float(excess.max()) > 1e-4:
-                    excess = excess * np.clip(1.0 - ctx.masks["sky"] * float(body.recipe.skyReplace.opacity), 0.0, 1.0)[..., None]
-            out_srgb = stage_registry._stages["relighting"].run(out_srgb, body.recipe, ctx)
-            out_srgb = stage_registry._stages["lens_blur"].run(out_srgb, body.recipe, ctx)
-            if body.recipe.lensBlur.enabled and body.recipe.lensBlur.visualizeDepth:
-                excess = np.zeros_like(excess)
-            out_srgb = stage_registry._stages["color_transfer"].run(out_srgb, body.recipe, ctx)
+            ai_res = ai_orchestrator.run_ai_stages(
+                srgb_in,
+                body.recipe,
+                ctx,
+                excess=excess,
+                enable_cache=True,
+            )
+            out_srgb = ai_res.out_srgb
+            excess_out = ai_res.excess if ai_res.excess is not None else excess
 
             if body.showMaskOverlay and ctx.masks:
                 out_srgb = render_mask_overlay(out_srgb, ctx.masks)
 
-            lin_out = np.power(np.clip(out_srgb, 0.0, 1.0), 2.2) + excess
+            lin_out = np.power(np.clip(out_srgb, 0.0, 1.0), 2.2) + excess_out
             oh, ow = lin_out.shape[:2]
             rgba = np.ones((oh, ow, 4), dtype=np.float16)
             rgba[..., :3] = np.clip(lin_out, 0.0, 65000.0).astype(np.float16)
-            ai_eng = str(ctx.metadata.get("face_parse_engine", "Idle"))
-            if ctx.metadata.get("body_bg_engine"):
-                ai_eng = f"{ai_eng} + {ctx.metadata['body_bg_engine']}"
             return Response(
                 content=rgba.tobytes(),
                 media_type="application/octet-stream",
@@ -2103,27 +2086,28 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     "X-Image-Height": str(oh),
                     "X-Bit-Depth": "16",
                     "X-Color-Encoding": "linear",
-                    "X-AI-Engine": ai_eng,
+                    "X-AI-Engine": ai_res.engine_label,
+                    "X-AI-Timing-Ms": str(int(round(ai_res.total_ms))),
+                    "X-AI-Cache-Hits": str(ai_res.cache_hits),
+                    "X-AI-Stage-Trace": ai_res.stage_trace,
                 },
             )
 
         load_src = src_path if src_path.exists() else Path(item["proxyPath"])
         img = load_image_float32(load_src, max_edge=body.maxEdge)
+        ai_res_jpg = None
         if body.includeColor:
             out = stage_registry.run_all(img, body.recipe, ctx)
         else:
             out = stage_registry._stages["spot_heal"].run(img, body.recipe, ctx)
-            out = stage_registry._stages["ai_denoise"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["face_parse"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["face_reshape"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["body_reshape"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["skin_retouch"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["makeup"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["backdrop_replace"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["sky_replace"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["relighting"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["lens_blur"].run(out, body.recipe, ctx)
-            out = stage_registry._stages["color_transfer"].run(out, body.recipe, ctx)
+            ai_res_jpg = ai_orchestrator.run_ai_stages(
+                out,
+                body.recipe,
+                ctx,
+                excess=None,
+                enable_cache=True,
+            )
+            out = ai_res_jpg.out_srgb
 
         if body.showMaskOverlay and ctx.masks:
             out = render_mask_overlay(out, ctx.masks)
@@ -2131,23 +2115,99 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
         buf = io.BytesIO()
         Image.fromarray(u8, mode="RGB").save(buf, format="JPEG", quality=95, subsampling=0)
-        ai_eng_jpg = str(ctx.metadata.get("face_parse_engine", "Idle"))
-        if ctx.metadata.get("body_bg_engine"):
-            ai_eng_jpg = f"{ai_eng_jpg} + {ctx.metadata['body_bg_engine']}"
+        ai_eng_jpg = (
+            ai_res_jpg.engine_label
+            if ai_res_jpg is not None
+            else str(ctx.metadata.get("face_parse_engine", "Idle"))
+        )
+        jpg_headers = {"X-AI-Engine": ai_eng_jpg}
+        if ai_res_jpg is not None:
+            jpg_headers["X-AI-Timing-Ms"] = str(int(round(ai_res_jpg.total_ms)))
+            jpg_headers["X-AI-Cache-Hits"] = str(ai_res_jpg.cache_hits)
+            jpg_headers["X-AI-Stage-Trace"] = ai_res_jpg.stage_trace
         return Response(
             content=buf.getvalue(),
             media_type="image/jpeg",
-            headers={"X-AI-Engine": ai_eng_jpg},
+            headers=jpg_headers,
         )
 
     @app.post("/api/develop/color-transfer/reference")
-    async def upload_color_reference(file: UploadFile = File(...)) -> dict[str, Any]:
-        """Upload a reference photo for AI Color Transfer and store a compact 512px copy."""
-        orig_name = Path(file.filename or "reference.jpg").name
-        dest = references_dir / f"{uuid.uuid4().hex[:8]}_{orig_name}"
-        with dest.open("wb") as out_f:
-            shutil.copyfileobj(file.file, out_f)
-        return {"path": str(dest.resolve()), "filename": orig_name}
+    async def upload_color_reference(
+        file: UploadFile = File(...),
+        category: str = Form("custom"),
+        name: str | None = Form(None),
+    ) -> dict[str, Any]:
+        """Upload a reference photo into the Managed Color Reference Library."""
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty file")
+        return ref_library.add_bytes(
+            raw_bytes,
+            orig_name=file.filename or "reference.jpg",
+            category=category,
+            name=name,
+        )
+
+    @app.get("/api/develop/references")
+    def list_color_references() -> dict[str, Any]:
+        """List all saved Color Transfer reference photos with 5-color dominant palettes."""
+        return {"references": ref_library.list_items()}
+
+    @app.post("/api/develop/references/from-item")
+    def save_item_as_color_reference(body: dict[str, Any]) -> dict[str, Any]:
+        """Render the active edited catalog item (1024px WYSIWYG) and save it into the Ref Library."""
+        item_id = str(body.get("itemId") or "").strip()
+        if not item_id:
+            raise HTTPException(status_code=400, detail="itemId is required")
+        item = catalog.get_item(item_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Catalog item not found")
+        pil_img = render_graded_pil(
+            item,
+            max_edge=1024,
+            use_proxy=True,
+            cache_dir=catalog.cache_dir,
+            stage_registry=stage_registry,
+        )
+        buf = io.BytesIO()
+        pil_img.convert("RGB").save(buf, format="JPEG", quality=92)
+        default_name = Path(item.get("fileName") or "photo").stem
+        custom_name = str(body.get("name") or "").strip() or f"{default_name} (Ref)"
+        cat = str(body.get("category") or "custom")
+        return ref_library.add_bytes(
+            buf.getvalue(),
+            orig_name=f"{default_name}_ref.jpg",
+            category=cat,
+            name=custom_name,
+        )
+
+    @app.patch("/api/develop/references/{filename}")
+    def update_color_reference(filename: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Update display name, category, or favorite flag of a saved Color Reference."""
+        updated = ref_library.update_item(
+            filename,
+            name=body.get("name") if "name" in body else None,
+            category=body.get("category") if "category" in body else None,
+            favorite=body.get("favorite") if "favorite" in body else None,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Reference not found")
+        return updated
+
+    @app.get("/api/develop/references/{filename}/image")
+    def get_color_reference_image(filename: str) -> FileResponse:
+        """Serve a saved Color Reference image with safe path validation."""
+        target = ref_library.resolve_image_path(filename)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Reference image not found")
+        return FileResponse(str(target), headers={"Cache-Control": "public, max-age=3600"})
+
+    @app.delete("/api/develop/references/{filename}")
+    def delete_color_reference(filename: str) -> dict[str, Any]:
+        """Delete a saved Color Reference image and metadata entry."""
+        if not ref_library.delete_item(filename):
+            raise HTTPException(status_code=404, detail="Reference not found")
+        return {"deleted": filename}
 
     @app.post("/api/develop/backdrop/upload")
     async def upload_backdrop_image(file: UploadFile = File(...)) -> dict[str, Any]:

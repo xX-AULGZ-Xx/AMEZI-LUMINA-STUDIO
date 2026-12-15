@@ -1,32 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
-  Camera,
   ChevronLeft,
   ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
   Crop,
-  Folder,
   FolderPlus,
   Grid2X2,
-  HardDrive,
   LayoutGrid,
   Maximize2,
   Plus,
-  RefreshCw,
   Search,
   Share2,
   Sparkles,
   Star,
-  Tag,
   Trash2,
   Upload,
-  Usb,
   X,
 } from "lucide-react";
 import { studioApi } from "../api/client";
 import { AiBatchMatchModal } from "../components/AiBatchMatchModal";
+import { LibraryLeftSidebar } from "../components/LibraryLeftSidebar";
+import { LibraryRightSidebar } from "../components/LibraryRightSidebar";
 import { LoupeInfoOverlay } from "../components/LoupeInfoOverlay";
 import { PhotoContextMenu, type PhotoContextMenuState } from "../components/PhotoContextMenu";
 import { ResizeHandle } from "../components/ResizeHandle";
@@ -67,6 +63,8 @@ export const LibraryView: React.FC = () => {
   );
   const {
     items,
+    allFetchedItems,
+    totalCatalogCount,
     folders,
     collections,
     activeId,
@@ -76,6 +74,7 @@ export const LibraryView: React.FC = () => {
     filterRating,
     filterFlag,
     filterColor,
+    filterEdited,
     sortBy,
     sortDir,
     searchQuery,
@@ -141,9 +140,6 @@ export const LibraryView: React.FC = () => {
   }, [galleryModalOpen]);
 
   const [isDragging, setIsDragging] = useState(false);
-  const [newColName, setNewColName] = useState("");
-  const [newColSmart, setNewColSmart] = useState(false);
-  const [newKeyword, setNewKeyword] = useState("");
   const [thumbBust, setThumbBust] = useState(0);
   const [refreshingThumbs, setRefreshingThumbs] = useState(false);
 
@@ -268,7 +264,29 @@ export const LibraryView: React.FC = () => {
   };
   const [thumbSize, setThumbSize] = useState(190);
   const [loupeImgSize, setLoupeImgSize] = useState({ width: 0, height: 0 });
-  const rejectedCount = items.filter((it) => it.pickFlag === "reject").length;
+  const pickedCount = useMemo(
+    () => allFetchedItems.filter((it) => it.pickFlag === "pick").length,
+    [allFetchedItems]
+  );
+  const editedCount = useMemo(
+    () => allFetchedItems.filter((it) => getRecipeEditStatus(it.recipe).anyEdited).length,
+    [allFetchedItems]
+  );
+  const rejectedCount = useMemo(
+    () => allFetchedItems.filter((it) => it.pickFlag === "reject").length,
+    [allFetchedItems]
+  );
+  const catalogKeywords = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const it of allFetchedItems) {
+      for (const kw of it.keywords) {
+        counts.set(kw, (counts.get(kw) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([kw]) => kw);
+  }, [allFetchedItems]);
   const hasCullData = items.some((it) => Boolean(it.cullInfo));
   const visibleItems = items.filter((it) => {
     if (cullFilter === "all") return true;
@@ -312,7 +330,6 @@ export const LibraryView: React.FC = () => {
       setCullBusy(false);
     }
   };
-  const activeCollectionObj = collections.find((c) => c.id === activeCollectionId) ?? null;
   const zoomPan = useZoomPan({
     minScale: 0.1,
     maxScale: 8.0,
@@ -642,231 +659,99 @@ export const LibraryView: React.FC = () => {
         </div>
       )}
 
-      {/* Left Sidebar: Catalog & Collections */}
+      {/* Left Sidebar: Lightroom Classic-style Catalog, Folder Tree & Collections */}
       {leftOpen && (
-        <aside className="sidebar-left" style={{ width: effectiveLeft }}>
-        <div className="panel-section">
-          <div className="panel-title">Catalog</div>
-          <div
-            className={`list-item ${activeCollectionId === null && activeFolder === null ? "active" : ""}`}
-            onClick={() => setFilter({ collectionId: null, folder: null })}
-          >
-            <span>All Photographs</span>
-            <span>{items.length}</span>
-          </div>
-          <button
-            className="btn"
-            style={{ width: "100%", justifyContent: "center", marginTop: 8, fontSize: 11 }}
-            disabled={refreshingThumbs || items.length === 0}
-            onClick={async () => {
-              setRefreshingThumbs(true);
-              try {
-                await studioApi.refreshCameraThumbs();
-                setThumbBust((b) => b + 1);
-              } finally {
-                setRefreshingThumbs(false);
-              }
-            }}
-            title="Update all RAW thumbnails in Library to match exact back-of-camera LCD colors"
-          >
-            <Camera size={13} />{" "}
-            {refreshingThumbs ? "Refreshing Camera Thumbs..." : "Refresh Camera Thumbs"}
-          </button>
-          <button
-            className="btn"
-            style={{
-              width: "100%",
-              justifyContent: "center",
-              marginTop: 6,
-              fontSize: 11,
-              color: rejectedCount > 0 ? "#f87171" : "var(--text-2)",
-            }}
-            disabled={rejectedCount === 0}
-            onClick={() => {
-              setDeleteFromDisk(false);
-              setDeleteDialog({ mode: "rejected", count: rejectedCount });
-            }}
-            title="Remove all X-rejected photos from catalog"
-          >
-            <Trash2 size={12} /> Delete Rejected ({rejectedCount})
-          </button>
-        </div>
-
-        {/* Real Disk Folders Panel */}
-        <div className="panel-section">
-          <div className="panel-title">Folders ({folders.length})</div>
-          {folders.length === 0 ? (
-            <div style={{ fontSize: 11, color: "var(--text-2)" }}>No folders imported yet.</div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 2, maxHeight: 150, overflowY: "auto" }}>
-              {folders.map((f) => (
-                <div
-                  key={f.path}
-                  className={`list-item ${activeFolder === f.path ? "active" : ""}`}
-                  onClick={() =>
-                    setFilter({
-                      folder: activeFolder === f.path ? null : f.path,
-                      collectionId: null,
-                    })
-                  }
-                  title={f.path}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    <Folder size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{f.name}</span>
-                  </span>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                    <span style={{ fontSize: 10, color: "var(--text-2)" }}>{f.count}</span>
-                    <button
-                      className="btn"
-                      style={{ padding: "1px 3px", border: "none", background: "transparent", color: "var(--text-2)" }}
-                      disabled={syncingFolder === f.path}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSyncingFolder(f.path);
-                        void studioApi
-                          .syncFolder(f.path, false, false)
-                          .then(async (res) => {
-                            await refreshCatalog();
-                            if (res.added > 0) {
-                              window.dispatchEvent(new CustomEvent("amezi:preview-queue-wake"));
-                            }
-                            const msg =
-                              res.added > 0
-                                ? `Synced +${res.added} new photo${res.added > 1 ? "s" : ""} from ${f.name}`
-                                : `${f.name} is already up to date`;
-                            useToastStore.getState().pushToast({
-                              kind: res.added > 0 ? "success" : "info",
-                              title: "Folder Synced",
-                              message: msg,
-                              sound: true,
-                            });
-                          })
-                          .finally(() => setSyncingFolder(null));
-                      }}
-                      title={`Synchronize Folder "${f.name}" — detect & import new photos on disk`}
-                    >
-                      <RefreshCw size={10} />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {localDrives.length > 0 && (
-            <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-              <div style={{ fontSize: 10, fontWeight: 700, color: "var(--text-2)", marginBottom: 4 }}>
-                LOCAL DRIVES &amp; SD CARDS
-              </div>
-              {localDrives.map((d) => (
-                <div
-                  key={d.path}
-                  className="list-item"
-                  onClick={() => setImportModalOpen(true, d.path)}
-                  title={`Open Import Studio at ${d.path}`}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {d.driveType === "removable" ? (
-                      <Usb size={12} color="#fbbf24" style={{ flexShrink: 0 }} />
-                    ) : (
-                      <HardDrive size={12} color="var(--text-2)" style={{ flexShrink: 0 }} />
-                    )}
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{d.name}</span>
-                  </span>
-                  {d.driveType === "removable" && (
-                    <span style={{ fontSize: 9, color: "#fbbf24", fontWeight: 700 }}>SD</span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="panel-section">
-          <div className="panel-title">Collections &amp; Smart</div>
-          {collections.map((c) => (
-            <div
-              key={c.id}
-              className={`list-item ${activeCollectionId === c.id ? "active" : ""}`}
-              onClick={() => setFilter({ collectionId: c.id, folder: null })}
-            >
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {c.name}
-              </span>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                <span style={{ fontSize: 9, color: c.isSmart ? "var(--accent)" : "var(--text-2)" }}>
-                  {c.isSmart ? "SMART" : "SET"}
-                </span>
-                {!c.isSmart && selectedIds.length > 0 && (
-                  <button
-                    className="btn"
-                    style={{ padding: "1px 4px", fontSize: 10, border: "none", background: "transparent", color: "var(--accent)" }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void addSelectedToCollection(c.id);
-                    }}
-                    title={`Add ${selectedIds.length} selected photo(s) to "${c.name}"`}
-                  >
-                    <Plus size={11} />
-                  </button>
-                )}
-                <button
-                  className="btn"
-                  style={{ padding: "1px 3px", fontSize: 10, border: "none", background: "transparent", color: "#f87171" }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void deleteCollection(c.id);
-                  }}
-                  title={`Delete collection "${c.name}"`}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            </div>
-          ))}
-          {activeCollectionObj && !activeCollectionObj.isSmart && selectedIds.length > 0 && (
-            <button
-              className="btn"
-              style={{ width: "100%", justifyContent: "center", marginTop: 6, fontSize: 10 }}
-              onClick={() => void removeSelectedFromCollection(activeCollectionObj.id)}
-            >
-              Remove Selected ({selectedIds.length}) from "{activeCollectionObj.name}"
-            </button>
-          )}
-          <div style={{ display: "flex", gap: 4, marginTop: 8 }}>
-            <input
-              className="input"
-              placeholder={newColSmart ? "New 4★ Smart Set..." : "New Manual Set..."}
-              value={newColName}
-              onChange={(e) => setNewColName(e.target.value)}
-            />
-            <button
-              className={`btn ${newColSmart ? "btn-primary" : ""}`}
-              style={{ padding: "3px 6px", fontSize: 10 }}
-              onClick={() => setNewColSmart((v) => !v)}
-              title="Toggle Manual Collection vs 4★ Smart Collection"
-            >
-              {newColSmart ? "4★" : "Set"}
-            </button>
-            <button
-              className="btn"
-              onClick={() => {
-                if (!newColName.trim()) return;
-                void createCollection(
-                  newColName.trim(),
-                  newColSmart,
-                  newColSmart ? { minRating: 4 } : undefined
-                );
-                setNewColName("");
-              }}
-              title="Create Collection"
-            >
-              <Plus size={13} />
-            </button>
-          </div>
-        </div>
-      </aside>
+        <LibraryLeftSidebar
+          width={effectiveLeft}
+          totalCatalogCount={totalCatalogCount}
+          currentItemsCount={items.length}
+          pickedCount={pickedCount}
+          editedCount={editedCount}
+          rejectedCount={rejectedCount}
+          folders={folders}
+          localDrives={localDrives}
+          collections={collections}
+          activeCollectionId={activeCollectionId}
+          activeFolder={activeFolder}
+          filterFlag={filterFlag}
+          filterEdited={filterEdited}
+          selectedIds={selectedIds}
+          refreshingThumbs={refreshingThumbs}
+          syncingFolder={syncingFolder}
+          onSelectAllPhotos={() =>
+            setFilter({ collectionId: null, folder: null, flag: "", edited: "all" })
+          }
+          onSelectPicked={() =>
+            setFilter({
+              collectionId: null,
+              folder: null,
+              flag: filterFlag === "pick" ? "" : "pick",
+              edited: "all",
+            })
+          }
+          onSelectEdited={() =>
+            setFilter({
+              collectionId: null,
+              folder: null,
+              flag: "",
+              edited: filterEdited === "edited" ? "all" : "edited",
+            })
+          }
+          onSelectRejected={() =>
+            setFilter({
+              collectionId: null,
+              folder: null,
+              flag: filterFlag === "reject" ? "" : "reject",
+              edited: "all",
+            })
+          }
+          onRefreshCameraThumbs={async () => {
+            setRefreshingThumbs(true);
+            try {
+              await studioApi.refreshCameraThumbs();
+              setThumbBust((b) => b + 1);
+            } finally {
+              setRefreshingThumbs(false);
+            }
+          }}
+          onDeleteRejected={() => {
+            setDeleteFromDisk(false);
+            setDeleteDialog({ mode: "rejected", count: rejectedCount });
+          }}
+          onSelectFolder={(folderPath) =>
+            setFilter({ folder: folderPath, collectionId: null })
+          }
+          onSyncFolder={(f) => {
+            setSyncingFolder(f.path);
+            void studioApi
+              .syncFolder(f.path, false, false)
+              .then(async (res) => {
+                await refreshCatalog();
+                if (res.added > 0) {
+                  window.dispatchEvent(new CustomEvent("amezi:preview-queue-wake"));
+                }
+                const msg =
+                  res.added > 0
+                    ? `Synced +${res.added} new photo${res.added > 1 ? "s" : ""} from ${f.name}`
+                    : `${f.name} is already up to date`;
+                useToastStore.getState().pushToast({
+                  kind: res.added > 0 ? "success" : "info",
+                  title: "Folder Synced",
+                  message: msg,
+                  sound: true,
+                });
+              })
+              .finally(() => setSyncingFolder(null));
+          }}
+          onOpenImportAt={(drivePath) => setImportModalOpen(true, drivePath)}
+          onSelectCollection={(id) => setFilter({ collectionId: id, folder: null })}
+          onAddSelectedToCollection={(id) => void addSelectedToCollection(id)}
+          onRemoveSelectedFromCollection={(id) => void removeSelectedFromCollection(id)}
+          onDeleteCollection={(id) => void deleteCollection(id)}
+          onCreateCollection={(name, isSmart) =>
+            void createCollection(name, isSmart, isSmart ? { minRating: 4 } : undefined)
+          }
+        />
       )}
 
       <ResizeHandle
@@ -2115,106 +2000,50 @@ export const LibraryView: React.FC = () => {
         onResetSize={() => setRightWidth(300)}
       />
 
-      {/* Right Sidebar: EXIF Metadata & Keyword Tagger */}
+      {/* Right Sidebar: Lightroom Classic-style Histogram, Quick Actions, Keywording & Metadata */}
       {rightOpen && (
-        <aside className="sidebar-right" style={{ width: effectiveRight }}>
-        <div className="panel-section">
-          <div className="panel-title">Metadata &amp; EXIF</div>
-          {activeItem ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, color: "var(--text-1)" }}>
-              <div>
-                <strong>File:</strong> {activeItem.fileName} ({activeItem.copyName})
-              </div>
-              <div>
-                <strong>Dimensions:</strong> {activeItem.width} × {activeItem.height}
-              </div>
-              <div>
-                <strong>Camera:</strong> {activeItem.cameraModel ?? "—"}
-              </div>
-              <div>
-                <strong>Lens:</strong> {activeItem.lensModel ?? "—"}
-              </div>
-              <div>
-                <strong>Exposure:</strong>{" "}
-                {[
-                  activeItem.iso ? `ISO ${activeItem.iso}` : null,
-                  activeItem.aperture ? `f/${activeItem.aperture}` : null,
-                  activeItem.shutter ? `${activeItem.shutter}s` : null,
-                  activeItem.focalLength ? `${activeItem.focalLength}mm` : null,
-                ]
-                  .filter(Boolean)
-                  .join(" • ") || "—"}
-              </div>
-                {activeItem.clientNote && (
-                  <div
-                    style={{
-                      padding: "6px 8px",
-                      borderRadius: 6,
-                      background: "rgba(250,204,21,0.12)",
-                      border: "1px solid rgba(250,204,21,0.35)",
-                      color: "#fde68a",
-                      fontSize: 11.5,
-                    }}
-                  >
-                    <strong>Client Retouch Note:</strong> {activeItem.clientNote}
-                  </div>
-                )}
-              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                <button className="btn" onClick={() => void createVirtualCopy(activeItem.id)}>
-                  Create Virtual Copy
-                </button>
-                <button className="btn btn-primary" onClick={() => setMode("develop")}>
-                  Develop →
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div style={{ color: "var(--text-2)" }}>Select a photo to inspect metadata.</div>
-          )}
-        </div>
-
-        <div className="panel-section">
-          <div className="panel-title">Keywords</div>
-          {activeItem && (
-            <>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
-                {activeItem.keywords.map((kw) => (
-                  <span
-                    key={kw}
-                    style={{
-                      padding: "2px 7px",
-                      borderRadius: 999,
-                      background: "var(--bg-2)",
-                      border: "1px solid var(--border)",
-                      fontSize: 11,
-                    }}
-                  >
-                    #{kw}
-                  </span>
-                ))}
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  className="input"
-                  placeholder="Add keyword (e.g. wedding)"
-                  value={newKeyword}
-                  onChange={(e) => setNewKeyword(e.target.value)}
-                />
-                <button
-                  className="btn"
-                  onClick={() => {
-                    if (!newKeyword.trim()) return;
-                    void addKeyword(activeItem.assetId, newKeyword.trim());
-                    setNewKeyword("");
-                  }}
-                >
-                  <Tag size={13} />
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      </aside>
+        <LibraryRightSidebar
+          width={effectiveRight}
+          activeItem={activeItem}
+          activeThumbUrl={
+            activeItem
+              ? editedThumbById[activeItem.id] || studioApi.thumbUrl(activeItem.id, thumbBust)
+              : null
+          }
+          selectedCount={selectedIds.length}
+          catalogKeywords={catalogKeywords}
+          onCreateVirtualCopy={(id) => void createVirtualCopy(id)}
+          onOpenDevelop={() => setMode("develop")}
+          onOpenSyncModal={() => setSyncModalOpen(true)}
+          onSetPickFlag={(flag) => {
+            if (!activeItem) return;
+            const targets = selectedIds.length > 1 ? selectedIds : [activeItem.id];
+            if (targets.length > 1) {
+              void batchUpdateCulling(targets, { pickFlag: flag });
+            } else {
+              void updateCulling(activeItem.id, { pickFlag: flag });
+            }
+          }}
+          onSetRating={(rating) => {
+            if (!activeItem) return;
+            const targets = selectedIds.length > 1 ? selectedIds : [activeItem.id];
+            if (targets.length > 1) {
+              void batchUpdateCulling(targets, { rating });
+            } else {
+              void updateCulling(activeItem.id, { rating });
+            }
+          }}
+          onSetColorLabel={(colorLabel) => {
+            if (!activeItem) return;
+            const targets = selectedIds.length > 1 ? selectedIds : [activeItem.id];
+            if (targets.length > 1) {
+              void batchUpdateCulling(targets, { colorLabel });
+            } else {
+              void updateCulling(activeItem.id, { colorLabel });
+            }
+          }}
+          onAddKeyword={(assetId, kw) => void addKeyword(assetId, kw)}
+        />
       )}
       {/* Safe Remove / Delete Rejected Confirmation Modal */}
       {deleteDialog && (

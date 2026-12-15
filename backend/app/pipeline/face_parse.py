@@ -566,6 +566,7 @@ class FaceParseStage(PipelineStage):
     def __init__(self, registry: ModelRegistry) -> None:
         self.registry = registry
         self._mask_cache: dict[str, dict[str, np.ndarray]] = {}
+        self._engine_cache: dict[str, dict[str, str]] = {}
         self._cache_lock = threading.Lock()
 
     def run(self, img_rgb: np.ndarray, recipe: EditRecipe, ctx: PipelineContext) -> np.ndarray:
@@ -612,53 +613,63 @@ class FaceParseStage(PipelineStage):
 
         cache_key = f"{ctx.image_hash}:{img_rgb.shape[0]}x{img_rgb.shape[1]}" if ctx.image_hash else None
         cached = None
+        cached_engines: dict[str, str] = {}
         if cache_key:
             with self._cache_lock:
                 entry = self._mask_cache.get(cache_key)
                 if entry is not None:
                     cached = {k: v.copy() for k, v in entry.items()}
+                    cached_engines = dict(self._engine_cache.get(cache_key, {}))
 
         engines: list[str] = []
         if cached and "skin" in cached:
             ctx.masks.update(cached)
-            engines.append(ctx.metadata.get("cached_face_engine", "Cached Face Mask"))
+            face_tag = cached_engines.get("face") or f"BiSeNet AI ({self.registry.active_accelerator()})"
+            engines.append(f"{face_tag} · Instant")
         else:
             bisenet = self.registry.get_session("bisenet_face_parse")
             if bisenet is not None:
                 masks, n_faces = _run_bisenet_2stage(bisenet, self.registry, img_rgb, ctx=ctx)
-                tag = f"BiSeNet-GF{'+YuNet(' + str(n_faces) + ')' if n_faces > 0 else ''} ({self.registry.active_accelerator()})"
+                tag = f"BiSeNet{'+YuNet(' + str(n_faces) + ')' if n_faces > 0 else ''} ({self.registry.active_accelerator()})"
             else:
                 masks = _fallback_skin_masks(img_rgb)
-                tag = "Heuristic Skin Fallback"
+                tag = "Heuristic Skin"
             engines.append(tag)
             ctx.masks.update(masks)
             if cache_key:
                 with self._cache_lock:
                     if len(self._mask_cache) > 24:
-                        self._mask_cache.pop(next(iter(self._mask_cache)))
+                        evicted = next(iter(self._mask_cache))
+                        self._mask_cache.pop(evicted, None)
+                        self._engine_cache.pop(evicted, None)
                     self._mask_cache[cache_key] = {k: v.copy() for k, v in masks.items()}
+                    self._engine_cache[cache_key] = {"face": tag}
 
         if need_backdrop:
             if cached and "backdrop" in cached:
                 ctx.masks["backdrop"] = cached["backdrop"]
+                if cached_engines.get("backdrop"):
+                    engines.append(cached_engines["backdrop"])
             else:
                 rmbg = self.registry.get_session("rmbg_14_fp16")
                 if rmbg is not None:
                     bg_mask = _run_rmbg14_backdrop(rmbg, img_rgb)
-                    engines.append(f"RMBG-1.4-1024 ({self.registry.active_accelerator()})")
+                    bg_tag = f"RMBG-1.4 ({self.registry.active_accelerator()})"
                 else:
                     modnet = self.registry.get_session("modnet_portrait_matting")
                     if modnet is not None:
                         bg_mask = _run_modnet_backdrop(modnet, img_rgb)
-                        engines.append(f"MODNet-GF ({self.registry.active_accelerator()})")
+                        bg_tag = f"MODNet ({self.registry.active_accelerator()})"
                     else:
                         bg_mask = _fallback_studio_backdrop_mask(img_rgb)
-                        engines.append("Border Backdrop Fallback")
+                        bg_tag = "Border Backdrop"
+                engines.append(bg_tag)
                 ctx.masks["backdrop"] = bg_mask
                 if cache_key:
                     with self._cache_lock:
                         if cache_key in self._mask_cache:
                             self._mask_cache[cache_key]["backdrop"] = bg_mask.copy()
+                            self._engine_cache.setdefault(cache_key, {})["backdrop"] = bg_tag
 
             subject = np.clip(1.0 - ctx.masks["backdrop"], 0.0, 1.0)
             ctx.masks["subject"] = subject

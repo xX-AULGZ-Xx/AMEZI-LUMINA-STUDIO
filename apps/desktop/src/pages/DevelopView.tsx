@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bandage,
+  Camera,
   ChevronDown,
   ChevronRight,
   ClipboardCopy,
@@ -12,18 +13,26 @@ import {
   History,
   Layers,
   MoveHorizontal,
+  Palette,
   Pipette,
   Redo2,
   RefreshCw,
   Save,
+  RotateCcw,
   Sparkles,
   SplitSquareHorizontal,
+  Star,
   Undo2,
   Upload,
 } from "lucide-react";
-import { studioApi } from "../api/client";
+import {
+  studioApi,
+  type ColorReferenceCategory,
+  type ColorReferenceItem,
+} from "../api/client";
 import { AiBatchMatchModal } from "../components/AiBatchMatchModal";
 import { ColorGradingPanel } from "../components/ColorGradingPanel";
+import { ColorReferenceLibraryModal } from "../components/ColorReferenceLibraryModal";
 import {
   CropFloatingToolbar,
   CropFrameOverlay,
@@ -214,28 +223,39 @@ const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
     });
   };
   return (
-    <div className="panel-section" data-accent={accent}>
+    <div className={`panel-section${modified ? " is-modified" : ""}`} data-accent={accent}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
         <button className="accordion-header" onClick={toggleOpen}>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
+          >
             <span className="panel-accent-bar" aria-hidden="true" />
-            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            {title}
+            {open ? <ChevronDown size={13} style={{ flexShrink: 0 }} /> : <ChevronRight size={13} style={{ flexShrink: 0 }} />}
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {title}
+            </span>
             {modified && <span className="panel-modified-dot" title="Active adjustments in this panel" />}
           </span>
         </button>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
           {onReset && (
             <button
-              className="btn"
-              style={{ padding: "1px 6px", fontSize: 10, color: "var(--text-2)" }}
+              type="button"
+              className="btn panel-reset-btn"
+              style={{ padding: "2px 4px", fontSize: 10, color: "var(--text-2)", border: "none", background: "transparent" }}
               onClick={(e) => {
                 e.stopPropagation();
                 onReset();
               }}
               title={`Reset ${title} to defaults`}
             >
-              Reset
+              <RotateCcw size={11} />
             </button>
           )}
           {rightSlot}
@@ -245,6 +265,26 @@ const CollapsiblePanel: React.FC<CollapsiblePanelProps> = ({
     </div>
   );
 };
+
+const AiToggleSwitch: React.FC<{
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  title?: string;
+}> = ({ checked, onChange, title }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    className={`ai-switch${checked ? " on" : ""}`}
+    onClick={(e) => {
+      e.stopPropagation();
+      onChange(!checked);
+    }}
+    title={title}
+  >
+    <span className="ai-switch-knob" />
+  </button>
+);
 
 const WB_PRESETS: Record<RawSettings["wbPreset"], { kelvin: number; tint: number } | null> = {
   as_shot: { kelvin: 0, tint: 0 },
@@ -357,6 +397,9 @@ export const DevelopView: React.FC = () => {
   const skyInputRef = useRef<HTMLInputElement | null>(null);
   const [aiMatchModalOpen, setAiMatchModalOpen] = useState(false);
   const [skyLibrary, setSkyLibrary] = useState<{ filename: string; name: string; path: string }[]>([]);
+  const [colorReferences, setColorReferences] = useState<ColorReferenceItem[]>([]);
+  const [refLibraryOpen, setRefLibraryOpen] = useState(false);
+  const [savingCurrentRef, setSavingCurrentRef] = useState(false);
   const [skyModelInstalled, setSkyModelInstalled] = useState<boolean>(false);
   const [skyModelDownloading, setSkyModelDownloading] = useState<boolean>(false);
   const [lamaInstalled, setLamaInstalled] = useState<boolean>(false);
@@ -367,6 +410,10 @@ export const DevelopView: React.FC = () => {
     studioApi
       .listSkies()
       .then((res) => setSkyLibrary(res.skies))
+      .catch(() => {});
+    studioApi
+      .listColorReferences()
+      .then((res) => setColorReferences(res.references))
       .catch(() => {});
     studioApi
       .listModels()
@@ -420,6 +467,11 @@ export const DevelopView: React.FC = () => {
     isLinear: boolean;
   } | null>(null);
   const [aiEngineLabel, setAiEngineLabel] = useState<string | null>(null);
+  const [aiTelemetry, setAiTelemetry] = useState<{
+    timingMs: number | null;
+    cacheHits: number;
+    stageTrace: string;
+  } | null>(null);
   const [autoAi, setAutoAi] = useState(true);
   const [showMaskOverlay, setShowMaskOverlay] = useState(false);
   const aiAbortRef = useRef<AbortController | null>(null);
@@ -711,7 +763,12 @@ export const DevelopView: React.FC = () => {
   const [refPhotoId, setRefPhotoId] = useState<string | null>(_initDevSession.refPhotoId);
   const [refLayout, setRefLayout] = useState<"lr" | "tb">(_initDevSession.refLayout);
   const [refSyncZoom, setRefSyncZoom] = useState(_initDevSession.refSyncZoom);
-  const [refExternal, setRefExternal] = useState<{ file: File; url: string; name: string } | null>(null);
+  const [refExternal, setRefExternal] = useState<{
+    file?: File;
+    url: string;
+    name: string;
+    referencePath?: string;
+  } | null>(null);
   const [refLoadedUrl, setRefLoadedUrl] = useState<string | null>(null);
   const [refLoading, setRefLoading] = useState(false);
   const [refMatching, setRefMatching] = useState(false);
@@ -2710,6 +2767,11 @@ export const DevelopView: React.FC = () => {
         );
         if (controller.signal.aborted) return;
         setAiEngineLabel(res16.engine);
+        setAiTelemetry({
+          timingMs: res16.timingMs,
+          cacheHits: res16.cacheHits,
+          stageTrace: res16.stageTrace,
+        });
         setAiPreviewUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
           return null;
@@ -2721,7 +2783,7 @@ export const DevelopView: React.FC = () => {
           isLinear: res16.isLinear,
         });
       } else {
-        const { url, engine } = await studioApi.renderAiPreview(
+        const { url, engine, timingMs, cacheHits, stageTrace } = await studioApi.renderAiPreview(
           activeItem.id,
           targetRecipe,
           wantMask,
@@ -2733,6 +2795,7 @@ export const DevelopView: React.FC = () => {
           return;
         }
         setAiEngineLabel(engine);
+        setAiTelemetry({ timingMs, cacheHits, stageTrace });
         setAiBuffer16(null);
         setAiPreviewUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
@@ -2850,23 +2913,94 @@ export const DevelopView: React.FC = () => {
 
   useEffect(() => {
     return () => {
-      if (refExternal?.url) URL.revokeObjectURL(refExternal.url);
+      if (refExternal?.url && refExternal.url.startsWith("blob:")) {
+        URL.revokeObjectURL(refExternal.url);
+      }
     };
   }, [refExternal]);
+
+  const refreshColorReferences = async () => {
+    try {
+      const res = await studioApi.listColorReferences();
+      setColorReferences(res.references);
+    } catch {
+      // ignore
+    }
+  };
+
+  const applyColorReferenceItem = async (refItem: ColorReferenceItem) => {
+    const latest = getLatestRecipe();
+    const nextRecipe: EditRecipe = {
+      ...latest,
+      colorTransfer: {
+        ...(latest.colorTransfer ?? defaultColorTransfer()),
+        enabled: true,
+        referencePath: refItem.path,
+      },
+    };
+    await updateActiveRecipe(nextRecipe, true, `Color Transfer: ${refItem.name}`);
+    if (autoAi) scheduleAutoAi(nextRecipe);
+  };
+
+  const openColorReferenceCompare = (refItem: ColorReferenceItem) => {
+    setRefExternal((prev) => {
+      if (prev?.url && prev.url.startsWith("blob:")) URL.revokeObjectURL(prev.url);
+      return {
+        url: studioApi.colorReferenceImageUrl(refItem.filename),
+        name: refItem.name,
+        referencePath: refItem.path,
+      };
+    });
+    setRefCompareMode(true);
+  };
+
+  const handleUploadColorRefs = async (
+    files: File[],
+    category: ColorReferenceCategory = "custom",
+    applyLast = false
+  ) => {
+    let lastItem: ColorReferenceItem | null = null;
+    for (const f of files) {
+      lastItem = await studioApi.uploadColorReference(f, category);
+    }
+    await refreshColorReferences();
+    if (applyLast && lastItem) {
+      await applyColorReferenceItem(lastItem);
+    }
+  };
+
+  const handleSaveCurrentAsRef = async (category: ColorReferenceCategory = "custom") => {
+    if (!activeItem || savingCurrentRef) return;
+    setSavingCurrentRef(true);
+    try {
+      const saved = await studioApi.saveItemAsColorReference(activeItem.id, undefined, category);
+      await refreshColorReferences();
+      setSyncNotice(`Saved "${saved.name}" to Ref Library`);
+      setTimeout(() => setSyncNotice(null), 2500);
+    } finally {
+      setSavingCurrentRef(false);
+    }
+  };
 
   const handleMatchFromRef = async () => {
     if (!activeItem || refMatching) return;
     setRefMatching(true);
     try {
       if (refExternal) {
-        const uploaded = await studioApi.uploadColorReference(refExternal.file);
+        let refPath = refExternal.referencePath ?? null;
+        if (!refPath && refExternal.file) {
+          const uploaded = await studioApi.uploadColorReference(refExternal.file);
+          refPath = uploaded.path;
+          void refreshColorReferences();
+        }
+        if (!refPath) return;
         const latest = getLatestRecipe();
         const nextRecipe: EditRecipe = {
           ...latest,
           colorTransfer: {
             ...(latest.colorTransfer ?? defaultColorTransfer()),
             enabled: true,
-            referencePath: uploaded.path,
+            referencePath: refPath,
             strength: Math.max(latest.colorTransfer?.strength ?? 0, 0.65),
             protectSkin: true,
           },
@@ -6263,11 +6397,283 @@ export const DevelopView: React.FC = () => {
           </div>
           )}
 
-          {/* Kumoo-Style AI Portrait Retouch */}
+          {/* Meitu / Evoto-Style AI Studio Command Deck & Categorized AI Modules */}
           {showAi && (
           <div className="dev-group-ai">
+          {(() => {
+            const activeAiCount = [
+              recipe.retouch.enabled,
+              faceReshape.enabled,
+              bodyReshape.enabled,
+              backdropReplace.enabled,
+              aiDenoise.enabled,
+              lensBlur.enabled,
+              makeup.enabled,
+              relighting.enabled,
+              skyReplace.enabled,
+              colorTransfer.enabled,
+            ].filter(Boolean).length;
+            const meituPresets = [
+              {
+                id: "meitu_natural",
+                label: "Natural Glow",
+                sub: "Pore-safe · Soft V",
+                dot: "#f9a8d4",
+                retouch: {
+                  skinSmooth: 0.48,
+                  texturePreserve: 0.68,
+                  skinWhiten: 0.22,
+                  skinRosy: 0.18,
+                  evenSkinTone: 0.32,
+                  blemishRemoval: 0.45,
+                  darkCircleRemoval: 0.30,
+                  eyeBrighten: 0.25,
+                  teethWhiten: 0.22,
+                },
+                face: { enabled: true, faceSlim: 0.22, jawline: 0.18, cheekbone: 0.10, eyeEnlarge: 0.15, noseSlim: 0.12, smile: 0.0, chinLength: 0.0 },
+                makeup: null,
+              },
+              {
+                id: "korean_glow",
+                label: "Korean Glow",
+                sub: "Fair · Rosy · Lip",
+                dot: "#fda4af",
+                retouch: {
+                  skinSmooth: 0.56,
+                  texturePreserve: 0.62,
+                  skinWhiten: 0.38,
+                  skinRosy: 0.26,
+                  evenSkinTone: 0.40,
+                  blemishRemoval: 0.50,
+                  darkCircleRemoval: 0.34,
+                  eyeBrighten: 0.30,
+                  teethWhiten: 0.28,
+                },
+                face: { enabled: true, faceSlim: 0.28, jawline: 0.24, cheekbone: 0.14, eyeEnlarge: 0.22, noseSlim: 0.18, smile: 0.08, chinLength: 0.0 },
+                makeup: { enabled: true, preset: "korean_glow", lipAmount: 0.32, lipColor: "#d86b7a", lipGloss: 0.35, blushAmount: 0.26, blushColor: "#f08e9a", eyeshadowAmount: 0.16, eyeshadowColor: "#b88272", eyebrowAmount: 0.18, contourAmount: 0.15 },
+              },
+              {
+                id: "cosplay_glass",
+                label: "Cosplay Glass",
+                sub: "Porcelain · Big Eye",
+                dot: "#c084fc",
+                retouch: {
+                  skinSmooth: 0.65,
+                  texturePreserve: 0.55,
+                  skinWhiten: 0.45,
+                  skinRosy: 0.22,
+                  evenSkinTone: 0.45,
+                  blemishRemoval: 0.55,
+                  darkCircleRemoval: 0.40,
+                  eyeBrighten: 0.36,
+                  teethWhiten: 0.32,
+                },
+                face: { enabled: true, faceSlim: 0.35, jawline: 0.30, cheekbone: 0.18, eyeEnlarge: 0.32, noseSlim: 0.25, smile: 0.10, chinLength: 0.05 },
+                makeup: { enabled: true, preset: "cosplay_glass", lipAmount: 0.44, lipColor: "#d95b72", lipGloss: 0.55, blushAmount: 0.34, blushColor: "#f2859a", eyeshadowAmount: 0.25, eyeshadowColor: "#c8888a", eyebrowAmount: 0.22, contourAmount: 0.26 },
+              },
+              {
+                id: "clean_men",
+                label: "Clean Men",
+                sub: "Texture · Jawline",
+                dot: "#60a5fa",
+                retouch: {
+                  skinSmooth: 0.28,
+                  texturePreserve: 0.80,
+                  skinWhiten: 0.0,
+                  skinRosy: 0.0,
+                  evenSkinTone: 0.25,
+                  blemishRemoval: 0.55,
+                  darkCircleRemoval: 0.32,
+                  eyeBrighten: 0.16,
+                  teethWhiten: 0.20,
+                },
+                face: { enabled: true, faceSlim: 0.10, jawline: 0.16, cheekbone: 0.0, eyeEnlarge: 0.0, noseSlim: 0.08, smile: 0.0, chinLength: 0.0 },
+                makeup: null,
+              },
+            ];
+            return (
+              <div className="ai-deck">
+                <div className="ai-deck-top">
+                  <span className="ai-deck-title">
+                    <Sparkles size={13} color="#c084fc" />
+                    AI Studio
+                    {activeAiCount > 0 && (
+                      <span className="ai-active-pill">{activeAiCount} ON</span>
+                    )}
+                  </span>
+                  <div className="ai-deck-pills">
+                    <button
+                      type="button"
+                      className={`ai-mini-pill${autoAi ? " on" : ""}`}
+                      onClick={() => setAutoAi((v) => !v)}
+                      title="Auto-Apply AI preview after 350ms"
+                    >
+                      Auto
+                    </button>
+                    <button
+                      type="button"
+                      className={`ai-mini-pill${showMaskOverlay ? " on" : ""}`}
+                      onClick={() => {
+                        const nextMask = !showMaskOverlay;
+                        setShowMaskOverlay(nextMask);
+                        if (recipe.retouch.enabled) {
+                          void runAiRetouchPreview(recipe, nextMask);
+                        }
+                      }}
+                      title="Overlay AI Skin / Backdrop segmentation masks"
+                    >
+                      Mask
+                    </button>
+                    <button
+                      type="button"
+                      className="ai-mini-pill"
+                      onClick={() => {
+                        const latest = getLatestRecipe();
+                        const def = defaultRecipe();
+                        const nextRec: EditRecipe = {
+                          ...latest,
+                          retouch: {
+                            ...def.retouch,
+                            backdropClean: latest.retouch.backdropClean ?? 0,
+                            backdropWhiten: latest.retouch.backdropWhiten ?? 0,
+                          },
+                          faceReshape: defaultFaceReshape(),
+                          makeup: defaultMakeup(),
+                        };
+                        void updateActiveRecipe(nextRec, true, "Reset Meitu Beauty");
+                        scheduleAutoAi(nextRec);
+                      }}
+                      title="Reset Portrait Beauty (Skin, Face & Makeup)"
+                    >
+                      <RotateCcw size={10} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ai-preset-grid">
+                  {meituPresets.map((preset) => {
+                    const isActivePreset =
+                      (recipe.retouch.beautyPreset ?? "custom") === preset.id &&
+                      recipe.retouch.enabled;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`ai-preset-card${isActivePreset ? " active" : ""}`}
+                        onClick={() => {
+                          const latest = getLatestRecipe();
+                          const nextRec: EditRecipe = {
+                            ...latest,
+                            retouch: {
+                              ...latest.retouch,
+                              ...preset.retouch,
+                              enabled: true,
+                              masterStrength: latest.retouch.masterStrength ?? 1.0,
+                              beautyPreset: preset.id,
+                            },
+                            faceReshape: {
+                              ...(latest.faceReshape ?? defaultFaceReshape()),
+                              ...preset.face,
+                            },
+                            makeup: preset.makeup
+                              ? { ...defaultMakeup(), ...preset.makeup }
+                              : { ...defaultMakeup(), enabled: false },
+                          };
+                          void updateActiveRecipe(nextRec, true, `Meitu Preset: ${preset.label}`);
+                          if (autoAi) scheduleAutoAi(nextRec);
+                        }}
+                      >
+                        <span className="ai-preset-name">
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: "50%",
+                              background: preset.dot,
+                              flexShrink: 0,
+                            }}
+                          />
+                          {preset.label}
+                        </span>
+                        <span className="ai-preset-sub">{preset.sub}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <SliderControl
+                  label="Master Beauty"
+                  value={recipe.retouch.masterStrength ?? 1.0}
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  defaultValue={1.0}
+                  onChange={(v) => patchRetouch({ masterStrength: v })}
+                  onCommit={commitRetouch}
+                />
+
+                {aiEngineLabel && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 10,
+                      color: "var(--text-1)",
+                      marginTop: 5,
+                      padding: "4px 7px",
+                      borderRadius: 5,
+                      background: "rgba(255, 255, 255, 0.03)",
+                      border: "1px solid rgba(192, 132, 252, 0.22)",
+                      overflow: "hidden",
+                    }}
+                    title={
+                      aiTelemetry?.stageTrace
+                        ? `AI Engine: ${aiEngineLabel}\nStages: ${aiTelemetry.stageTrace}`
+                        : `Active AI Engine: ${aiEngineLabel}`
+                    }
+                  >
+                    <span
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: "50%",
+                        background: aiLoading ? "#fbbf24" : "#4ade80",
+                        boxShadow: aiLoading
+                          ? "0 0 5px rgba(251,191,36,0.7)"
+                          : "0 0 5px rgba(74,222,128,0.65)",
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      {aiEngineLabel === "Cached Face Mask"
+                        ? "AI Mask Ready · Instant"
+                        : aiEngineLabel}
+                      {aiTelemetry?.timingMs !== null && aiTelemetry?.timingMs !== undefined
+                        ? ` · ${aiTelemetry.timingMs}ms`
+                        : ""}
+                      {aiTelemetry && aiTelemetry.cacheHits > 0
+                        ? ` · ${aiTelemetry.cacheHits} cached`
+                        : ""}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <div className="ai-cat-divider">Portrait Beauty</div>
+
           <CollapsiblePanel
-            title="AI Portrait & Backdrop (Kumoo)"
+            panelId="ai_portrait_backdrop"
+            title="Skin & Portrait"
             defaultOpen={true}
             modified={recipe.retouch.enabled}
             onReset={() => {
@@ -6277,84 +6683,29 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={recipe.retouch.enabled}
-                onChange={(e) => {
-                  const enabled = e.target.checked;
+                title="Toggle Skin & Portrait AI"
+                onChange={(enabled) => {
                   const nextRecipe = { ...recipe, retouch: { ...recipe.retouch, enabled } };
                   void updateActiveRecipe(nextRecipe, true);
                   if (enabled && autoAi) {
                     scheduleAutoAi(nextRecipe);
                   } else if (!enabled) {
-                    setAiBuffer16(null);
-                    setAiPreviewUrl((prev) => {
-                      if (prev) URL.revokeObjectURL(prev);
-                      return null;
-                    });
+                    scheduleAutoAi(nextRecipe);
                   }
                 }}
               />
             }
           >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 8,
-                fontSize: 11,
-                color: "var(--text-1)",
-              }}
-            >
-              <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={autoAi}
-                  onChange={(e) => setAutoAi(e.target.checked)}
-                />
-                Auto-Apply (350ms)
-              </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={showMaskOverlay}
-                  onChange={(e) => {
-                    const nextMask = e.target.checked;
-                    setShowMaskOverlay(nextMask);
-                    if (recipe.retouch.enabled) {
-                      void runAiRetouchPreview(recipe, nextMask);
-                    }
-                  }}
-                />
-                Show AI Mask
-              </label>
-            </div>
-
-            {aiEngineLabel && (
-              <div
-                style={{
-                  fontSize: 10,
-                  color: "var(--accent)",
-                  marginBottom: 8,
-                  padding: "3px 6px",
-                  borderRadius: 4,
-                  background: "rgba(56, 189, 248, 0.08)",
-                  border: "1px solid rgba(56, 189, 248, 0.25)",
-                }}
-              >
-                Engine: {aiEngineLabel}
-              </div>
-            )}
-
             <SliderControl
-              label="Skin Smooth (Freq. Sep)"
+              label="Skin Smooth (Natural Glow)"
               value={recipe.retouch.skinSmooth}
               min={0}
               max={1}
               step={0.02}
               defaultValue={0.45}
-              onChange={(v) => patchRetouch({ skinSmooth: v })}
+              onChange={(v) => patchRetouch({ skinSmooth: v, beautyPreset: "custom" })}
               onCommit={commitRetouch}
             />
             <SliderControl
@@ -6364,7 +6715,27 @@ export const DevelopView: React.FC = () => {
               max={1}
               step={0.02}
               defaultValue={0.7}
-              onChange={(v) => patchRetouch({ texturePreserve: v })}
+              onChange={(v) => patchRetouch({ texturePreserve: v, beautyPreset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Skin Whiten (Translucent)"
+              value={recipe.retouch.skinWhiten ?? 0}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchRetouch({ skinWhiten: v, beautyPreset: "custom" })}
+              onCommit={commitRetouch}
+            />
+            <SliderControl
+              label="Rosy Glow (Peach Tone)"
+              value={recipe.retouch.skinRosy ?? 0}
+              min={0}
+              max={1}
+              step={0.02}
+              defaultValue={0}
+              onChange={(v) => patchRetouch({ skinRosy: v, beautyPreset: "custom" })}
               onCommit={commitRetouch}
             />
             <SliderControl
@@ -6492,8 +6863,10 @@ export const DevelopView: React.FC = () => {
 
           {/* Kumoo-Style AI Face Reshape (468-Point 3D Mesh) */}
           <CollapsiblePanel
-            title="AI Face Reshape (468-Pt)"
+            panelId="ai_face_reshape"
+            title="Face Reshape"
             defaultOpen={false}
+            modified={Boolean(faceReshape.enabled)}
             onReset={() => {
               const latest = getLatestRecipe();
               const next = {
@@ -6504,13 +6877,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={faceReshape.enabled}
-                onChange={(e) => {
+                title="Toggle Face Reshape AI"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    faceReshape: { ...faceReshape, enabled: e.target.checked },
+                    faceReshape: { ...faceReshape, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true);
                   scheduleAutoAi(nextRecipe);
@@ -6585,7 +6958,8 @@ export const DevelopView: React.FC = () => {
 
           {/* Phase 22: AI Body Reshape (Evoto / Kumoo Silhouette Liquify) */}
           <CollapsiblePanel
-            title="AI Body Reshape"
+            panelId="ai_body_reshape"
+            title="Body Reshape"
             defaultOpen={false}
             modified={Boolean(bodyReshape.enabled)}
             onReset={() => {
@@ -6598,13 +6972,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={bodyReshape.enabled}
-                onChange={(e) => {
+                title="Toggle Body Reshape AI"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    bodyReshape: { ...bodyReshape, enabled: e.target.checked },
+                    bodyReshape: { ...bodyReshape, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "AI Body Reshape");
                   scheduleAutoAi(nextRecipe);
@@ -6703,9 +7077,12 @@ export const DevelopView: React.FC = () => {
             )}
           </CollapsiblePanel>
 
+          <div className="ai-cat-divider">Scene &amp; Enhancement</div>
+
           {/* Phase 22: AI Studio Backdrop Replacement (MODNet Matte + Spill Suppression) */}
           <CollapsiblePanel
-            title="AI Backdrop Replace"
+            panelId="ai_backdrop_replace"
+            title="Backdrop Replace"
             defaultOpen={false}
             modified={Boolean(backdropReplace.enabled)}
             onReset={() => {
@@ -6718,13 +7095,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={backdropReplace.enabled}
-                onChange={(e) => {
+                title="Toggle Backdrop Replace AI"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    backdropReplace: { ...backdropReplace, enabled: e.target.checked },
+                    backdropReplace: { ...backdropReplace, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "AI Backdrop Replace");
                   scheduleAutoAi(nextRecipe);
@@ -6942,6 +7319,7 @@ export const DevelopView: React.FC = () => {
 
           {/* Phase 21: AI Denoise (Luminance + Color + Edge-Preserving Detail Recovery) */}
           <CollapsiblePanel
+            panelId="ai_denoise"
             title="AI Denoise"
             defaultOpen={false}
             modified={Boolean(aiDenoise.enabled)}
@@ -6952,13 +7330,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={aiDenoise.enabled}
-                onChange={(e) => {
+                title="Toggle AI Denoise"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    aiDenoise: { ...aiDenoise, enabled: e.target.checked },
+                    aiDenoise: { ...aiDenoise, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "AI Denoise");
                   scheduleAutoAi(nextRecipe);
@@ -7000,7 +7378,8 @@ export const DevelopView: React.FC = () => {
 
           {/* Phase 21: AI Lens Blur / Creamy Bokeh (Hybrid Depth Map + Click-to-Focus) */}
           <CollapsiblePanel
-            title="AI Lens Blur (Bokeh)"
+            panelId="ai_lens_blur"
+            title="Lens Blur (Bokeh)"
             defaultOpen={false}
             modified={Boolean(lensBlur.enabled)}
             onReset={() => {
@@ -7011,13 +7390,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={lensBlur.enabled}
-                onChange={(e) => {
+                title="Toggle AI Lens Blur"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    lensBlur: { ...lensBlur, enabled: e.target.checked },
+                    lensBlur: { ...lensBlur, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "AI Lens Blur");
                   scheduleAutoAi(nextRecipe);
@@ -7100,9 +7479,12 @@ export const DevelopView: React.FC = () => {
             </label>
           </CollapsiblePanel>
 
+          <div className="ai-cat-divider">Makeup, Light &amp; Sky</div>
+
           {/* Phase 22B: AI Virtual Makeup (6 Presets + Per-Part Controls) */}
           <CollapsiblePanel
-            title="AI Virtual Makeup"
+            panelId="ai_virtual_makeup"
+            title="Virtual Makeup"
             defaultOpen={false}
             modified={Boolean(makeup.enabled)}
             onReset={() => {
@@ -7112,13 +7494,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={makeup.enabled}
-                onChange={(e) => {
+                title="Toggle Virtual Makeup AI"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    makeup: { ...makeup, enabled: e.target.checked },
+                    makeup: { ...makeup, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "AI Virtual Makeup");
                   scheduleAutoAi(nextRecipe);
@@ -7306,7 +7688,8 @@ export const DevelopView: React.FC = () => {
 
           {/* Phase 22B: 3D Studio Relighting (5 Lighting Presets + Click-to-Place Key Light) */}
           <CollapsiblePanel
-            title="3D Studio Relighting"
+            panelId="ai_studio_relighting"
+            title="3D Relighting"
             defaultOpen={false}
             modified={Boolean(relighting.enabled)}
             onReset={() => {
@@ -7317,13 +7700,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={relighting.enabled}
-                onChange={(e) => {
+                title="Toggle 3D Relighting"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    relighting: { ...relighting, enabled: e.target.checked },
+                    relighting: { ...relighting, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "3D Studio Relighting");
                   scheduleAutoAi(nextRecipe);
@@ -7476,7 +7859,8 @@ export const DevelopView: React.FC = () => {
 
           {/* Phase 22C-V2: Pro AI Sky Replacement (U-2-Net ONNX + Guided Matting + Sky Library) */}
           <CollapsiblePanel
-            title="AI Sky Replacement"
+            panelId="ai_sky_replacement"
+            title="Sky Replacement"
             defaultOpen={false}
             modified={Boolean(skyReplace.enabled)}
             onReset={() => {
@@ -7486,13 +7870,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={skyReplace.enabled}
-                onChange={(e) => {
+                title="Toggle Sky Replacement AI"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    skyReplace: { ...skyReplace, enabled: e.target.checked },
+                    skyReplace: { ...skyReplace, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true, "AI Sky Replacement");
                   scheduleAutoAi(nextRecipe);
@@ -7889,7 +8273,8 @@ export const DevelopView: React.FC = () => {
 
           {/* AI Color Transfer (Skin-Protected CIE LAB) */}
           <CollapsiblePanel
-            title="AI Color Transfer"
+            panelId="ai_color_transfer"
+            title="Color Transfer"
             defaultOpen={false}
             modified={Boolean(colorTransfer.enabled)}
             onReset={() => {
@@ -7899,13 +8284,13 @@ export const DevelopView: React.FC = () => {
               scheduleAutoAi(next);
             }}
             rightSlot={
-              <input
-                type="checkbox"
+              <AiToggleSwitch
                 checked={colorTransfer.enabled}
-                onChange={(e) => {
+                title="Toggle Color Transfer AI"
+                onChange={(enabled) => {
                   const nextRecipe = {
                     ...recipe,
-                    colorTransfer: { ...colorTransfer, enabled: e.target.checked },
+                    colorTransfer: { ...colorTransfer, enabled },
                   };
                   void updateActiveRecipe(nextRecipe, true);
                   scheduleAutoAi(nextRecipe);
@@ -7917,32 +8302,147 @@ export const DevelopView: React.FC = () => {
               ref={refInputRef}
               type="file"
               accept="image/*"
+              multiple
               style={{ display: "none" }}
               onChange={async (e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                const uploaded = await studioApi.uploadColorReference(file);
-                const nextRecipe = {
-                  ...recipe,
-                  colorTransfer: {
-                    ...colorTransfer,
-                    enabled: true,
-                    referencePath: uploaded.path,
-                  },
-                };
-                await updateActiveRecipe(nextRecipe, true);
-                if (autoAi) scheduleAutoAi(nextRecipe);
+                const files = e.target.files ? Array.from(e.target.files) : [];
+                if (files.length === 0) return;
+                await handleUploadColorRefs(files, "custom", true);
                 e.target.value = "";
               }}
             />
-            <button
-              className="btn"
-              style={{ width: "100%", justifyContent: "center", marginBottom: 8 }}
-              onClick={() => refInputRef.current?.click()}
-            >
-              <Upload size={13} />{" "}
-              {colorTransfer.referencePath ? "Change Reference Photo" : "Upload Reference Photo"}
-            </button>
+            <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                style={{ flex: 1, justifyContent: "center", fontSize: 10.5, padding: "4px 6px" }}
+                onClick={() => refInputRef.current?.click()}
+                title="Upload one or more Reference Photos"
+              >
+                <Upload size={11} /> Upload
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!activeItem || savingCurrentRef}
+                style={{ flex: 1, justifyContent: "center", fontSize: 10.5, padding: "4px 6px" }}
+                onClick={() => void handleSaveCurrentAsRef("custom")}
+                title="Save current edited photo into Ref Library"
+              >
+                <Camera size={11} /> {savingCurrentRef ? "Saving..." : "Save Ref"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ flex: 1, justifyContent: "center", fontSize: 10.5, padding: "4px 6px" }}
+                onClick={() => setRefLibraryOpen(true)}
+                title="Open Full Color Reference Library"
+              >
+                <Palette size={11} /> Library ({colorReferences.length})
+              </button>
+            </div>
+
+            {colorReferences.length > 0 && (
+              <div style={{ marginBottom: 8 }}>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(3, 1fr)",
+                    gap: 5,
+                  }}
+                >
+                  {colorReferences.slice(0, 9).map((refItem) => {
+                    const isActiveRef =
+                      colorTransfer.enabled &&
+                      Boolean(colorTransfer.referencePath) &&
+                      colorTransfer.referencePath?.toLowerCase() === refItem.path.toLowerCase();
+                    return (
+                      <div
+                        key={refItem.filename}
+                        style={{
+                          position: "relative",
+                          borderRadius: 5,
+                          overflow: "hidden",
+                          border: isActiveRef
+                            ? "2px solid #c084fc"
+                            : "1px solid var(--border)",
+                          background: "#0b0d12",
+                          cursor: "pointer",
+                        }}
+                        title={`${refItem.name} (${refItem.category}) — Click to apply Color Transfer`}
+                        onClick={() => void applyColorReferenceItem(refItem)}
+                      >
+                        <div style={{ aspectRatio: "4 / 3", position: "relative" }}>
+                          <img
+                            src={studioApi.colorReferenceImageUrl(refItem.filename)}
+                            alt={refItem.name}
+                            loading="lazy"
+                            style={{
+                              width: "100%",
+                              height: "100%",
+                              objectFit: "cover",
+                              display: "block",
+                            }}
+                          />
+                          {refItem.favorite && (
+                            <Star
+                              size={9}
+                              fill="#fbbf24"
+                              color="#fbbf24"
+                              style={{ position: "absolute", top: 3, left: 3 }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            title={`Compare "${refItem.name}" in Ref Split View`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openColorReferenceCompare(refItem);
+                            }}
+                            style={{
+                              position: "absolute",
+                              top: 2,
+                              right: 2,
+                              width: 17,
+                              height: 17,
+                              borderRadius: 3,
+                              border: "none",
+                              background: "rgba(0,0,0,0.68)",
+                              color: "#93c5fd",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              cursor: "pointer",
+                              padding: 0,
+                            }}
+                          >
+                            <Columns2 size={10} />
+                          </button>
+                        </div>
+                        <div style={{ display: "flex", height: 4, width: "100%" }}>
+                          {(refItem.palette.length > 0 ? refItem.palette : ["#475569"]).map(
+                            (hex, idx) => (
+                              <span key={`${hex}-${idx}`} style={{ flex: 1, background: hex }} />
+                            )
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {colorReferences.length > 9 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ width: "100%", justifyContent: "center", marginTop: 5, fontSize: 10 }}
+                    onClick={() => setRefLibraryOpen(true)}
+                  >
+                    View all {colorReferences.length} references in Library →
+                  </button>
+                )}
+              </div>
+            )}
+
             {colorTransfer.referencePath && (
               <div
                 style={{
@@ -7955,7 +8455,7 @@ export const DevelopView: React.FC = () => {
                 }}
                 title={colorTransfer.referencePath}
               >
-                Ref: {colorTransfer.referencePath.split(/[\\/]/).pop()}
+                Active Ref: {colorTransfer.referencePath.split(/[\\/]/).pop()}
               </div>
             )}
             <SliderControl
@@ -9070,6 +9570,36 @@ export const DevelopView: React.FC = () => {
             ? selectedTargets
             : items.filter((it) => it.id !== activeItem.id);
         })()}
+      />
+
+      <ColorReferenceLibraryModal
+        open={refLibraryOpen}
+        references={colorReferences}
+        activeReferencePath={colorTransfer.enabled ? colorTransfer.referencePath : null}
+        canSaveCurrent={Boolean(activeItem)}
+        savingCurrent={savingCurrentRef}
+        onClose={() => setRefLibraryOpen(false)}
+        onApplyReference={(refItem) => {
+          void applyColorReferenceItem(refItem);
+        }}
+        onCompareReference={(refItem) => {
+          openColorReferenceCompare(refItem);
+          setRefLibraryOpen(false);
+        }}
+        onUploadFiles={async (files, category) => {
+          await handleUploadColorRefs(files, category, false);
+        }}
+        onSaveCurrentPhoto={async (category) => {
+          await handleSaveCurrentAsRef(category);
+        }}
+        onUpdateReference={async (filename, patch) => {
+          await studioApi.updateColorReference(filename, patch);
+          await refreshColorReferences();
+        }}
+        onDeleteReference={async (filename) => {
+          await studioApi.deleteColorReference(filename);
+          await refreshColorReferences();
+        }}
       />
     </div>
   );

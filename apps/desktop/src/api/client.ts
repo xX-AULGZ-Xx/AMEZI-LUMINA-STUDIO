@@ -67,6 +67,24 @@ function _proxy16Key(vcId: string, maxEdge: number, profile?: string, amount?: n
   return `${vcId}:${maxEdge}:${profile ?? ""}:${amount ?? ""}`;
 }
 
+export type ColorReferenceCategory =
+  | "portrait"
+  | "film"
+  | "wedding"
+  | "night"
+  | "cosplay"
+  | "custom";
+
+export interface ColorReferenceItem {
+  filename: string;
+  name: string;
+  path: string;
+  category: ColorReferenceCategory;
+  favorite: boolean;
+  palette: string[];
+  createdAt: number;
+}
+
 export const studioApi = {
   thumbUrl: (vcId: string, bust?: number) =>
     `${API_BASE}/api/media/${vcId}/thumb${bust ? `?v=${bust}` : ""}`,
@@ -1306,7 +1324,7 @@ export const studioApi = {
     showMaskOverlay = false,
     signal?: AbortSignal,
     maxEdge = 2048
-  ): Promise<{ url: string; engine: string }> => {
+  ): Promise<{ url: string; engine: string; timingMs: number | null; cacheHits: number; stageTrace: string }> => {
     const res = await fetch(`${API_BASE}/api/develop/${vcId}/render-ai`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1321,8 +1339,12 @@ export const studioApi = {
     });
     if (!res.ok) throw new Error(`AI render failed (${res.status})`);
     const engine = res.headers.get("X-AI-Engine") ?? "Local AI";
+    const timingRaw = res.headers.get("X-AI-Timing-Ms");
+    const timingMs = timingRaw !== null ? Number(timingRaw) : null;
+    const cacheHits = Number(res.headers.get("X-AI-Cache-Hits") ?? 0);
+    const stageTrace = res.headers.get("X-AI-Stage-Trace") ?? "";
     const blob = await res.blob();
-    return { url: URL.createObjectURL(blob), engine };
+    return { url: URL.createObjectURL(blob), engine, timingMs, cacheHits, stageTrace };
   },
 
   renderAiPreview16: async (
@@ -1331,7 +1353,16 @@ export const studioApi = {
     showMaskOverlay = false,
     signal?: AbortSignal,
     maxEdge = 2048
-  ): Promise<{ width: number; height: number; data: Uint16Array; isLinear: boolean; engine: string }> => {
+  ): Promise<{
+    width: number;
+    height: number;
+    data: Uint16Array;
+    isLinear: boolean;
+    engine: string;
+    timingMs: number | null;
+    cacheHits: number;
+    stageTrace: string;
+  }> => {
     const res = await fetch(`${API_BASE}/api/develop/${vcId}/render-ai`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1349,20 +1380,60 @@ export const studioApi = {
     const height = Number(res.headers.get("X-Image-Height") ?? 0);
     const isLinear = (res.headers.get("X-Color-Encoding") ?? "linear") === "linear";
     const engine = res.headers.get("X-AI-Engine") ?? "Local AI";
+    const timingRaw = res.headers.get("X-AI-Timing-Ms");
+    const timingMs = timingRaw !== null ? Number(timingRaw) : null;
+    const cacheHits = Number(res.headers.get("X-AI-Cache-Hits") ?? 0);
+    const stageTrace = res.headers.get("X-AI-Stage-Trace") ?? "";
     const buf = await res.arrayBuffer();
-    return { width, height, data: new Uint16Array(buf), isLinear, engine };
+    return { width, height, data: new Uint16Array(buf), isLinear, engine, timingMs, cacheHits, stageTrace };
   },
 
-  uploadColorReference: async (file: File): Promise<{ path: string; filename: string }> => {
+  uploadColorReference: async (
+    file: File,
+    category: ColorReferenceCategory = "custom",
+    name?: string
+  ): Promise<ColorReferenceItem> => {
     const form = new FormData();
     form.append("file", file, file.name);
+    form.append("category", category);
+    if (name && name.trim()) form.append("name", name.trim());
     const res = await fetch(`${API_BASE}/api/develop/color-transfer/reference`, {
       method: "POST",
       body: form,
     });
     if (!res.ok) throw new Error(`Reference upload failed (${res.status})`);
-    return res.json() as Promise<{ path: string; filename: string }>;
+    return res.json() as Promise<ColorReferenceItem>;
   },
+
+  listColorReferences: () =>
+    req<{ references: ColorReferenceItem[] }>("/api/develop/references"),
+
+  saveItemAsColorReference: (
+    itemId: string,
+    name?: string,
+    category: ColorReferenceCategory = "custom"
+  ) =>
+    req<ColorReferenceItem>("/api/develop/references/from-item", {
+      method: "POST",
+      body: JSON.stringify({ itemId, name, category }),
+    }),
+
+  updateColorReference: (
+    filename: string,
+    patch: { name?: string; category?: ColorReferenceCategory; favorite?: boolean }
+  ) =>
+    req<ColorReferenceItem>(`/api/develop/references/${encodeURIComponent(filename)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteColorReference: (filename: string) =>
+    req<{ deleted: string }>(`/api/develop/references/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+    }),
+
+  colorReferenceImageUrl: (filename: string) =>
+    `${API_BASE}/api/develop/references/${encodeURIComponent(filename)}/image`,
 
   uploadBackdropImage: async (file: File): Promise<{ path: string; filename: string }> => {
     const form = new FormData();

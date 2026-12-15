@@ -1,10 +1,23 @@
-# AMEZI Lumina Studio (`v2.9.3`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.4`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.3` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.4` · Mobile `v1.8.6`)
+
+### AI Engine v2.0 Complete Overhaul, Meitu-Balanced AI Portrait, Pro Color Reference Library & Lightroom Classic Library UI (`v2.9.4`)
+- **AI Engine v2.0 Orchestrator, Stage Checkpoint Cache & Adaptive VRAM Pool:**
+  - Unified all 11 AI stages into **`AiPipelineOrchestrator`** (`ai_orchestrator.py`) with a bounded float16 **Incremental Stage Checkpoint LRU Cache** — tweaking downstream sliders (`Makeup`, `Relighting`, `Lens Blur`, `Color Transfer`) skips unchanged upstream stages in `0ms` (`~30–60ms` live response) with 1-line speed telemetry (`ms` + `cached` + hover stage trace) in the AI Studio Command Deck.
+  - Upgraded `ModelRegistry` from hardcoded `2` → **Adaptive VRAM Pool (`3–6` sessions based on GPU VRAM)** to eliminate model reload thrashing, plus registered optional **Ultra-tier ONNX models** (`depth_anything_v2_vitb`, `birefnet_lite`) with automatic fallback.
+- **Core AI Algorithm Upgrades v2.0 & Meitu-Balanced Portrait Engine:**
+  - **Meitu-Balanced Portrait (`meitu_balance.py`):** Perceptual `t^1.35` slider curves (silky fine control in `0–60%`, anatomically safe ceilings at `100%`), **4 One-Click Meitu Presets** (`Natural Glow`, `Korean Glow`, `Cosplay Glass`, `Clean Men`), **Master Beauty (`0–100%`)** slider, **Skin Whiten (Translucent Fair)** & **Rosy Glow (Peach Tone)** in highlight-protected `CIE Lab`, **Multi-Scale DoG Blemish Removal** (replaces `medianBlur`, preserving eyelashes & pores), **Lab `b*` Teeth Whitening**, **Cached 468-pt Face Landmarks + Shared HDR Warp + 4-Point Continuous Jawline Spline**, **Cached Edge-Guided Lens Blur v2**, and **3-Zone (`Shadows / Midtones / Highlights`) Color Transfer v2** with **96% Neutral-White Guard**.
+- **Pro Color Reference Library (`reference_library.py` + `ColorReferenceLibraryModal`):**
+  - Managed `references/` gallery with automatic discovery of existing refs, **5-Color Auto Dominant Palette** (`k-means`), **Inline 3-Column Quick Grid** inside Color Transfer, **Full Library Modal** (Categories, Favorites ★, Search, Multi-File Drag-and-Drop, Inline Rename, Delete), **Save Current Photo as Ref** (1024px WYSIWYG), and **1-Click Compare** into Develop's **Ref Split View**.
+- **Lightroom Classic-Style Library Sidebars, AI Studio Redesign & 1:1 Tone Curve:**
+  - Redesigned **Library Left Sidebar** (`LibraryLeftSidebar.tsx`) with collapsible accordions, accurate `All / Picked / Edited / Rejected` Catalog rows, **Drive-Grouped Hierarchical Folder Tree** with online status dots & live Folder Filter, and collapsible **Devices & Drives**.
+  - Redesigned **Library Right Sidebar** (`LibraryRightSidebar.tsx`) with **Live RGB + Luma Histogram**, 1-line EXIF strip, **Quick Flag / Rating / Color Label** controls, **Keyword Suggestions**, and 2-column aligned **Metadata** table.
+  - Redesigned **Develop → AI Studio Tab** with top-level **Command Deck**, purple **Pill Toggle Switches**, single-line headers, hover-only Reset icons, and 3 category dividers, plus fixed **Tone Curve** to a strict **1:1 square** aspect ratio.
 
 ### 1:1 4096px Sharpness for Heal / Clone / AI Erase (`v2.9.3`)
 - **Full 4096px 1:1 Retouch Sharpness (Zero 2048px Drop):**

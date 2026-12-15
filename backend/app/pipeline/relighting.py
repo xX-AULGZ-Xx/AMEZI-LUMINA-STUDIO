@@ -107,10 +107,15 @@ class RelightingStage(PipelineStage):
 
             key_col = _hex_to_rgb01(rl.keyColor, (1.0, 0.96, 0.90))
             k_str = float(rl.keyIntensity)
-            # Illuminated side brightens with keyColor; opposite side deepens slightly for 3D contrast
-            gain = 1.0 + (light_map - 0.35) * (k_str * 1.15)
-            gain_rgb = (1.0 - k_str * 0.35) + (gain[..., None] - (1.0 - k_str * 0.35)) * key_col[None, None, :]
-            gain_rgb = np.clip(gain_rgb, 0.45, 1.85)
+            # Highlight-protection guard: softly compress positive key boost on already-bright skin highlights
+            luma_in = (0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2]).astype(np.float32)
+            hi_t = np.clip((luma_in - 0.75) / 0.23, 0.0, 1.0)
+            hi_guard = 1.0 - 0.55 * (hi_t * hi_t * (3.0 - 2.0 * hi_t))
+            raw_delta = (light_map - 0.35) * (k_str * 1.05)
+            guarded_delta = np.where(raw_delta > 0.0, raw_delta * hi_guard, raw_delta)
+            gain = 1.0 + guarded_delta
+            gain_rgb = (1.0 - k_str * 0.32) + (gain[..., None] - (1.0 - k_str * 0.32)) * key_col[None, None, :]
+            gain_rgb = np.clip(gain_rgb, 0.50, 1.68)
 
             # Apply smoothly weighted by subject mask (subtle 20% spill on background for realism)
             subj_w = (0.15 + 0.85 * subj)[..., None]

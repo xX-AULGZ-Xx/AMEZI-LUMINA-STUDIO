@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
+
 import cv2
 import numpy as np
 
 from app.core.recipe import EditRecipe
 from app.models.registry import ModelRegistry
 from app.pipeline.base import PipelineContext, PipelineStage
+from app.pipeline.face_parse import guided_filter_matte
 
 
 def _disk_kernel(radius: int) -> np.ndarray:
@@ -29,53 +33,83 @@ class LensBlurStage(PipelineStage):
     """
 
     id = "lens_blur"
-    version = "1.0"
+    version = "2.0"
 
     def __init__(self, registry: ModelRegistry | None = None) -> None:
         self.registry = registry
+        self._depth_cache: OrderedDict[tuple[str, int, int, str], np.ndarray] = OrderedDict()
+        self._cache_lock = threading.Lock()
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._depth_cache.clear()
 
     def _estimate_depth_map(self, image: np.ndarray, ctx: PipelineContext) -> np.ndarray:
-        """Return depth map in [0, 1] where 1.0 = near/foreground, 0.0 = far background."""
+        """Return edge-guided depth map in [0, 1] (1.0 = near/foreground, 0.0 = far background) with RAM cache."""
         cached = ctx.masks.get("depth")
         h, w = image.shape[:2]
         if cached is not None and cached.shape[:2] == (h, w):
             return cached
 
-        # 1. Optional Neural Monocular Depth (Depth Anything V2 Small ONNX)
-        if self.registry is not None and self.registry.is_installed("depth_anything_v2_vits"):
+        # Choose Ultra Depth Anything V2 Base if installed, else Small, else Hybrid Subject Matte
+        model_id = "hybrid"
+        if self.registry is not None:
+            if self.registry.is_installed("depth_anything_v2_vitb"):
+                model_id = "depth_anything_v2_vitb"
+            elif self.registry.is_installed("depth_anything_v2_vits"):
+                model_id = "depth_anything_v2_vits"
+
+        cache_key = (ctx.image_hash, h, w, model_id) if ctx.image_hash else None
+        if cache_key is not None:
+            with self._cache_lock:
+                hit = self._depth_cache.get(cache_key)
+                if hit is not None:
+                    self._depth_cache.move_to_end(cache_key)
+                    depth_copy = hit.copy()
+                    ctx.masks["depth"] = depth_copy
+                    return depth_copy
+
+        # 1. Optional Neural Monocular Depth (Depth Anything V2 Base Ultra or Small ONNX)
+        if self.registry is not None and model_id != "hybrid":
             try:
-                sess = self.registry.get_session("depth_anything_v2_vits")
-                inp = sess.get_inputs()[0]
-                resized = cv2.resize(image, (518, 518), interpolation=cv2.INTER_AREA).astype(np.float32)
-                mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-                std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-                norm = (resized - mean) / std
-                tensor = np.transpose(norm, (2, 0, 1))[None, ...]
-                pred = sess.run(None, {inp.name: tensor})[0]
-                pred = np.squeeze(pred).astype(np.float32)
-                p_min, p_max = float(pred.min()), float(pred.max())
-                if p_max - p_min > 1e-5:
-                    depth = (pred - p_min) / (p_max - p_min)
-                else:
-                    depth = np.full_like(pred, 0.5)
-                depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_LINEAR)
-                depth = np.clip(depth, 0.0, 1.0).astype(np.float32)
-                ctx.masks["depth"] = depth
-                return depth
+                sess = self.registry.get_session(model_id)
+                if sess is not None:
+                    inp = sess.get_inputs()[0]
+                    resized = cv2.resize(image, (518, 518), interpolation=cv2.INTER_AREA).astype(np.float32)
+                    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+                    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                    norm = (resized - mean) / std
+                    tensor = np.transpose(norm, (2, 0, 1))[None, ...]
+                    pred = sess.run(None, {inp.name: tensor})[0]
+                    pred = np.squeeze(pred).astype(np.float32)
+                    p_min, p_max = float(pred.min()), float(pred.max())
+                    if p_max - p_min > 1e-5:
+                        depth = (pred - p_min) / (p_max - p_min)
+                    else:
+                        depth = np.full_like(pred, 0.5)
+                    depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_LINEAR)
+                    # Edge-Guided Bilateral Depth Refinement snaps 518px depth razor-sharply onto hair & shoulders!
+                    depth = guided_filter_matte(image, np.clip(depth, 0.0, 1.0).astype(np.float32), radius=8, eps=1.5e-3)
+                    depth = np.clip(depth, 0.0, 1.0).astype(np.float32)
+                    ctx.masks["depth"] = depth
+                    if cache_key is not None:
+                        with self._cache_lock:
+                            self._depth_cache[cache_key] = depth.copy()
+                            self._depth_cache.move_to_end(cache_key)
+                            while len(self._depth_cache) > 16:
+                                self._depth_cache.popitem(last=False)
+                    return depth
             except Exception:
                 pass
 
-        # 2. Hybrid Instant Depth Map from MODNet Subject Matte + Vertical Ground-Plane Gradient
+        # 2. Hybrid Instant Depth Map from MODNet/RMBG Subject Matte + Vertical Ground-Plane Gradient
         subj = ctx.masks.get("subject")
         if subj is not None and subj.shape[:2] == (h, w):
-            # Ground plane gets slightly closer near the bottom edge of the frame
             yy = np.linspace(0.05, 0.38, h, dtype=np.float32)[:, None]
             bg_depth = np.broadcast_to(yy, (h, w)).copy()
-            # Subject lies in near focal plane (0.85..0.98)
             subj_s = cv2.GaussianBlur(np.clip(subj, 0.0, 1.0).astype(np.float32), (0, 0), 2.0)
             depth = bg_depth * (1.0 - subj_s) + (0.88 + 0.10 * subj_s) * subj_s
         else:
-            # Pure radial/vertical portrait depth heuristic if no subject mask available
             yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
             xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
             radial = np.exp(-(((xx - 0.5) / 0.34) ** 2 + ((yy - 0.45) / 0.44) ** 2))
@@ -83,6 +117,12 @@ class LensBlurStage(PipelineStage):
 
         depth = np.clip(depth, 0.0, 1.0).astype(np.float32)
         ctx.masks["depth"] = depth
+        if cache_key is not None:
+            with self._cache_lock:
+                self._depth_cache[cache_key] = depth.copy()
+                self._depth_cache.move_to_end(cache_key)
+                while len(self._depth_cache) > 16:
+                    self._depth_cache.popitem(last=False)
         return depth
 
     def run(self, image: np.ndarray, recipe: EditRecipe, ctx: PipelineContext) -> np.ndarray:

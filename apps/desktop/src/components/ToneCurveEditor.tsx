@@ -547,16 +547,17 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
       </div>
 
       {/* Curve Plot SVG with Live Histogram Backdrop + Ghost Curves + TAT Guide */}
-      <div style={{ position: "relative" }}>
+      <div style={{ position: "relative", display: "flex", justifyContent: "center" }}>
         <svg
           ref={svgRef}
           tabIndex={0}
           viewBox={`0 0 ${VB_SIZE} ${VB_SIZE}`}
-          preserveAspectRatio="none"
+          preserveAspectRatio="xMidYMid meet"
           style={{
             width: "100%",
+            maxWidth: 228,
             aspectRatio: "1 / 1",
-            maxHeight: 220,
+            height: "auto",
             background: "#0e1014",
             border: tatActive ? "1px solid var(--accent)" : "1px solid var(--border)",
             borderRadius: 4,

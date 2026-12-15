@@ -145,8 +145,12 @@ export interface EditRecipe {
   };
   retouch: {
     enabled: boolean;
+    masterStrength?: number;
+    beautyPreset?: string;
     skinSmooth: number;
     texturePreserve: number;
+    skinWhiten?: number;
+    skinRosy?: number;
     blemishRemoval: number;
     evenSkinTone: number;
     darkCircleRemoval?: number;
@@ -960,8 +964,12 @@ export const defaultRecipe = (): EditRecipe => ({
   lut: { path: null, intensity: 1 },
   retouch: {
     enabled: false,
+    masterStrength: 1.0,
+    beautyPreset: "custom",
     skinSmooth: 0.45,
     texturePreserve: 0.7,
+    skinWhiten: 0.0,
+    skinRosy: 0.0,
     blemishRemoval: 0.5,
     evenSkinTone: 0.3,
     darkCircleRemoval: 0.25,

@@ -93,8 +93,12 @@ class LutSettings(BaseModel):
 
 class RetouchSettings(BaseModel):
     enabled: bool = False
+    masterStrength: float = Field(default=1.0, ge=0.0, le=1.0)
+    beautyPreset: str = "custom"
     skinSmooth: float = Field(default=0.45, ge=0.0, le=1.0)
     texturePreserve: float = Field(default=0.70, ge=0.0, le=1.0)
+    skinWhiten: float = Field(default=0.0, ge=0.0, le=1.0)
+    skinRosy: float = Field(default=0.0, ge=0.0, le=1.0)
     blemishRemoval: float = Field(default=0.50, ge=0.0, le=1.0)
     evenSkinTone: float = Field(default=0.30, ge=0.0, le=1.0)
     darkCircleRemoval: float = Field(default=0.25, ge=0.0, le=1.0)

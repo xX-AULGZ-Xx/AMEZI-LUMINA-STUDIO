@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
+
 import cv2
 import numpy as np
 
@@ -9,6 +12,11 @@ from app.core.recipe import EditRecipe, FaceReshapeSettings
 from app.models.registry import ModelRegistry
 from app.pipeline.base import PipelineContext, PipelineStage
 from app.pipeline.face_parse import _detect_faces_yunet
+from app.pipeline.meitu_balance import (
+    get_portrait_master_strength,
+    meitu_curve,
+    meitu_signed_curve,
+)
 
 
 def _apply_local_translation(
@@ -178,84 +186,118 @@ def _apply_reshape_for_anchors(
     dy_map: np.ndarray,
     a: dict[str, tuple[float, float]],
     fr: FaceReshapeSettings,
+    master: float = 1.0,
 ) -> None:
     fw, fh = a["face_w"]
     nx, ny = a["nose"]
 
-    if fr.faceSlim > 1e-4:
-        r = fw * 0.42
-        _apply_local_translation(dx_map, dy_map, a["l_cheek"][0], a["l_cheek"][1], nx, ny, r, fr.faceSlim * 0.14)
-        _apply_local_translation(dx_map, dy_map, a["r_cheek"][0], a["r_cheek"][1], nx, ny, r, fr.faceSlim * 0.14)
+    # Meitu-Balanced Perceptual Curves + Anatomically Safe Ceilings
+    s_slim = meitu_curve(fr.faceSlim, 1.35, 0.105) * master
+    s_jaw = meitu_curve(fr.jawline, 1.35, 0.115) * master
+    s_cheek = meitu_curve(fr.cheekbone, 1.35, 0.095) * master
+    s_eye = meitu_curve(fr.eyeEnlarge, 1.35, 0.145) * master
+    s_nose = meitu_curve(fr.noseSlim, 1.35, 0.175) * master
+    s_smile = meitu_curve(fr.smile, 1.35, 1.0) * master
+    s_chin = meitu_signed_curve(fr.chinLength, 1.35, 1.0) * master
 
-    if fr.jawline > 1e-4:
+    if s_slim > 1e-4:
+        # 4-point continuous jawline contour (zygoma -> mid-cheek -> gonial jaw -> pre-chin) for smooth V-line
+        r_mid = fw * 0.42
+        _apply_local_translation(dx_map, dy_map, a["l_cheek"][0], a["l_cheek"][1], nx, ny, r_mid, s_slim * 0.85)
+        _apply_local_translation(dx_map, dy_map, a["r_cheek"][0], a["r_cheek"][1], nx, ny, r_mid, s_slim * 0.85)
+        # Blend intermediate jaw point to eliminate cheek-to-jaw lumpiness
+        lj_mid_x = 0.5 * (a["l_cheek"][0] + a["l_jaw"][0])
+        lj_mid_y = 0.5 * (a["l_cheek"][1] + a["l_jaw"][1])
+        rj_mid_x = 0.5 * (a["r_cheek"][0] + a["r_jaw"][0])
+        rj_mid_y = 0.5 * (a["r_cheek"][1] + a["r_jaw"][1])
+        _apply_local_translation(dx_map, dy_map, lj_mid_x, lj_mid_y, nx, ny + fh * 0.08, fw * 0.34, s_slim * 0.45)
+        _apply_local_translation(dx_map, dy_map, rj_mid_x, rj_mid_y, nx, ny + fh * 0.08, fw * 0.34, s_slim * 0.45)
+
+    if s_jaw > 1e-4:
         r = fw * 0.36
-        _apply_local_translation(dx_map, dy_map, a["l_jaw"][0], a["l_jaw"][1], nx, ny, r, fr.jawline * 0.16)
-        _apply_local_translation(dx_map, dy_map, a["r_jaw"][0], a["r_jaw"][1], nx, ny, r, fr.jawline * 0.16)
+        _apply_local_translation(dx_map, dy_map, a["l_jaw"][0], a["l_jaw"][1], nx, ny, r, s_jaw * 0.85)
+        _apply_local_translation(dx_map, dy_map, a["r_jaw"][0], a["r_jaw"][1], nx, ny, r, s_jaw * 0.85)
+        # Pre-chin taper for continuous Meitu V-shape
+        cx_chin, cy_chin = a["chin"]
+        _apply_local_translation(
+            dx_map, dy_map, 0.55 * a["l_jaw"][0] + 0.45 * cx_chin, 0.55 * a["l_jaw"][1] + 0.45 * cy_chin,
+            cx_chin, cy_chin, fw * 0.28, s_jaw * 0.40,
+        )
+        _apply_local_translation(
+            dx_map, dy_map, 0.55 * a["r_jaw"][0] + 0.45 * cx_chin, 0.55 * a["r_jaw"][1] + 0.45 * cy_chin,
+            cx_chin, cy_chin, fw * 0.28, s_jaw * 0.40,
+        )
 
-    if fr.cheekbone > 1e-4:
+    if s_cheek > 1e-4:
         r = fw * 0.30
-        _apply_local_translation(dx_map, dy_map, a["l_zygoma"][0], a["l_zygoma"][1], nx, ny, r, fr.cheekbone * 0.12)
-        _apply_local_translation(dx_map, dy_map, a["r_zygoma"][0], a["r_zygoma"][1], nx, ny, r, fr.cheekbone * 0.12)
+        _apply_local_translation(dx_map, dy_map, a["l_zygoma"][0], a["l_zygoma"][1], nx, ny, r, s_cheek)
+        _apply_local_translation(dx_map, dy_map, a["r_zygoma"][0], a["r_zygoma"][1], nx, ny, r, s_cheek)
 
-    if fr.eyeEnlarge > 1e-4:
+    if s_eye > 1e-4:
         r = fw * 0.20
-        _apply_radial_scale(dx_map, dy_map, a["l_eye"][0], a["l_eye"][1], r, fr.eyeEnlarge * 0.22)
-        _apply_radial_scale(dx_map, dy_map, a["r_eye"][0], a["r_eye"][1], r, fr.eyeEnlarge * 0.22)
+        _apply_radial_scale(dx_map, dy_map, a["l_eye"][0], a["l_eye"][1], r, s_eye)
+        _apply_radial_scale(dx_map, dy_map, a["r_eye"][0], a["r_eye"][1], r, s_eye)
 
-    if fr.noseSlim > 1e-4:
+    if s_nose > 1e-4:
         r = fw * 0.16
-        _apply_local_translation(dx_map, dy_map, a["l_alar"][0], a["l_alar"][1], nx, a["l_alar"][1], r, fr.noseSlim * 0.28)
-        _apply_local_translation(dx_map, dy_map, a["r_alar"][0], a["r_alar"][1], nx, a["r_alar"][1], r, fr.noseSlim * 0.28)
+        _apply_local_translation(dx_map, dy_map, a["l_alar"][0], a["l_alar"][1], nx, a["l_alar"][1], r, s_nose)
+        _apply_local_translation(dx_map, dy_map, a["r_alar"][0], a["r_alar"][1], nx, a["r_alar"][1], r, s_nose)
 
-    if fr.smile > 1e-4:
+    if s_smile > 1e-4:
         r = fw * 0.18
-        lift = fh * 0.055 * fr.smile
-        out_x = fw * 0.03 * fr.smile
+        lift = fh * 0.038 * s_smile
+        out_x = fw * 0.022 * s_smile
         lx, ly = a["l_mouth"]
         rx, ry = a["r_mouth"]
         _apply_local_translation(dx_map, dy_map, lx, ly, lx - out_x, ly - lift, r, 1.0)
         _apply_local_translation(dx_map, dy_map, rx, ry, rx + out_x, ry - lift, r, 1.0)
 
-    if abs(fr.chinLength) > 1e-4:
+    if abs(s_chin) > 1e-4:
         r = fw * 0.32
         cx, cy = a["chin"]
-        shift_y = fh * 0.07 * fr.chinLength
+        shift_y = fh * 0.050 * s_chin
         _apply_local_translation(dx_map, dy_map, cx, cy, cx, cy + shift_y, r, 1.0)
 
 
 class FaceReshapeStage(PipelineStage):
     id = "face_reshape"
-    version = "1.0"
+    version = "2.0"
 
     def __init__(self, registry: ModelRegistry) -> None:
         self.registry = registry
+        self._landmark_cache: OrderedDict[tuple[str, int, int], list[dict[str, tuple[float, float]]]] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
-    def run(self, img_rgb: np.ndarray, recipe: EditRecipe, ctx: PipelineContext) -> np.ndarray:
-        fr = recipe.faceReshape
-        if not fr.enabled:
-            return img_rgb
-        if not any(
-            abs(v) > 1e-4
-            for v in (fr.faceSlim, fr.jawline, fr.cheekbone, fr.eyeEnlarge, fr.noseSlim, fr.smile, fr.chinLength)
-        ):
-            return img_rgb
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._landmark_cache.clear()
 
+    def _resolve_anchors(
+        self,
+        img_rgb: np.ndarray,
+        ctx: PipelineContext,
+    ) -> list[dict[str, tuple[float, float]]]:
         h, w = img_rgb.shape[:2]
-        boxes = _detect_faces_yunet(self.registry, img_rgb, ctx=ctx)
+        cache_key = (ctx.image_hash, h, w) if ctx.image_hash else None
+        if cache_key is not None:
+            with self._cache_lock:
+                hit = self._landmark_cache.get(cache_key)
+                if hit is not None:
+                    self._landmark_cache.move_to_end(cache_key)
+                    return hit
+
+        boxes = _detect_faces_yunet(self.registry, img_rgb, ctx=ctx) if self.registry is not None else []
         if not boxes:
-            # Derive bounding box from skin mask if YuNet isn't installed yet
             skin = ctx.masks.get("skin")
             if skin is not None and float(skin.max()) > 0.3:
                 ys, xs = np.where(skin > 0.35)
                 if len(xs) > 32:
                     boxes = [(int(xs.min()), int(ys.min()), int(xs.max() - xs.min()), int(ys.max() - ys.min()))]
         if not boxes:
-            return img_rgb
+            return []
 
-        mesh_session = self.registry.get_session("mediapipe_face_mesh")
-        dx_map = np.zeros((h, w), dtype=np.float32)
-        dy_map = np.zeros((h, w), dtype=np.float32)
-
+        mesh_session = self.registry.get_session("mediapipe_face_mesh") if self.registry is not None else None
+        resolved: list[dict[str, tuple[float, float]]] = []
         for fx, fy, fw, fh in boxes:
             anchors = None
             if mesh_session is not None:
@@ -271,7 +313,50 @@ class FaceReshapeStage(PipelineStage):
                         anchors = _anchors_from_468(pts)
             if anchors is None:
                 anchors = _build_geometric_face_anchors(fx, fy, fw, fh)
-            _apply_reshape_for_anchors(dx_map, dy_map, anchors, fr)
+            resolved.append(anchors)
+
+        if cache_key is not None and resolved:
+            with self._cache_lock:
+                self._landmark_cache[cache_key] = resolved
+                self._landmark_cache.move_to_end(cache_key)
+                while len(self._landmark_cache) > 24:
+                    self._landmark_cache.popitem(last=False)
+        return resolved
+
+    def run(self, img_rgb: np.ndarray, recipe: EditRecipe, ctx: PipelineContext) -> np.ndarray:
+        fr = recipe.faceReshape
+        if not fr.enabled:
+            return img_rgb
+        master = get_portrait_master_strength(recipe)
+        if master <= 1e-4:
+            return img_rgb
+        if not any(
+            abs(v) > 1e-4
+            for v in (fr.faceSlim, fr.jawline, fr.cheekbone, fr.eyeEnlarge, fr.noseSlim, fr.smile, fr.chinLength)
+        ):
+            return img_rgb
+
+        h, w = img_rgb.shape[:2]
+        anchors_list = self._resolve_anchors(img_rgb, ctx)
+        if not anchors_list:
+            return img_rgb
+
+        dx_map = np.zeros((h, w), dtype=np.float32)
+        dy_map = np.zeros((h, w), dtype=np.float32)
+        for anchors in anchors_list:
+            _apply_reshape_for_anchors(dx_map, dy_map, anchors, fr, master=master)
+
+        # Background-Safe Warp Guard: smoothly attenuate face warp outside dilated subject silhouette
+        subj = ctx.masks.get("subject")
+        if subj is not None and subj.shape[:2] == (h, w) and float((subj < 0.05).mean()) > 0.04:
+            k_dil = max(9, min(31, int(round(min(h, w) * 0.014)) | 1))
+            dil = cv2.dilate(
+                np.clip(subj, 0.0, 1.0).astype(np.float32),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil)),
+            )
+            bg_guard = cv2.GaussianBlur(dil, (0, 0), sigmaX=max(6.0, min(h, w) * 0.012))
+            dx_map *= bg_guard
+            dy_map *= bg_guard
 
         grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
         map_x = grid_x + dx_map
@@ -286,5 +371,25 @@ class FaceReshapeStage(PipelineStage):
         # Phase 38: Zero-Soften Warp — preserve bit-exact original pixels where displacement is negligible
         disp = np.hypot(dx_map, dy_map)
         warp_w = np.clip((disp - 0.02) / 0.23, 0.0, 1.0)[..., None]
+        # Save exact warp state so HDR linear highlight headroom (excess > 1.0) reuses it in 0ms!
+        ctx.metadata["face_reshape_warp"] = (map_x, map_y, warp_w)
         blended = img_rgb.astype(np.float32) * (1.0 - warp_w) + warped * warp_w
         return np.clip(blended, 0.0, 1.0)
+
+
+def apply_face_reshape_to_excess(excess: np.ndarray, ctx: PipelineContext) -> np.ndarray:
+    """Reuse the exact FaceReshapeStage warp field on 16-bit HDR highlight headroom (zero duplicate ONNX!)."""
+    warp_state = ctx.metadata.get("face_reshape_warp")
+    if warp_state is None:
+        return excess
+    map_x, map_y, warp_w = warp_state
+    if excess.shape[:2] != map_x.shape[:2]:
+        return excess
+    warped_ex = cv2.remap(
+        excess.astype(np.float32),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+    return np.maximum(excess * (1.0 - warp_w) + warped_ex * warp_w, 0.0).astype(np.float32, copy=False)

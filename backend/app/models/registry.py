@@ -90,6 +90,22 @@ DEFAULT_MODELS: dict[str, ModelSpec] = {
         size_mb=98.0,
         description="Optional neural monocular depth map for ultra-accurate AI Lens Blur / Creamy Bokeh",
     ),
+    "depth_anything_v2_vitb": ModelSpec(
+        id="depth_anything_v2_vitb",
+        name="Depth Anything V2 Base — Ultra Bokeh",
+        filename="depth_anything_v2_vitb_fp16.onnx",
+        url="https://huggingface.co/onnx-community/depth-anything-v2-base/resolve/main/onnx/model_fp16.onnx",
+        size_mb=195.0,
+        description="Optional Ultra-tier neural depth model for razor-sharp hair/edge separation in AI Lens Blur (auto-replaces Small when installed)",
+    ),
+    "birefnet_lite": ModelSpec(
+        id="birefnet_lite",
+        name="BiRefNet-Lite 1024px — Ultra Hair Matting",
+        filename="birefnet_lite_fp16.onnx",
+        url="https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model_fp16.onnx",
+        size_mb=88.0,
+        description="Optional Ultra-tier 1024px portrait/hair matting model (auto-preferred over RMBG-1.4/MODNet when installed)",
+    ),
     "realesrgan_x2plus": ModelSpec(
         id="realesrgan_x2plus",
         name="Real-ESRGAN 2x Super-Resolution",
@@ -127,13 +143,33 @@ def get_default_models_dir() -> Path:
     return Path.home() / ".amezi_lumina" / "models"
 
 
+def _compute_adaptive_session_cap() -> int:
+    """Auto-size ONNX session pool from GPU VRAM so multi-model Portrait AI never thrashes."""
+    try:
+        hw = detect_gpu_hardware()
+        gpus = hw.get("nvidiaGpus") or hw.get("gpus") or []
+        max_vram_mb = max((float(g.get("vramTotalMb") or 0.0) for g in gpus), default=0.0)
+        if max_vram_mb >= 7500.0:
+            return 6
+        if max_vram_mb >= 5500.0:
+            return 5
+        if max_vram_mb >= 3500.0:
+            return 4
+        if max_vram_mb > 0.0:
+            return 3
+    except Exception:
+        pass
+    # Safe modern desktop default (holds YuNet + BiSeNet + FaceMesh + RMBG simultaneously)
+    return 4
+
+
 class ModelRegistry:
     def __init__(
         self,
         models_dir: Path | None = None,
         config_dir: Path | None = None,
-        max_loaded_sessions: int = 2,
-        idle_unload_seconds: float = 60.0,
+        max_loaded_sessions: int | None = None,
+        idle_unload_seconds: float = 90.0,
     ) -> None:
         preload_nvidia_cuda_dlls()
         self.models_dir = models_dir or get_default_models_dir()
@@ -143,7 +179,8 @@ class ModelRegistry:
         self.gpu_config_path = self.config_dir / "gpu_config.json"
         self.trt_cache_dir = self.config_dir / "trt_cache"
         self.gpu_config: GpuConfig = load_gpu_config(self.gpu_config_path)
-        self.max_loaded_sessions = max(1, int(max_loaded_sessions))
+        resolved_cap = _compute_adaptive_session_cap() if max_loaded_sessions is None else int(max_loaded_sessions)
+        self.max_loaded_sessions = max(1, resolved_cap)
         self.idle_unload_seconds = max(5.0, float(idle_unload_seconds))
         self._sessions: OrderedDict[str, tuple[Any, float]] = OrderedDict()
         self._failed_providers: set[str] = set()

@@ -15,6 +15,7 @@ import numpy as np
 from app.core.recipe import EditRecipe
 from app.pipeline.base import PipelineContext, PipelineStage
 from app.pipeline.face_parse import guided_filter_rgb
+from app.pipeline.meitu_balance import get_portrait_master_strength, meitu_curve
 
 
 def render_mask_overlay(img_rgb: np.ndarray, masks: dict[str, np.ndarray]) -> np.ndarray:
@@ -57,6 +58,27 @@ class SkinRetouchStage(PipelineStage):
         if not rt.enabled:
             return img_rgb
 
+        master = get_portrait_master_strength(recipe)
+        has_scene_tools = (
+            rt.backdropClean > 1e-4
+            or rt.backdropWhiten > 1e-4
+            or rt.clothingDeWrinkle > 1e-4
+            or rt.eyeglassGlare > 1e-4
+            or rt.strayHairCleanup > 1e-4
+        )
+        if master <= 1e-4 and not has_scene_tools:
+            return img_rgb
+
+        # Meitu-Balanced Perceptual Response Curves (0-60% silky fine control, safe anatomical cap at 100%)
+        eff_blemish = meitu_curve(rt.blemishRemoval, 1.35, 0.88) * master
+        eff_smooth = meitu_curve(rt.skinSmooth, 1.35, 0.78) * master
+        eff_even = meitu_curve(rt.evenSkinTone, 1.35, 0.65) * master
+        eff_whiten = meitu_curve(getattr(rt, "skinWhiten", 0.0), 1.35, 1.0) * master
+        eff_rosy = meitu_curve(getattr(rt, "skinRosy", 0.0), 1.35, 1.0) * master
+        eff_dark_circle = meitu_curve(rt.darkCircleRemoval, 1.35, 0.78) * master
+        eff_eye_bright = meitu_curve(rt.eyeBrighten, 1.35, 0.80) * master
+        eff_teeth = meitu_curve(rt.teethWhiten, 1.35, 0.85) * master
+
         out = img_rgb.astype(np.float32, copy=True)
         h, w = out.shape[:2]
         skin_mask = ctx.masks.get("skin")
@@ -64,74 +86,137 @@ class SkinRetouchStage(PipelineStage):
         if skin_mask is not None and float(skin_mask.max()) > 1e-3:
             mask_3 = np.clip(skin_mask, 0.0, 1.0)[..., None]
 
-            # 1. Targeted Blemish Removal (median outlier healing inside skin mask)
-            if rt.blemishRemoval > 1e-4:
-                ksize = max(3, int(round(min(h, w) * 0.008)) | 1)
-                ksize = min(ksize, 15)
-                u8 = np.clip(out * 255.0, 0, 255).astype(np.uint8)
-                med = cv2.medianBlur(u8, ksize).astype(np.float32) / 255.0
-                diff = np.abs(out - med).mean(axis=-1, keepdims=True)
-                spot_mask = np.clip((diff - 0.025) * 14.0, 0.0, 1.0) * mask_3 * rt.blemishRemoval
-                out = out * (1.0 - spot_mask) + med * spot_mask
+            # 1. Multi-Scale DoG Blemish Removal v2 (removes isolated acne/spots without blurring eyelashes/pores)
+            if eff_blemish > 1e-4:
+                dim_ref = float(min(h, w))
+                sig_s = max(1.4, min(2.8, dim_ref * 0.0022))
+                sig_l = max(4.8, min(11.0, dim_ref * 0.0085))
+                blur_s = cv2.GaussianBlur(out, (0, 0), sigmaX=sig_s)
+                blur_l = cv2.GaussianBlur(out, (0, 0), sigmaX=sig_l)
 
-            # 2. Phase 87 Float32 Edge-Preserving Guided-Filter Frequency Separation + Lab Even Skin Tone
-            if rt.skinSmooth > 1e-4 or rt.evenSkinTone > 1e-4:
-                rad = max(3, int(round(min(h, w) * 0.008 * (0.6 + rt.skinSmooth * 0.8))))
-                rad = min(rad, 24)
+                # Spots/acne are locally darker in luma or redder than surrounding clean skin (blur_l)
+                luma_s = 0.2126 * blur_s[..., 0] + 0.7152 * blur_s[..., 1] + 0.0722 * blur_s[..., 2]
+                luma_l = 0.2126 * blur_l[..., 0] + 0.7152 * blur_l[..., 1] + 0.0722 * blur_l[..., 2]
+                dark_outlier = np.maximum(luma_l - luma_s, 0.0)
+                red_diff = np.maximum((blur_s[..., 0] - blur_s[..., 1]) - (blur_l[..., 0] - blur_l[..., 1]), 0.0)
+                spot_score = dark_outlier * 1.15 + red_diff * 1.45
+
+                # Edge-magnitude guard protects high-contrast structural boundaries (eyelashes, lip edges, nostrils)
+                gx = cv2.Sobel(luma_l, cv2.CV_32F, 1, 0, ksize=3)
+                gy = cv2.Sobel(luma_l, cv2.CV_32F, 0, 1, ksize=3)
+                grad = np.hypot(gx, gy)
+                edge_guard = 1.0 - np.clip((grad - 0.08) / 0.14, 0.0, 1.0)
+
+                # Exclude facial features explicitly
+                feat_guard = np.clip(skin_mask, 0.0, 1.0).astype(np.float32)
+                for feat_key in ("eyes", "lips", "brows", "teeth"):
+                    fm = ctx.masks.get(feat_key)
+                    if fm is not None and fm.shape[:2] == (h, w):
+                        feat_guard = feat_guard * (1.0 - np.clip(fm, 0.0, 1.0))
+
+                spot_mask = np.clip((spot_score - 0.022) * 14.0, 0.0, 1.0) * edge_guard * feat_guard
+                spot_mask = cv2.GaussianBlur(spot_mask, (0, 0), sigmaX=max(1.2, sig_s * 0.7))
+                spot_alpha = np.clip(spot_mask * eff_blemish, 0.0, 0.92)[..., None]
+                # Preserve fine high-frequency micro-texture while replacing the spot's base tone
+                micro_tex = out - blur_s
+                healed = np.clip(blur_l + micro_tex * 0.45, 0.0, 1.0)
+                out = out * (1.0 - spot_alpha) + healed * spot_alpha
+
+            # 2. Meitu Natural Glow Guided-Filter Frequency Separation + Lab Even Skin Tone
+            if eff_smooth > 1e-4 or eff_even > 1e-4:
+                rad = max(3, int(round(min(h, w) * 0.0075 * (0.55 + eff_smooth * 0.75))))
+                rad = min(rad, 22)
                 # Edge-preserving low-frequency base in pure Float32 (zero 8-bit banding, zero hair/jawline halo)
-                eps_base = 0.0018 + 0.014 * max(rt.skinSmooth, rt.evenSkinTone * 0.8)
+                eps_base = 0.0014 + 0.011 * max(eff_smooth, eff_even * 0.8)
                 low_freq = guided_filter_rgb(out, radius=rad, eps=eps_base)
                 high_freq = out - low_freq
 
                 # Second wider edge-preserving pass smooths low-frequency blotchiness while respecting contours
                 smooth_low = guided_filter_rgb(
                     low_freq,
-                    radius=max(4, int(round(rad * 1.35))),
-                    eps=eps_base * 1.6,
+                    radius=max(4, int(round(rad * 1.3))),
+                    eps=eps_base * 1.45,
                 )
 
                 # Even Skin Tone: smooth chromatic blotchiness/redness in CIE Lab a/b channels only
-                if rt.evenSkinTone > 1e-4:
+                if eff_even > 1e-4:
                     lab_cur = cv2.cvtColor(np.clip(smooth_low, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2LAB)
                     chroma_sigma = max(4.0, min(h, w) * 0.015)
                     a_even = cv2.GaussianBlur(lab_cur[..., 1], (0, 0), sigmaX=chroma_sigma)
                     b_even = cv2.GaussianBlur(lab_cur[..., 2], (0, 0), sigmaX=chroma_sigma)
-                    ev = float(np.clip(rt.evenSkinTone * 0.65, 0.0, 0.65))
+                    ev = float(np.clip(eff_even * 0.55, 0.0, 0.55))
                     lab_cur[..., 1] = lab_cur[..., 1] * (1.0 - ev) + a_even * ev
                     lab_cur[..., 2] = lab_cur[..., 2] * (1.0 - ev) + b_even * ev
                     smooth_low = np.clip(cv2.cvtColor(lab_cur, cv2.COLOR_LAB2RGB), 0.0, 1.0).astype(np.float32)
 
-                tex_keep = 0.30 + 0.70 * rt.texturePreserve
+                # Meitu Natural Glow pore preservation: floor 0.46 prevents waxy/plastic skin even at high smooth
+                tex_keep = 0.46 + 0.54 * float(np.clip(rt.texturePreserve, 0.0, 1.0))
                 recombined = np.clip(smooth_low + high_freq * tex_keep, 0.0, 1.0)
-                blend = mask_3 * max(rt.skinSmooth, rt.evenSkinTone * 0.85)
+                blend = mask_3 * min(0.78, max(eff_smooth, eff_even * 0.80))
                 out = out * (1.0 - blend) + recombined * blend
 
-            # 3. Dark-Circle / Under-Eye Reduction
+            # 2B. Meitu Translucent Skin Whiten & Natural Rosy Glow (CIE Lab, highlight- & feature-protected)
+            if eff_whiten > 1e-4 or eff_rosy > 1e-4:
+                tone_m = np.clip(skin_mask, 0.0, 1.0).astype(np.float32)
+                for feat_key in ("eyes", "lips", "brows", "teeth"):
+                    fm = ctx.masks.get(feat_key)
+                    if fm is not None and fm.shape[:2] == (h, w):
+                        tone_m = tone_m * (1.0 - np.clip(fm, 0.0, 1.0))
+                if float(tone_m.max()) > 1e-3:
+                    lab = cv2.cvtColor(np.clip(out, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2LAB)
+                    l_norm = np.clip(lab[..., 0] / 100.0, 0.0, 1.0)
+                    # Smooth highlight & deep-shadow guards so highlights never clip & shadows never turn chalky
+                    hi_t = np.clip((l_norm - 0.76) / 0.20, 0.0, 1.0)
+                    hi_guard = 1.0 - hi_t * hi_t * (3.0 - 2.0 * hi_t)
+                    lo_t = np.clip((l_norm - 0.08) / 0.14, 0.0, 1.0)
+                    lo_guard = lo_t * lo_t * (3.0 - 2.0 * lo_t)
+                    mid_guard = hi_guard * lo_guard * tone_m
+
+                    if eff_whiten > 1e-4:
+                        lab[..., 0] = np.clip(lab[..., 0] + (eff_whiten * 9.5) * mid_guard, 0.0, 100.0)
+                        # Gently neutralize sallow yellow cast for luminous translucent skin
+                        lab[..., 2] = lab[..., 2] - (eff_whiten * 3.2) * mid_guard
+                    if eff_rosy > 1e-4:
+                        # Subtle peach-pink vitality in CIE Lab a* + soft luminosity kiss
+                        lab[..., 1] = lab[..., 1] + (eff_rosy * 3.6) * mid_guard
+                        lab[..., 0] = np.clip(lab[..., 0] + (eff_rosy * 1.4) * mid_guard, 0.0, 100.0)
+
+                    toned_rgb = np.clip(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB), 0.0, 1.0).astype(np.float32)
+                    # Bit-exact mask blend so background, eyes, lips & clothing suffer zero Lab roundtrip drift
+                    active_m = (tone_m > 1e-4).astype(np.float32)[..., None]
+                    out = out * (1.0 - active_m) + toned_rgb * active_m
+
+            # 3. Dark-Circle / Under-Eye Reduction (softened to preserve natural lower-eyelid anatomy)
             under_eye = ctx.masks.get("under_eye")
-            if rt.darkCircleRemoval > 1e-4 and under_eye is not None and float(under_eye.max()) > 1e-3:
-                um = np.clip(under_eye, 0.0, 1.0)[..., None] * rt.darkCircleRemoval * 0.65
-                # Smooth surrounding cheek tone to lift dark shadows & neutralize cool/purple under-eye cast
+            if eff_dark_circle > 1e-4 and under_eye is not None and float(under_eye.max()) > 1e-3:
+                um = np.clip(under_eye, 0.0, 1.0)[..., None] * eff_dark_circle * 0.50
                 sigma_u = max(4.0, min(h, w) * 0.014)
                 soft_ref = cv2.GaussianBlur(out, (0, 0), sigmaX=sigma_u)
-                # Gently lift shadowed regions toward local surrounding skin + subtle warm neutralize
-                lifted = np.maximum(out, soft_ref * 1.06)
-                lifted = np.clip(lifted * np.array([1.03, 1.015, 0.99], dtype=np.float32) + 0.015, 0.0, 1.0)
+                lifted = np.maximum(out, soft_ref * 1.045)
+                lifted = np.clip(lifted * np.array([1.022, 1.010, 0.992], dtype=np.float32) + 0.006, 0.0, 1.0)
                 out = out * (1.0 - um) + lifted * um
 
-        # 4. Eye Brightening
+        # 4. Eye Brightening (crisp iris/sclera clarity without glowing washout)
         eyes_mask = ctx.masks.get("eyes")
-        if rt.eyeBrighten > 1e-4 and eyes_mask is not None and float(eyes_mask.max()) > 1e-3:
-            em = np.clip(eyes_mask, 0.0, 1.0)[..., None] * rt.eyeBrighten
-            brightened = np.clip(out * 1.18 + 0.03, 0.0, 1.0)
+        if eff_eye_bright > 1e-4 and eyes_mask is not None and float(eyes_mask.max()) > 1e-3:
+            em = np.clip(eyes_mask, 0.0, 1.0)[..., None] * eff_eye_bright
+            brightened = np.clip(out * 1.10 + 0.012, 0.0, 1.0)
             out = out * (1.0 - em) + brightened * em
 
-        # 5. Teeth Whitening
+        # 5. Teeth Whitening (CIE Lab yellow b* neutralization + highlight-safe L* lift)
         teeth_mask = ctx.masks.get("teeth")
-        if rt.teethWhiten > 1e-4 and teeth_mask is not None and float(teeth_mask.max()) > 1e-3:
-            tm = np.clip(teeth_mask, 0.0, 1.0)[..., None] * rt.teethWhiten
-            luma = (0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2])[..., None]
-            whitened = np.clip((out * 0.55 + luma * 0.45) * 1.10 + 0.02, 0.0, 1.0)
-            out = out * (1.0 - tm) + whitened * tm
+        if eff_teeth > 1e-4 and teeth_mask is not None and float(teeth_mask.max()) > 1e-3:
+            tm = np.clip(teeth_mask, 0.0, 1.0).astype(np.float32) * eff_teeth
+            lab_t = cv2.cvtColor(np.clip(out, 0.0, 1.0).astype(np.float32), cv2.COLOR_RGB2LAB)
+            # Only neutralize warm yellow cast (b* > 2) so teeth become clean ivory-white, never blue-gray
+            yellow_w = np.clip((lab_t[..., 2] - 2.0) / 14.0, 0.0, 1.0)
+            lab_t[..., 2] = lab_t[..., 2] - (tm * 7.5 * yellow_w)
+            l_hi = np.clip((lab_t[..., 0] / 100.0 - 0.80) / 0.18, 0.0, 1.0)
+            l_guard = 1.0 - l_hi * l_hi * (3.0 - 2.0 * l_hi)
+            lab_t[..., 0] = np.clip(lab_t[..., 0] + tm * 5.2 * l_guard, 0.0, 100.0)
+            teeth_rgb = np.clip(cv2.cvtColor(lab_t, cv2.COLOR_LAB2RGB), 0.0, 1.0).astype(np.float32)
+            active_t = (tm > 1e-4).astype(np.float32)[..., None]
+            out = out * (1.0 - active_t) + teeth_rgb * active_t
 
         # 6. Studio Backdrop Cleaner (Uniformity smooth + Whiten strictly in backdrop mask)
         bg_mask = ctx.masks.get("backdrop")

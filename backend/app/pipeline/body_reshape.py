@@ -12,6 +12,11 @@ from app.core.recipe import EditRecipe
 from app.models.registry import ModelRegistry
 from app.pipeline.base import PipelineContext, PipelineStage
 from app.pipeline.face_reshape import _apply_radial_scale
+from app.pipeline.meitu_balance import (
+    get_portrait_master_strength,
+    meitu_curve,
+    meitu_signed_curve,
+)
 from app.pipeline.spot_heal import _inpaint_lama_roi
 
 
@@ -207,20 +212,25 @@ class BodyReshapeStage(PipelineStage):
         dx_map = np.zeros((h, w), dtype=np.float32)
         dy_map = np.zeros((h, w), dtype=np.float32)
 
-        # 1. Head Size (-0.5 shrink .. +0.5 enlarge)
+        # 1. Head Size (-0.5 shrink .. +0.5 enlarge) — Meitu-Balanced perceptual ceiling
+        master = get_portrait_master_strength(recipe)
+        if master <= 1e-4:
+            return img_rgb
         if abs(br.headSize) > 1e-4:
-            _apply_radial_scale(dx_map, dy_map, head_cx, head_cy, head_r, float(br.headSize) * 0.22)
+            head_eff = meitu_signed_curve(float(br.headSize) * 2.0, 1.35, 0.15) * master
+            _apply_radial_scale(dx_map, dy_map, head_cx, head_cy, head_r, head_eff)
 
         # Helper for smooth vertical-zone horizontal slimming toward body centerline
         def _apply_zone_slim(y_center: float, y_sigma: float, strength: float) -> None:
-            if strength < 1e-4 or y_sigma < 4.0:
+            eff_s = meitu_curve(strength, 1.35, 0.125) * master
+            if eff_s < 1e-4 or y_sigma < 4.0:
                 return
             vy = np.exp(-0.5 * ((yy - y_center) / y_sigma) ** 2)
             # Horizontal envelope peaking around subject edges, tapering to 0 at centerline and far outside
             rel_x = (xx - cx_body) / max(16.0, body_w * 0.55)
             hx = np.exp(-0.5 * (rel_x / 1.15) ** 2)
             # Inverse remap: to visually pull inward (slim), sample from further outward (+rel_x)
-            dx_map[:] += (xx - cx_body) * (strength * 0.16) * vy * hx
+            dx_map[:] += (xx - cx_body) * eff_s * vy * hx
 
         # 2. Slim Arms / Shoulders (upper torso)
         _apply_zone_slim(chin_y + torso_h * 0.22, torso_h * 0.16, float(br.slimArms))
@@ -232,11 +242,12 @@ class BodyReshapeStage(PipelineStage):
         _apply_zone_slim(chin_y + torso_h * 0.78, torso_h * 0.22, float(br.slimLegs))
 
         # 5. Height Stretch (gently elongates lower body below waist)
-        if br.heightStretch > 1e-4:
+        eff_stretch = meitu_curve(float(br.heightStretch), 1.35, 0.065) * master
+        if eff_stretch > 1e-4:
             waist_y = chin_y + torso_h * 0.45
             lower_w = np.clip((yy - waist_y) / max(16.0, torso_h * 0.55), 0.0, 1.0)
             # Inverse remap: sample slightly higher to elongate lower body downward
-            dy_map -= (yy - waist_y) * (float(br.heightStretch) * 0.085) * (lower_w * lower_w)
+            dy_map -= (yy - waist_y) * eff_stretch * (lower_w * lower_w)
 
         # 6. Smooth, fold-free warp + 2-Layer Foreground/Background Straight-Line Protection!
         # Never gate dx_map by a sharp silhouette mask (that causes Jacobian < 0 folding / ghost edges!).
