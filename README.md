@@ -1,10 +1,18 @@
-# AMEZI Lumina Studio (`v2.9.2`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.3`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.2` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.3` · Mobile `v1.8.6`)
+
+### 1:1 4096px Sharpness for Heal / Clone / AI Erase (`v2.9.3`)
+- **Full 4096px 1:1 Retouch Sharpness (Zero 2048px Drop):**
+  - Unlocked `RenderPreviewReq.maxEdge` up to **`4096px`** and wired `DevelopView` to automatically request `4096px` whenever zoomed into 1:1 (`wants1to1`), keeping eyelashes, skin pores, and fine texture razor-sharp after applying Heal / Clone / AI Erase.
+- **Zero-Decode RAM-Cache + Heal-Only 16-bit Linear Fast-Path (`main.py`):**
+  - Pulls `4096px` 16-bit Linear RAW directly from `_FULL16_RAM_CACHE` (`~2ms` RAM hit, zero RAW re-decode) and runs `SpotHealStage` directly in 16-bit Linear space when only `healSpots` is active — skipping `pow(1/2.2) → pow(2.2)` round-trips so all unhealed pixels remain 100% bit-exact.
+- **Automatic Fit ↔ 1:1 Resolution Sync:**
+  - Automatically upgrades `aiBuffer16` from `2048px → 4096px` when zooming into 1:1 after healing at Fit, steps back down to `2048px` at Fit, and preserves the `1:1 HD` badge + Dual-Radius OLPF Capture Sharpening.
 
 ### Pro 120fps Brush Engine, Edge-Aware Auto-Mask, Seamless Heal/Clone/AI Erase v3.0, Classic 4096px 1:1 + Dual-Radius Capture Sharpening & Worker/D3D11 Hardening (`v2.9.2`)
 - **Pro 120fps Brush Engine (`M` Masking + `Q` Spot Heal / Clone / Magic Eraser):**

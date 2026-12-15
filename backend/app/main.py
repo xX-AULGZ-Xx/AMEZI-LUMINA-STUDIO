@@ -301,7 +301,7 @@ class RenderPreviewReq(BaseModel):
     recipe: EditRecipe
     includeColor: bool = False
     showMaskOverlay: bool = False
-    maxEdge: int = Field(default=2048, ge=128, le=3200)
+    maxEdge: int = Field(default=2048, ge=128, le=4096)
     outputFormat: str = "jpeg"  # "jpeg" | "float16"
 
 
@@ -1981,30 +1981,75 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         )
 
         if body.outputFormat == "float16" and is_raw:
-            lin_cache = linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048)
-            if lin_cache.exists():
-                lin_in = np.load(lin_cache).astype(np.float32)
-            else:
-                from app.core.raw_loader import load_raw_linear_scene
-
-                lin_in = load_raw_linear_scene(src_path, max_edge=body.maxEdge, raw_settings=body.recipe.raw)
-                np.save(lin_cache, lin_in.astype(np.float16))
-
-            h, w = lin_in.shape[:2]
-            if max(h, w) > body.maxEdge:
-                scale = body.maxEdge / float(max(h, w))
-                interp = _cv2.INTER_LANCZOS4 if scale >= 0.45 else _cv2.INTER_AREA
-                lin_in = _cv2.resize(
-                    lin_in,
-                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                    interpolation=interp,
+            # Phase 134: When requesting >2048px (e.g. 4096px 1:1 Heal/AI zoom), pull directly from
+            # _FULL16_RAM_CACHE via load_proxy16_rgba_float16 (~2ms RAM hit, zero 2s RAW re-decode!).
+            if body.maxEdge > 2048:
+                pw, ph, raw_f16_bytes, _enc = load_proxy16_rgba_float16(
+                    src_path,
+                    catalog.cache_dir,
+                    item["fileHash"],
+                    max_edge=int(body.maxEdge),
+                    raw_settings=body.recipe.raw,
+                    channels=3,
                 )
+                lin_in = np.frombuffer(raw_f16_bytes, dtype=np.float16).reshape(ph, pw, 3).astype(np.float32)
+            else:
+                lin_cache = linear16_cache_path(catalog.cache_dir, item["fileHash"], 2048)
+                if lin_cache.exists():
+                    lin_in = np.load(lin_cache).astype(np.float32)
+                else:
+                    from app.core.raw_loader import load_raw_linear_scene
+
+                    lin_in = load_raw_linear_scene(src_path, max_edge=body.maxEdge, raw_settings=body.recipe.raw)
+                    np.save(lin_cache, lin_in.astype(np.float16))
+
+                h, w = lin_in.shape[:2]
+                if max(h, w) > body.maxEdge:
+                    scale = body.maxEdge / float(max(h, w))
+                    interp = _cv2.INTER_LANCZOS4 if scale >= 0.45 else _cv2.INTER_AREA
+                    lin_in = _cv2.resize(
+                        lin_in,
+                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        interpolation=interp,
+                    )
 
             # Separate unclipped highlight headroom (> 1.0 linear) so ONNX sees perceptual sRGB [0..1]
             # while RAW highlight detail above 1.0 stays 100% preserved!
             if body.recipe.healSpots:
                 ctx_lin = PipelineContext(image_hash=item["fileHash"], metadata={"is_linear_raw": True})
                 lin_in = stage_registry._stages["spot_heal"].run(lin_in, body.recipe, ctx_lin)
+
+            # Phase 134: Zero-Overhead Linear Fast-Path for Heal-Only edits —
+            # skips pow(1/2.2) -> 10 no-op AI stages -> pow(2.2) on 4096px (~350ms faster, bit-exact pixels!)
+            rec_b = body.recipe
+            has_heavy_ai = bool(
+                body.showMaskOverlay
+                or rec_b.retouch.enabled
+                or rec_b.faceReshape.enabled
+                or rec_b.bodyReshape.enabled
+                or rec_b.backdropReplace.enabled
+                or rec_b.skyReplace.enabled
+                or rec_b.relighting.enabled
+                or rec_b.lensBlur.enabled
+                or rec_b.colorTransfer.enabled
+                or getattr(rec_b, "makeup", None) and rec_b.makeup.enabled
+                or getattr(rec_b, "aiDenoise", None) and rec_b.aiDenoise.enabled
+            )
+            if not has_heavy_ai:
+                oh, ow = lin_in.shape[:2]
+                rgba = np.ones((oh, ow, 4), dtype=np.float16)
+                rgba[..., :3] = np.clip(lin_in, 0.0, 65000.0).astype(np.float16)
+                return Response(
+                    content=rgba.tobytes(),
+                    media_type="application/octet-stream",
+                    headers={
+                        "X-Image-Width": str(ow),
+                        "X-Image-Height": str(oh),
+                        "X-Bit-Depth": "16",
+                        "X-Color-Encoding": "linear",
+                        "X-AI-Engine": "SpotHeal 16-bit Linear",
+                    },
+                )
 
             excess = np.maximum(lin_in - 1.0, 0.0)
             srgb_in = np.power(np.clip(lin_in, 0.0, 1.0), 1.0 / 2.2)

@@ -112,3 +112,34 @@ def test_ai_erase_per_cluster_roi_and_hdr_linear_roundtrip() -> None:
     # Both dark specks erased cleanly back to HDR >1.3 sky brightness (zero 1.0 highlight clipping!)
     assert float(out[40, 40, 2]) > 1.5
     assert float(out[470, 470, 2]) > 1.5
+
+
+def test_render_preview_req_accepts_4096_and_linear_heal_preserves_unhealed_pixels() -> None:
+    from app.main import RenderPreviewReq
+
+    req = RenderPreviewReq(recipe=EditRecipe(), maxEdge=4096)
+    assert req.maxEdge == 4096
+
+    # Verify linear SpotHealStage leaves pixels outside the healed spot bit-exact
+    h, w = 512, 512
+    rng = np.random.default_rng(42)
+    lin = rng.uniform(0.05, 1.80, size=(h, w, 3)).astype(np.float32)
+    recipe = EditRecipe(
+        healSpots=[
+            HealSpot(
+                id="h_lin",
+                mode="heal",
+                points=[[0.15, 0.15]],
+                srcOffset=[0.12, 0.0],
+                radius=0.03,
+                feather=0.4,
+                opacity=1.0,
+                autoSource=False,
+            )
+        ]
+    )
+    out = SpotHealStage().run(lin, recipe, PipelineContext(metadata={"is_linear_raw": True}))
+    assert out.shape == lin.shape
+    # Far-away region (bottom-right quadrant) must be bit-identical
+    assert np.array_equal(out[256:, 256:], lin[256:, 256:])
+

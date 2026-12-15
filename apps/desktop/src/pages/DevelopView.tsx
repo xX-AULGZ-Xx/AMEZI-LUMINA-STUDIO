@@ -1931,6 +1931,22 @@ export const DevelopView: React.FC = () => {
     setHdZoomStatus("idle");
   }, [zoomPan.zoom, activeItem?.id, is16BitActive, aiBuffer16, previewMaxEdge]);
 
+  // Phase 134: Auto 1:1 4096px Upgrade & Fit Step-Down for active Heal / AI Retouch buffer (aiBuffer16)
+  // Ensures zooming into 1:1 AFTER healing upgrades cleanly to 4096px, and zooming back to Fit frees VRAM!
+  useEffect(() => {
+    if (!activeItem || !aiBuffer16 || !is16BitActive || aiLoading) return;
+    const curLong = Math.max(aiBuffer16.width, aiBuffer16.height);
+    const fitEdge = previewMaxEdge || 2048;
+    if (wants1to1) {
+      const target1to1 = resolveAiEdge(true);
+      if (curLong < target1to1 - 64 && target1to1 > fitEdge + 64) {
+        void runAiRetouchPreview(getLatestRecipe(), undefined, target1to1);
+      }
+    } else if (zoomPan.zoom === "fit" && curLong > fitEdge + 64) {
+      void runAiRetouchPreview(getLatestRecipe(), undefined, fitEdge);
+    }
+  }, [wants1to1, zoomPan.zoom, activeItem?.id, aiBuffer16?.width, aiBuffer16?.height]);
+
   // Phase 31 + Phase 105: Abortable Sequential ±2 Filmstrip Pre-Cache (never clogs HTTP sockets!)
   useEffect(() => {
     if (!activeItem || items.length < 2 || precacheRadius <= 0) return;
@@ -1981,6 +1997,7 @@ export const DevelopView: React.FC = () => {
     let cancelled = false;
 
     if (aiBuffer16) {
+      sourceSizeRef.current = { width: aiBuffer16.width, height: aiBuffer16.height };
       canvasRef.current.width = aiBuffer16.width;
       canvasRef.current.height = aiBuffer16.height;
       setContentSize({ width: aiBuffer16.width, height: aiBuffer16.height });
@@ -1993,6 +2010,8 @@ export const DevelopView: React.FC = () => {
       );
       setIs16BitActive(true);
       setHdrFallbackReason(null);
+      const fitCap = previewMaxEdge || 2048;
+      setHdZoomStatus(Math.max(aiBuffer16.width, aiBuffer16.height) > fitCap + 64 ? "ready" : "idle");
       renderViewport(getLatestRecipe());
       return () => {
         cancelled = true;
@@ -2649,7 +2668,19 @@ export const DevelopView: React.FC = () => {
     setEyedropperActive(false);
   };
 
-  const runAiRetouchPreview = async (recipeOverride?: EditRecipe, maskOverride?: boolean) => {
+  const resolveAiEdge = (highRes: boolean): number => {
+    const baseEdge = previewMaxEdge || 2048;
+    if (!highRes || !activeItem) return baseEdge;
+    const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
+    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 4096;
+    return Math.max(baseEdge, Math.min(origLong > 0 ? origLong : 4096, gpuCap, 4096));
+  };
+
+  const runAiRetouchPreview = async (
+    recipeOverride?: EditRecipe,
+    maskOverride?: boolean,
+    edgeOverride?: number
+  ) => {
     if (!activeItem) return;
     const targetRecipe = recipeOverride ?? {
       ...recipe,
@@ -2661,11 +2692,14 @@ export const DevelopView: React.FC = () => {
     const controller = new AbortController();
     aiAbortRef.current = controller;
 
+    const aiEdge = edgeOverride ?? resolveAiEdge(wants1to1);
+    if (aiEdge > (previewMaxEdge || 2048) + 64) {
+      setHdZoomStatus("loading");
+    }
     setAiLoading(true);
     try {
       await updateActiveRecipe(targetRecipe, true);
       const isRaw = RAW_EXT_RE.test(activeItem.fileName);
-      const aiEdge = previewMaxEdge || 2048;
       if (isRaw) {
         const res16 = await studioApi.renderAiPreview16(
           activeItem.id,
