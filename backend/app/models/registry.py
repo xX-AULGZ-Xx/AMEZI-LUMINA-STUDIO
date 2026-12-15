@@ -30,6 +30,37 @@ except ImportError:  # pragma: no cover
     ort = None
 
 
+_DML_EXEC_LOCK = threading.Lock()
+
+
+class _LockedOrtSession:
+    """Thread-safe proxy around onnxruntime.InferenceSession.
+
+    DirectML ExecutionProvider on Windows is NOT safe for concurrent `.run()` calls across
+    FastAPI worker threads (causes native C++ access violation / VRAM crash during Batch Export).
+    """
+
+    def __init__(self, session: Any, lock: threading.Lock | None = None) -> None:
+        self._session = session
+        self._run_lock = lock or threading.Lock()
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        with self._run_lock:
+            return self._session.run(*args, **kwargs)
+
+    def get_inputs(self) -> Any:
+        return self._session.get_inputs()
+
+    def get_outputs(self) -> Any:
+        return self._session.get_outputs()
+
+    def get_providers(self) -> Any:
+        return self._session.get_providers()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     id: str
@@ -395,9 +426,14 @@ class ModelRegistry:
                 raise last_err
             return None
 
+        # DirectML shares a single D3D12 command queue across sessions -> serialize via _DML_EXEC_LOCK
+        actual_providers = set(sess.get_providers())
+        exec_lock = _DML_EXEC_LOCK if "DmlExecutionProvider" in actual_providers else threading.Lock()
+        wrapped_sess = _LockedOrtSession(sess, lock=exec_lock)
+
         evicted_after = False
         with self._lock:
-            self._sessions[model_id] = (sess, time.monotonic())
+            self._sessions[model_id] = (wrapped_sess, time.monotonic())
             self._sessions.move_to_end(model_id)
             while len(self._sessions) > self.max_loaded_sessions:
                 self._sessions.popitem(last=False)
@@ -405,4 +441,4 @@ class ModelRegistry:
             self._schedule_idle_unload_locked()
         if evicted_after:
             gc.collect()
-        return sess
+        return wrapped_sess

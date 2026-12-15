@@ -262,6 +262,58 @@ function stripCropForExportRender(recipe: EditRecipe): EditRecipe {
   };
 }
 
+function itemHasBackendAi(recipe: EditRecipe | undefined | null): boolean {
+  if (!recipe) return false;
+  return Boolean(
+    recipe.retouch?.enabled ||
+      recipe.faceReshape?.enabled ||
+      recipe.bodyReshape?.enabled ||
+      recipe.backdropReplace?.enabled ||
+      recipe.skyReplace?.enabled ||
+      recipe.lensBlur?.enabled ||
+      recipe.relighting?.enabled ||
+      recipe.makeup?.enabled ||
+      recipe.aiDenoise?.enabled ||
+      recipe.colorTransfer?.enabled ||
+      (recipe.healSpots?.length ?? 0) > 0
+  );
+}
+
+function isTransientWorkerError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("load failed") ||
+    msg.includes("econnrefused") ||
+    msg.includes("err_connection") ||
+    msg.includes("(502)") ||
+    msg.includes("(503)") ||
+    msg.includes("(504)")
+  );
+}
+
+async function waitForBackendHealthy(signal: AbortSignal, maxWaitMs = 12000): Promise<boolean> {
+  const deadline = performance.now() + maxWaitMs;
+  while (performance.now() < deadline && !signal.aborted) {
+    try {
+      const res = await fetch(`${API_BASE}/api/health`, { method: "GET", signal });
+      if (res.ok) return true;
+    } catch {
+      // Worker still restarting
+    }
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, 600);
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  return false;
+}
+
 export async function runGpuBatchExport(opts: {
   items: CatalogItem[];
   settings: ExportSettings;
@@ -318,9 +370,12 @@ export async function runGpuBatchExport(opts: {
     return snap;
   };
 
-  // Concurrent Sliding Window: up to 3 RAW decodes + 2 finalize uploads in flight simultaneously
-  const PREFETCH_WINDOW = 3;
-  const MAX_INFLIGHT_FINALIZE = 2;
+  // Phase 138: AI-Aware Sliding Window — serialize full-res AI exports (Prefetch=1) so DirectML
+  // never races across concurrent threads or spikes RAM/VRAM; keep 2-3x concurrency for pure Develop!
+  const batchHasAi = items.some((it) => itemHasBackendAi(it.recipe));
+  const userConc = Math.max(1, Math.min(3, settings.concurrency ?? 2));
+  const PREFETCH_WINDOW = batchHasAi ? 1 : userConc;
+  const MAX_INFLIGHT_FINALIZE = batchHasAi ? 1 : 2;
   const prefetchQueue = new Map<number, Promise<PreparedPacket>>();
   const inflightFinalizes = new Set<Promise<void>>();
 
@@ -328,10 +383,10 @@ export async function runGpuBatchExport(opts: {
     const endIdx = Math.min(items.length, startIdx + PREFETCH_WINDOW);
     for (let j = startIdx; j < endIdx; j++) {
       if (!prefetchQueue.has(j) && !signal.aborted) {
-        prefetchQueue.set(
-          j,
-          fetchPreparedPacket(items[j].id, settings, recipes, maxTex, j + 1, signal)
-        );
+        const p = fetchPreparedPacket(items[j].id, settings, recipes, maxTex, j + 1, signal);
+        // Prevent unhandled rejection warnings if an earlier item triggers recovery & clears queue
+        p.catch(() => {});
+        prefetchQueue.set(j, p);
       }
     }
   };
@@ -344,15 +399,46 @@ export async function runGpuBatchExport(opts: {
       const item = items[i];
       const seq = i + 1;
       emit("running", item.fileName);
-      ensurePrefetch(i + 1);
+      if (PREFETCH_WINDOW > 1) {
+        ensurePrefetch(i + 1);
+      }
 
       const prepPromise =
         prefetchQueue.get(i) ??
         fetchPreparedPacket(item.id, settings, recipes, maxTex, seq, signal);
       prefetchQueue.delete(i);
 
+      // Phase 138: Resilient per-item execution with Worker Health-Wait + Auto-Retry (up to 2 retries)
+      let packet: PreparedPacket | null = null;
+      let lastPrepErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (signal.aborted) break;
+        try {
+          packet =
+            attempt === 0
+              ? await prepPromise
+              : await fetchPreparedPacket(item.id, settings, recipes, maxTex, seq, signal);
+          lastPrepErr = null;
+          break;
+        } catch (err) {
+          lastPrepErr = err;
+          if (signal.aborted) break;
+          if (isTransientWorkerError(err) && attempt < 2) {
+            // Clear any poisoned prefetches from before worker restart and wait for /api/health
+            prefetchQueue.clear();
+            emit("running", `${item.fileName} (reconnecting...)`);
+            const healthy = await waitForBackendHealthy(signal, 12000);
+            if (!healthy || signal.aborted) break;
+            continue;
+          }
+          break;
+        }
+      }
+
       try {
-        const packet = await prepPromise;
+        if (lastPrepErr !== null || packet === null) {
+          throw lastPrepErr ?? new Error("Prepare failed");
+        }
         if (signal.aborted) break;
 
         // Backpressure: keep at most 2 finalize uploads in flight so RAM stays flat
@@ -521,6 +607,11 @@ export async function runGpuBatchExport(opts: {
       } catch (err) {
         if (signal.aborted) break;
         try {
+          if (isTransientWorkerError(err)) {
+            emit("running", `${item.fileName} (waiting for worker...)`);
+            await waitForBackendHealthy(signal, 10000);
+          }
+          if (signal.aborted) break;
           lastEngineLabel = "CPU 16-bit";
           const fbRes = await postCpuFallback(item.id, seq, settings, recipes, signal);
           outputs.push(...fbRes.outputs);

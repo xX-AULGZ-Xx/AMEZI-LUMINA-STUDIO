@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.9.4`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.5`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.4` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.5` · Mobile `v1.8.6`)
+
+### Bulletproof Full-Res AI Batch Export (`v2.9.5`)
+- **DirectML Thread-Safety Lock (`_LockedOrtSession` + `_DML_EXEC_LOCK`):** Serializes ONNX DirectML `.run()` calls across all FastAPI worker threads, eliminating native DirectML crashes (`Failed to fetch`) during multi-file 21MP+ AI Batch Exports.
+- **AI-Aware Prefetch & Per-Photo RAM Hygiene:** Automatically sets `PREFETCH_WINDOW = 1` for AI-enabled export batches (keeping `2–3×` concurrency for pure Develop batches), adds `_AI_EXPORT_LOCK` + `gc.collect()` per full-res AI photo, and fixes `aiDenoise` & 2048px default RAW cache detection in `job_queue.py`.
+- **Worker Health-Wait Auto-Retry & 1-Click `Retry Failed (N)`:** Automatically waits up to 12s for `/api/health` and retries up to 2× on transient network/worker restarts, plus adds a 1-click **`Retry Failed (N)`** button in Batch Export Studio.
 
 ### AI Engine v2.0 Complete Overhaul, Meitu-Balanced AI Portrait, Pro Color Reference Library & Lightroom Classic Library UI (`v2.9.4`)
 - **AI Engine v2.0 Orchestrator, Stage Checkpoint Cache & Adaptive VRAM Pool:**

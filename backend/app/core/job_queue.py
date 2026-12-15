@@ -7,6 +7,7 @@ import gc
 import io
 import math
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -856,7 +857,11 @@ def recipe_needs_backend_ai(recipe: EditRecipe) -> bool:
         return True
     if getattr(recipe, "makeup", None) is not None and recipe.makeup.enabled:
         return True
-    if getattr(recipe, "aiDenoise", None) is not None and recipe.aiDenoise.enabled and recipe.aiDenoise.amount > 1e-4:
+    if (
+        getattr(recipe, "aiDenoise", None) is not None
+        and recipe.aiDenoise.enabled
+        and max(float(recipe.aiDenoise.luminance), float(recipe.aiDenoise.color)) > 1e-4
+    ):
         return True
     if recipe.colorTransfer.enabled:
         return True
@@ -865,6 +870,9 @@ def recipe_needs_backend_ai(recipe: EditRecipe) -> bool:
         return True
     # Phase 92: 3D .cube LUTs and all 8 Local Masks now run 100% on the WebGL2 GPU shader!
     return False
+
+
+_AI_EXPORT_LOCK = threading.Lock()
 
 
 def prepare_gpu_export_payload(
@@ -898,31 +906,34 @@ def prepare_gpu_export_payload(
     target_edge = min(decode_max_edge, gpu_cap) if decode_max_edge is not None else gpu_cap
 
     if recipe_needs_backend_ai(recipe):
-        developed = _render_developed_image(
-            item,
-            recipe,
-            registry,
-            cache_dir=cache_dir,
-            decode_max_edge=target_edge,
-        )
-        try:
-            h, w = developed.shape[:2]
-            u8_bgr = cv2.cvtColor(np.clip(developed * 255.0, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-            ok, buf = cv2.imencode(".png", u8_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-            if not ok:
-                raise RuntimeError("Failed to encode DirectML stage PNG")
-            return {
-                "fallback": False,
-                "mode": "directml_ready",
-                "width": int(w),
-                "height": int(h),
-                "isLinear": False,
-                "cropApplied": True,
-                "profileParams": None,
-                "payload": buf.tobytes(),
-            }
-        finally:
-            del developed
+        with _AI_EXPORT_LOCK:
+            developed = _render_developed_image(
+                item,
+                recipe,
+                registry,
+                cache_dir=cache_dir,
+                decode_max_edge=target_edge,
+            )
+            try:
+                h, w = developed.shape[:2]
+                u8_bgr = cv2.cvtColor(np.clip(developed * 255.0, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+                ok, buf = cv2.imencode(".png", u8_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                if not ok:
+                    raise RuntimeError("Failed to encode DirectML stage PNG")
+                payload_bytes = buf.tobytes()
+                return {
+                    "fallback": False,
+                    "mode": "directml_ready",
+                    "width": int(w),
+                    "height": int(h),
+                    "isLinear": False,
+                    "cropApplied": True,
+                    "profileParams": None,
+                    "payload": payload_bytes,
+                }
+            finally:
+                del developed
+                gc.collect()
 
     # Fast 100% WebGL2 GPU path: decode RAW linear / sRGB + geometry crop/rotate only
     is_raw = is_raw_file(src_path)
@@ -934,7 +945,7 @@ def prepare_gpu_export_payload(
             rs.wbPreset == "as_shot"
             and rs.highlightMode == "blend"
             and rs.chromaticAberration
-            and rs.hotPixelClean
+            and not rs.hotPixelClean
         )
         if cache_dir is not None and target_edge <= 2048 and is_default_raw:
             from app.core.raw_loader import linear16_cache_path

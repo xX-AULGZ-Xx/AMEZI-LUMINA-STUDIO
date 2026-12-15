@@ -733,8 +733,9 @@ export const BatchExportModal: React.FC = () => {
   const gpuAbortRef = useRef<AbortController | null>(null);
   const [gpuTelemetry, setGpuTelemetry] = useState<{ engineLabel: string; photosPerSec: number } | null>(null);
 
-  const handleStartExport = async () => {
-    if (targetIds.length === 0) return;
+  const handleStartExport = async (overrideIds?: string[]) => {
+    const idsToRun = overrideIds && overrideIds.length > 0 ? overrideIds : targetIds;
+    if (idsToRun.length === 0) return;
     autoOpenedJobRef.current = null;
     const recipesPayload: ExportSettings[] | undefined = isMultiRecipe
       ? checkedRecipes.map((p) => ({
@@ -754,7 +755,7 @@ export const BatchExportModal: React.FC = () => {
     const useGpu = settings.gpuAccelerate !== false && isWebGL2ExportSupported();
     if (useGpu) {
       const byId = new Map(items.map((it) => [it.id, it]));
-      const targetItems = targetIds
+      const targetItems = idsToRun
         .map((id) => byId.get(id))
         .filter((it): it is NonNullable<typeof it> => Boolean(it));
       if (targetItems.length > 0) {
@@ -805,8 +806,8 @@ export const BatchExportModal: React.FC = () => {
 
     setGpuTelemetry(null);
     const job = recipesPayload
-      ? await studioApi.startBatchExport(targetIds, settings, recipesPayload)
-      : await studioApi.startBatchExport(targetIds, settings);
+      ? await studioApi.startBatchExport(idsToRun, settings, recipesPayload)
+      : await studioApi.startBatchExport(idsToRun, settings);
     setActiveJob(job);
   };
 
@@ -2315,6 +2316,28 @@ export const BatchExportModal: React.FC = () => {
               >
                 <Archive size={13} /> Download .zip
               </a>
+            )}
+            {activeJob && !isRunning && activeJob.errors.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{
+                  color: "#fbbf24",
+                  borderColor: "rgba(251, 191, 36, 0.45)",
+                  background: "rgba(251, 191, 36, 0.1)",
+                }}
+                onClick={() => {
+                  const failedIds = Array.from(
+                    new Set(activeJob.errors.map((e) => e.id).filter(Boolean))
+                  );
+                  if (failedIds.length > 0) {
+                    void handleStartExport(failedIds);
+                  }
+                }}
+                title="Re-export only the photos that failed"
+              >
+                Retry Failed ({activeJob.errors.length})
+              </button>
             )}
           </div>
 
