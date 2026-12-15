@@ -90,6 +90,7 @@ export interface RawSettings {
   highlightMode: "clip" | "blend" | "rebuild";
   chromaticAberration: boolean;
   hotPixelClean: boolean;
+  captureSharpening?: "off" | "natural" | "capture_one" | "crisp";
 }
 
 export interface CameraProfileEntry {
@@ -457,6 +458,7 @@ export interface HealSpot {
   radius: number;
   feather: number;
   opacity: number;
+  autoSource?: boolean;
 }
 
 export interface LocalMaskAdjustments {
@@ -484,6 +486,7 @@ export interface LocalMaskBrushStroke {
   flow?: number;
   density?: number;
   autoMask?: boolean;
+  autoMaskSensitivity?: number;
 }
 
 export interface LocalMaskRangeSettings {
@@ -876,6 +879,7 @@ export const defaultRawSettings = (): RawSettings => ({
   highlightMode: "blend",
   chromaticAberration: true,
   hotPixelClean: false,
+  captureSharpening: "capture_one",
 });
 
 export const defaultRecipe = (): EditRecipe => ({

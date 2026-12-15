@@ -107,7 +107,8 @@ uniform float u_lutSize;
 uniform vec3 u_lutDomainMin;
 uniform vec3 u_lutDomainMax;
 uniform int u_isLinear;
-uniform int u_rawAutoSharp;
+uniform int u_rawSharpMode;
+uniform float u_rawIso;
 uniform int u_origIsLinear;
 uniform int u_hasProfileLut;
 uniform int u_hasBeforeMatchLut;
@@ -417,28 +418,50 @@ vec3 sampleCatmullRom(sampler2D tex, vec2 uv) {
   return clamp(res, max(lo, vec3(0.0)), hi);
 }
 
-// Phase 127: Capture One-Style RAW Input Capture Sharpening (Sensor OLPF Deconvolution)
-// Luminance-only 5-tap edge-thresholded deconvolution in perceptual sqrt-luma space:
-// - Restores micro-detail (eyelashes, hair strands, skin pores) softened by DSLR/mirrorless AA filters
-// - Threshold gate leaves flat shadows/noise untouched; anti-halo clamp protects backlit hair edges.
+// Phase 128: Capture One-Grade Dual-Radius OLPF Deconvolution (1:1 parity with Python color_tone.py)
+// - Radius 1 (8-neighbor isotropic 1px kernel): restores DSLR/mirrorless AA-filter softness in all directions
+// - Radius 2 (2px micro-contrast ring): adds Capture One-style 3D bite without halos
+// - ISO-Adaptive Threshold: maximum micro-detail at ISO 100-400, protects shadow grain at ISO 800-6400+
+// - Asymmetric Anti-Halo Clamp + Backlit Highlight Guard (prevents bright hair halo fringing)
 vec3 applyRawCaptureSharpen(sampler2D tex, vec2 uv, vec3 centerRgb) {
+  if (u_rawSharpMode <= 0) return centerRgb;
+  float r1Gain = (u_rawSharpMode == 1) ? 0.45 : (u_rawSharpMode == 3) ? 1.12 : 0.82;
+  float r2Gain = (u_rawSharpMode == 1) ? 0.14 : (u_rawSharpMode == 3) ? 0.38 : 0.26;
+  float maxNeg = (u_rawSharpMode == 1) ? 0.052 : (u_rawSharpMode == 3) ? 0.105 : 0.080;
+  float maxPos = (u_rawSharpMode == 1) ? 0.038 : (u_rawSharpMode == 3) ? 0.076 : 0.058;
+
   vec2 px = 1.0 / max(vec2(textureSize(tex, 0)), vec2(1.0));
-  vec3 n = max(texture(tex, clamp(uv + vec2(0.0, -px.y), 0.0, 1.0)).rgb, vec3(0.0));
-  vec3 s = max(texture(tex, clamp(uv + vec2(0.0,  px.y), 0.0, 1.0)).rgb, vec3(0.0));
-  vec3 e = max(texture(tex, clamp(uv + vec2( px.x, 0.0), 0.0, 1.0)).rgb, vec3(0.0));
-  vec3 w = max(texture(tex, clamp(uv + vec2(-px.x, 0.0), 0.0, 1.0)).rgb, vec3(0.0));
   const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
   float lc = sqrt(max(dot(max(centerRgb, vec3(0.0)), LW), 0.0));
-  float ln = sqrt(max(dot(n, LW), 0.0));
-  float ls = sqrt(max(dot(s, LW), 0.0));
-  float le = sqrt(max(dot(e, LW), 0.0));
-  float lw = sqrt(max(dot(w, LW), 0.0));
-  float avg = 0.25 * (ln + ls + le + lw);
-  float detail = lc - avg;
-  float edgeGate = smoothstep(0.004, 0.018, abs(detail));
-  // Attenuate on clipped/near-clipped backlit highlights (>0.92 sqrt-luma) to prevent halo fringing
-  float hiGuard = 1.0 - smoothstep(0.82, 1.15, max(lc, avg));
-  float delta = clamp(detail * 0.62 * edgeGate * hiGuard, -0.055, 0.055);
+
+  // Radius 1: 8-neighbor isotropic 1px ring (4 cardinal * 0.15 + 4 diagonal * 0.10)
+  float lN  = sqrt(max(dot(max(texture(tex, clamp(uv + vec2( 0.0, -px.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lS  = sqrt(max(dot(max(texture(tex, clamp(uv + vec2( 0.0,  px.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lE  = sqrt(max(dot(max(texture(tex, clamp(uv + vec2( px.x,  0.0), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lW  = sqrt(max(dot(max(texture(tex, clamp(uv + vec2(-px.x,  0.0), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lNE = sqrt(max(dot(max(texture(tex, clamp(uv + vec2( px.x, -px.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lNW = sqrt(max(dot(max(texture(tex, clamp(uv + vec2(-px.x, -px.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lSE = sqrt(max(dot(max(texture(tex, clamp(uv + vec2( px.x,  px.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lSW = sqrt(max(dot(max(texture(tex, clamp(uv + vec2(-px.x,  px.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float avg1 = 0.15 * (lN + lS + lE + lW) + 0.10 * (lNE + lNW + lSE + lSW);
+  float d1 = lc - avg1;
+
+  // Radius 2: 2px 4-cardinal micro-contrast ring
+  vec2 px2 = px * 2.0;
+  float lN2 = sqrt(max(dot(max(texture(tex, clamp(uv + vec2(  0.0, -px2.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lS2 = sqrt(max(dot(max(texture(tex, clamp(uv + vec2(  0.0,  px2.y), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lE2 = sqrt(max(dot(max(texture(tex, clamp(uv + vec2( px2.x,   0.0), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float lW2 = sqrt(max(dot(max(texture(tex, clamp(uv + vec2(-px2.x,   0.0), 0.0, 1.0)).rgb, vec3(0.0)), LW), 0.0));
+  float d2 = lc - 0.25 * (lN2 + lS2 + lE2 + lW2);
+
+  // ISO-Adaptive Threshold: 1.0x at ISO <= 200..400, up to 2.8x at ISO 6400+
+  float isoT = clamp(log2(max(u_rawIso, 200.0) / 200.0) / 5.0, 0.0, 1.0);
+  float isoMult = 1.0 + 1.8 * isoT;
+  float edgeGate = smoothstep(0.0025 * isoMult, 0.0115 * isoMult, abs(d1));
+
+  // Backlit highlight guard protects bright hair edges (>0.84..1.18 sqrt-luma)
+  float hiGuard = 1.0 - smoothstep(0.84, 1.18, max(lc, avg1));
+  float delta = clamp((d1 * r1Gain + d2 * r2Gain) * edgeGate * hiGuard, -maxNeg, maxPos);
   float lNew = max(lc + delta, 0.0);
   float ratio = (lc > 1e-4) ? (lNew / lc) : 1.0;
   return max(centerRgb * (ratio * ratio), vec3(0.0));
@@ -471,12 +494,12 @@ void main() {
   ) {
     vec2 tileUv = clamp((geoUv - u_tileSrcRect.xy) / max(u_tileSrcRect.zw, vec2(1e-5)), 0.0, 1.0);
     orig = sampleCatmullRom(u_tileTex, tileUv);
-    if (u_rawAutoSharp == 1) {
+    if (u_rawSharpMode > 0) {
       orig = applyRawCaptureSharpen(u_tileTex, tileUv, orig);
     }
   } else {
     orig = texture(u_tex, geoUv).rgb;
-    if (u_rawAutoSharp == 1) {
+    if (u_rawSharpMode > 0) {
       orig = applyRawCaptureSharpen(u_tex, geoUv, orig);
     }
   }
@@ -1648,7 +1671,8 @@ export class WebGLDevelopEngine {
   private tileSrcRect: [number, number, number, number] = [0, 0, 1, 1];
   private hasTile = false;
   private tileImageData: ImageData | null = null;
-  // Phase 127: GPU Texture LRU Pool (max 64 chunks) for Lightroom-style 0ms pan-back & 60fps chunk compositing
+  // Phase 127: GPU Texture LRU Pool (max 16 chunks = ~32MB VRAM; older chunks hit 2ms Disk Cache)
+  // Kept compact so Windows D3D11 Skia UI compositor never experiences VRAM pressure!
   private chunkPool: Map<
     string,
     {
@@ -1656,10 +1680,11 @@ export class WebGLDevelopEngine {
       width: number;
       height: number;
       srcRect: [number, number, number, number];
-      source: "disk" | "dht" | "local";
+      source: "disk" | "aahd" | "dht" | "local";
     }
   > = new Map();
-  private readonly maxChunkPoolSize = 64;
+  private readonly maxChunkPoolSize = 16;
+  private photoIso = 200;
   private hasLut3d = false;
   private hasProfileLut3d = false;
   private profileLut3dSize = 17;
@@ -1942,17 +1967,31 @@ export class WebGLDevelopEngine {
     this.hasTile = false;
     this.tileW = 0;
     this.tileH = 0;
+    this.tileImageData = null;
+    // Shrink tileFboTex back to 1x1 on TEXTURE10 when returning to Fit so zero FBO VRAM stays pinned
+    if (this.tileFboW > 1 || this.tileFboH > 1) {
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE10);
+      gl.bindTexture(gl.TEXTURE_2D, this.tileFboTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+      this.tileFboW = 1;
+      this.tileFboH = 1;
+    }
   }
 
-  /** Phase 126: Render the uploaded 1:1 native tile through the exact same Develop shader into a 2D overlay canvas. */
+  /** Phase 126 + 129: Render 1:1 native tile (or physical-pixel Fit pass from u_tex) into a 2D overlay canvas. */
   renderTileTo2DCanvas(
     targetCanvas: HTMLCanvasElement,
-    viewRect: [number, number, number, number]
+    viewRect: [number, number, number, number],
+    outW?: number,
+    outH?: number
   ): void {
-    if (!this.hasTile || this.tileW <= 0 || this.tileH <= 0) return;
+    const w = outW && outW > 1 ? Math.round(outW) : this.tileW;
+    const h = outH && outH > 1 ? Math.round(outH) : this.tileH;
+    if (w <= 0 || h <= 0) return;
     const gl = this.gl;
-    const w = this.tileW;
-    const h = this.tileH;
     if (this.tileFboW !== w || this.tileFboH !== h) {
       // Bind tileFboTex on TEXTURE10 so we NEVER overwrite TEXTURE0..TEXTURE9 (prevents WebGL2 feedback loop!)
       gl.activeTexture(gl.TEXTURE10);
@@ -1990,7 +2029,12 @@ export class WebGLDevelopEngine {
     gl.uniform1i(u("u_tileTex"), 9);
     gl.uniform1i(u("u_tileMode"), 1);
     gl.uniform4f(u("u_tileViewRect"), viewRect[0], viewRect[1], viewRect[2], viewRect[3]);
-    gl.uniform4f(u("u_tileSrcRect"), this.tileSrcRect[0], this.tileSrcRect[1], this.tileSrcRect[2], this.tileSrcRect[3]);
+    if (this.hasTile && this.tileW > 0 && this.tileH > 0) {
+      gl.uniform4f(u("u_tileSrcRect"), this.tileSrcRect[0], this.tileSrcRect[1], this.tileSrcRect[2], this.tileSrcRect[3]);
+    } else {
+      // Sample base u_tex at exact physical-pixel resolution (zero CSS scale blur on Fit!)
+      gl.uniform4f(u("u_tileSrcRect"), -2.0, -2.0, 0.0, 0.0);
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.tileFbo);
     gl.viewport(0, 0, w, h);
@@ -2027,18 +2071,22 @@ export class WebGLDevelopEngine {
     return true;
   }
 
-  getChunkSource(key: string): "disk" | "dht" | "local" | null {
+  setPhotoIso(iso: number | null | undefined): void {
+    this.photoIso = iso && iso > 0 ? iso : 200;
+  }
+
+  getChunkSource(key: string): "disk" | "aahd" | "dht" | "local" | null {
     return this.chunkPool.get(key)?.source ?? null;
   }
 
-  /** Phase 127: Upload a 512px/768px RGB16F chunk into the GPU Texture LRU Pool (max 64 textures). */
+  /** Phase 127: Upload a 512px/768px RGB16F chunk into the GPU Texture LRU Pool (max 16 textures). */
   uploadChunkFloat16(
     key: string,
     data: Uint16Array,
     width: number,
     height: number,
     srcRect: [number, number, number, number],
-    source: "disk" | "dht" | "local" = "local"
+    source: "disk" | "aahd" | "dht" | "local" = "local"
   ): void {
     if (width <= 0 || height <= 0 || data.length !== width * height * 3) return;
     const gl = this.gl;
@@ -2800,8 +2848,18 @@ export class WebGLDevelopEngine {
     gl.uniform4fv(u("u_maskRangeB"), this.maskRangeBBuf);
     gl.uniformMatrix3fv(u("u_maskWbMat"), false, this.maskWbMatBuf);
     const isLinearActive = this.hasAiTexture ? this.isLinear : this.origIsLinear;
+    const capSharpRaw = recipe.raw?.captureSharpening ?? "capture_one";
+    const rawSharpModeInt =
+      !isLinearActive || !this.autoRawCaptureSharpening || capSharpRaw === "off"
+        ? 0
+        : capSharpRaw === "natural"
+          ? 1
+          : capSharpRaw === "crisp"
+            ? 3
+            : 2;
     gl.uniform1i(u("u_isLinear"), isLinearActive ? 1 : 0);
-    gl.uniform1i(u("u_rawAutoSharp"), isLinearActive && this.autoRawCaptureSharpening ? 1 : 0);
+    gl.uniform1i(u("u_rawSharpMode"), rawSharpModeInt);
+    gl.uniform1f(u("u_rawIso"), this.photoIso);
     gl.uniform1i(u("u_origIsLinear"), this.origIsLinear ? 1 : 0);
     // Camera Match 256-entry LUT maps dark Linear RAW -> Camera JPEG tone; never double-apply onto 8-bit sRGB proxy8!
     gl.uniform1i(u("u_hasProfileLut"), isLinearActive && this.hasProfileLut ? 1 : 0);
@@ -2945,12 +3003,12 @@ export class WebGLDevelopEngine {
     const det = recipe.detail;
     const userSharp = det?.sharpening ?? 0;
     const activeIsLinear = this.hasAiTexture ? this.isLinear : this.origIsLinear;
-    const useAutoRawSharp =
-      activeIsLinear && this.autoRawCaptureSharpening && userSharp <= 0.001;
-    const effSharpAmt = useAutoRawSharp ? 22.0 : userSharp;
-    const effSharpRad = useAutoRawSharp ? 0.85 : (det?.sharpeningRadius ?? 1.0);
-    const effSharpThr = useAutoRawSharp ? 14.0 : (det?.sharpeningThreshold ?? 12.0);
-    const effHaloSup = useAutoRawSharp ? 55.0 : (det?.haloSuppression ?? 35.0);
+    // Phase 128: Dual-Radius RAW Capture Sharpening runs uniformly on both Fit & 1:1 Chunks in Pass 1;
+    // optical post-pass runs strictly when user raises the Detail Sharpening slider (zero double-sharpening!).
+    const effSharpAmt = userSharp;
+    const effSharpRad = det?.sharpeningRadius ?? 1.0;
+    const effSharpThr = det?.sharpeningThreshold ?? 12.0;
+    const effHaloSup = det?.haloSuppression ?? 35.0;
     const texVal = b.texture ?? 0;
     const structVal = b.structure ?? 0;
     const clarVal = b.clarity ?? 0;
@@ -3205,9 +3263,8 @@ export class WebGLDevelopEngine {
       for (const prog of [this.program, this.extractProg, this.blurProg, this.opticalProg]) {
         if (prog) gl.deleteProgram(prog);
       }
-      // Phase 94: Flush GPU deletions cleanly WITHOUT calling WEBGL_lose_context.loseContext()
-      // (which can force Chromium D3D11 Skia tile eviction on sibling panels).
-      gl.flush();
+      // Avoid synchronous gl.flush() stall during React unmount so Chromium D3D11
+      // compositor never evicts sibling UI tiles when switching away from Develop.
     } catch {
       // ignore cleanup errors if context is already lost
     }

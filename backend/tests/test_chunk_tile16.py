@@ -95,12 +95,12 @@ def test_chunk16_local_bayer_vs_dht_parity_on_real_cr2(tmp_path: Path) -> None:
     assert (tw, th, sz) == (512, 512, 512)
     assert fw > 5000 and fh > 3000
 
-    # Now warm full LibRaw DHT -> Tier 2 DHT chunk for the same coordinates
+    # Now warm full LibRaw AAHD -> Tier 2 AAHD chunk for the same coordinates
     warm_full_proxy16(sample_cr2, cache_dir, fhash)
     tw2, th2, _, _, _, _, _, _, _, _, _, dht_bytes, enc_dht, src_dht = load_chunk16_rgb_float16(
         sample_cr2, cache_dir, fhash, cx=5, cy=3, chunk_size=512
     )
-    assert src_dht == "dht"
+    assert src_dht == "aahd"
     assert enc_dht == "linear"
     assert (tw2, th2) == (512, 512)
 

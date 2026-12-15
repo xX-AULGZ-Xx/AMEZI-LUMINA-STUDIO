@@ -34,6 +34,174 @@ let sharedPackW = 0;
 let sharedPackH = 0;
 let sharedStrokeAlpha: Float32Array | null = null;
 let sharedSubRectBuf: Uint8Array | null = null;
+let sharedAutoAffBuf: Float32Array | null = null;
+let sharedAutoConnBuf: Float32Array | null = null;
+
+function ensureAutoMaskBuffers(len: number): [Float32Array, Float32Array] {
+  if (!sharedAutoAffBuf || sharedAutoAffBuf.length < len) {
+    const cap = Math.max(len, 256 * 256);
+    sharedAutoAffBuf = new Float32Array(cap);
+    sharedAutoConnBuf = new Float32Array(cap);
+  }
+  return [sharedAutoAffBuf, sharedAutoConnBuf!];
+}
+
+/**
+ * Phase 133: Pro 60fps Edge-Aware Auto-Mask Gate (Perceptual YCbCr + Sharp Smoothstep + 2-Pass Edge-Barrier Connectivity).
+ * Prevents bleeding over sharp borders AND prevents jumping across a dark border onto disconnected regions!
+ */
+function computeAutoMaskGateRect(
+  guidePixels: Uint8ClampedArray,
+  strokeAlpha: Float32Array,
+  w: number,
+  bx0: number,
+  by0: number,
+  bx1: number,
+  by1: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  radPx: number,
+  refR: number,
+  refG: number,
+  refB: number,
+  refY: number,
+  sensitivity: number
+): Float32Array {
+  const rw = bx1 - bx0;
+  const rh = by1 - by0;
+  const len = rw * rh;
+  const [aff, conn] = ensureAutoMaskBuffers(len);
+
+  const sensNorm = Math.max(0, Math.min(1, sensitivity / 100));
+  const tolScale = 1.85 + (0.42 - 1.85) * sensNorm;
+  const invYTol = 1 / Math.max(1e-4, 0.145 * tolScale);
+  const invCTol = 1 / Math.max(1e-4, 0.068 * tolScale);
+  const refCb = refB - refY;
+  const refCr = refR - refY;
+
+  const vx = x1 - x0;
+  const vy = y1 - y0;
+  const len2 = vx * vx + vy * vy;
+  const isPt = len2 < 1e-4;
+  const invLen2 = isPt ? 0 : 1 / len2;
+  const seedR2 = Math.pow(Math.max(2.2, radPx * 0.14), 2);
+
+  // 1. Perceptual Y/Cb/Cr affinity + centerline seed initialization
+  for (let ly = 0; ly < rh; ly++) {
+    const gy = by0 + ly;
+    const rowOff = gy * w;
+    const lRow = ly * rw;
+    const dy0 = gy - y0;
+    for (let lx = 0; lx < rw; lx++) {
+      const gx = bx0 + lx;
+      const idx = rowOff + gx;
+      const li = lRow + lx;
+      if (strokeAlpha[idx] <= 0.001) {
+        aff[li] = 0;
+        conn[li] = 0;
+        continue;
+      }
+      const gi = idx * 4;
+      const pr = guidePixels[gi] / 255;
+      const pg = guidePixels[gi + 1] / 255;
+      const pb = guidePixels[gi + 2] / 255;
+      const py = 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
+      const dy = (py - refY) * invYTol;
+      const dcb = (pb - py - refCb) * invCTol;
+      const dcr = (pr - py - refCr) * invCTol;
+      const dist = Math.sqrt(dy * dy + dcb * dcb + dcr * dcr);
+      const a = 1.0 - smoothstep(0.62, 1.38, dist);
+      aff[li] = a;
+
+      // Seed pixels along the brush centerline under '+' crosshair
+      const dx0 = gx - x0;
+      let d2: number;
+      if (isPt) {
+        d2 = dx0 * dx0 + dy0 * dy0;
+      } else {
+        let t = (dx0 * vx + dy0 * vy) * invLen2;
+        if (t <= 0) d2 = dx0 * dx0 + dy0 * dy0;
+        else if (t >= 1) {
+          const dx1 = gx - x1;
+          const dy1 = gy - y1;
+          d2 = dx1 * dx1 + dy1 * dy1;
+        } else {
+          const cx = dx0 - t * vx;
+          const cy = dy0 - t * vy;
+          d2 = cx * cx + cy * cy;
+        }
+      }
+      conn[li] = d2 <= seedR2 ? Math.max(a, 0.85) : 0;
+    }
+  }
+
+  // 2. Fast 3-sweep minimax geodesic propagation (blocks jumping over dark/sharp edge barriers!)
+  // Sweep A: Top-Left -> Bottom-Right
+  for (let ly = 0; ly < rh; ly++) {
+    const lRow = ly * rw;
+    for (let lx = 0; lx < rw; lx++) {
+      const li = lRow + lx;
+      const a = aff[li];
+      if (a <= 0.01) continue;
+      let best = conn[li];
+      if (lx > 0) {
+        const v = conn[li - 1];
+        if (v > best) best = v;
+      }
+      if (ly > 0) {
+        const up = li - rw;
+        if (conn[up] > best) best = conn[up];
+        if (lx > 0 && conn[up - 1] > best) best = conn[up - 1];
+        if (lx + 1 < rw && conn[up + 1] > best) best = conn[up + 1];
+      }
+      conn[li] = best < a ? best : a;
+    }
+  }
+
+  // Sweep B: Bottom-Right -> Top-Left
+  for (let ly = rh - 1; ly >= 0; ly--) {
+    const lRow = ly * rw;
+    for (let lx = rw - 1; lx >= 0; lx--) {
+      const li = lRow + lx;
+      const a = aff[li];
+      if (a <= 0.01) continue;
+      let best = conn[li];
+      if (lx + 1 < rw) {
+        const v = conn[li + 1];
+        if (v > best) best = v;
+      }
+      if (ly + 1 < rh) {
+        const dn = li + rw;
+        if (conn[dn] > best) best = conn[dn];
+        if (lx > 0 && conn[dn - 1] > best) best = conn[dn - 1];
+        if (lx + 1 < rw && conn[dn + 1] > best) best = conn[dn + 1];
+      }
+      conn[li] = best < a ? best : a;
+    }
+  }
+
+  // Sweep C: Top-Right -> Bottom-Left (handles concave corners cleanly)
+  for (let ly = 0; ly < rh; ly++) {
+    const lRow = ly * rw;
+    for (let lx = rw - 1; lx >= 0; lx--) {
+      const li = lRow + lx;
+      const a = aff[li];
+      if (a <= 0.01) continue;
+      let best = conn[li];
+      if (lx + 1 < rw && conn[li + 1] > best) best = conn[li + 1];
+      if (ly > 0) {
+        const up = li - rw;
+        if (conn[up] > best) best = conn[up];
+        if (lx + 1 < rw && conn[up + 1] > best) best = conn[up + 1];
+      }
+      conn[li] = best < a ? best : a;
+    }
+  }
+
+  return conn;
+}
 
 interface CachedLayerEntry {
   key: string;
@@ -246,21 +414,27 @@ function blendStrokeRect(
   refY: number,
   packTarget?: Uint8Array,
   chIdx?: number,
-  opacity = 1.0
+  opacity = 1.0,
+  autoGateRect?: Float32Array | null
 ): void {
   const invColorVar = 1 / (2 * 0.14 * 0.14);
   const invLumaVar = 1 / (2 * 0.16 * 0.16);
   const invDensity = 1 / Math.max(1e-4, density);
   const fullOpaque = !erase && flow >= 0.999 && density >= 0.999;
+  const rw = bx1 - bx0;
 
   for (let gy = by0; gy < by1; gy++) {
     const rowOff = gy * w;
+    const lRow = (gy - by0) * rw;
     for (let gx = bx0; gx < bx1; gx++) {
       const idx = rowOff + gx;
       let sa = strokeAlpha[idx];
       if (sa <= 0.001) continue;
 
-      if (useAuto && guidePixels) {
+      if (useAuto && autoGateRect) {
+        sa *= autoGateRect[lRow + (gx - bx0)];
+        if (sa <= 0.001) continue;
+      } else if (useAuto && guidePixels) {
         const gi = idx * 4;
         const pr = guidePixels[gi] / 255;
         const pg = guidePixels[gi + 1] / 255;
@@ -500,18 +674,71 @@ function rasterizeSingleMaskEntry(
       const flow = Math.max(0.05, Math.min(1.0, stroke.flow ?? 1.0));
       const density = Math.max(0.05, Math.min(1.0, stroke.density ?? 1.0));
       const useAuto = Boolean(stroke.autoMask && guidePixels);
-      let refR = 0,
-        refG = 0,
-        refB = 0,
-        refY = 0;
+      const sensitivity = Math.max(0, Math.min(100, stroke.autoMaskSensitivity ?? 55));
+
       if (useAuto && guidePixels) {
-        [refR, refG, refB, refY] = sampleAutoMaskRef(
-          guidePixels,
-          w,
-          h,
-          stroke.points[0][0],
-          stroke.points[0][1]
-        );
+        for (let gy = uBy0; gy < uBy1; gy++) {
+          strokeAlpha.fill(0, gy * w + uBx0, gy * w + uBx1);
+        }
+        // Phase 133: Per-segment Live Center Sampling + Edge-Barrier Connectivity (1:1 parity with live brushing!)
+        const segCount = Math.max(1, stroke.points.length - 1);
+        for (let si = 0; si < segCount; si++) {
+          const p0 = stroke.points[si];
+          const p1 = stroke.points[Math.min(si + 1, stroke.points.length - 1)];
+          const sx0 = p0[0] * (w - 1);
+          const sy0 = p0[1] * (h - 1);
+          const sx1 = p1[0] * (w - 1);
+          const sy1 = p1[1] * (h - 1);
+          const [sbx0, sby0, sbx1, sby1] = stampCapsuleSegment(strokeAlpha, w, h, sx0, sy0, sx1, sy1, radPx, feather);
+          if (sbx1 <= sbx0 || sby1 <= sby0) continue;
+          const [refR, refG, refB, refY] = sampleAutoMaskRef(guidePixels, w, h, p1[0], p1[1]);
+          const gate = computeAutoMaskGateRect(
+            guidePixels,
+            strokeAlpha,
+            w,
+            sbx0,
+            sby0,
+            sbx1,
+            sby1,
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+            radPx,
+            refR,
+            refG,
+            refB,
+            refY,
+            sensitivity
+          );
+          blendStrokeRect(
+            base,
+            base,
+            strokeAlpha,
+            w,
+            sbx0,
+            sby0,
+            sbx1,
+            sby1,
+            Boolean(stroke.erase),
+            flow,
+            density,
+            true,
+            guidePixels,
+            refR,
+            refG,
+            refB,
+            refY,
+            undefined,
+            undefined,
+            1.0,
+            gate
+          );
+          for (let gy = sby0; gy < sby1; gy++) {
+            strokeAlpha.fill(0, gy * w + sbx0, gy * w + sbx1);
+          }
+        }
+        continue;
       }
 
       blendStrokeRect(
@@ -526,12 +753,12 @@ function rasterizeSingleMaskEntry(
         Boolean(stroke.erase),
         flow,
         density,
-        useAuto,
+        false,
         guidePixels,
-        refR,
-        refG,
-        refB,
-        refY
+        0,
+        0,
+        0,
+        0
       );
 
       // Clear only the touched bbox in strokeAlpha for the next stroke (O(bbox) instead of O(w*h)!)
@@ -604,6 +831,7 @@ interface LiveBrushState {
   density: number;
   opacity: number;
   useAuto: boolean;
+  autoMaskSensitivity: number;
   guidePixels: Uint8ClampedArray | null;
   refR: number;
   refG: number;
@@ -697,6 +925,7 @@ export function beginLiveBrushStroke(
     density,
     opacity,
     useAuto,
+    autoMaskSensitivity: Math.max(0, Math.min(100, strokeConfig.autoMaskSensitivity ?? 55)),
     guidePixels,
     refR,
     refG,
@@ -734,7 +963,13 @@ export function beginLiveBrushStroke(
  * Stamp a single incremental segment (nx0, ny0) -> (nx1, ny1) in < 0.5 ms!
  * Updates packTarget in-place and expands the pending GPU dirty rect.
  */
-export function paintLiveBrushSegment(nx0: number, ny0: number, nx1: number, ny1: number): boolean {
+export function paintLiveBrushSegment(
+  nx0: number,
+  ny0: number,
+  nx1: number,
+  ny1: number,
+  flowScale = 1.0
+): boolean {
   const s = activeLiveSession;
   if (!s) return false;
   const x0 = nx0 * (s.w - 1);
@@ -755,6 +990,37 @@ export function paintLiveBrushSegment(nx0: number, ny0: number, nx1: number, ny1
   );
   if (bx1 <= bx0 || by1 <= by0) return false;
 
+  const effFlow = Math.max(0.04, Math.min(1.0, s.flow * Math.max(0.08, Math.min(1.0, flowScale))));
+
+  let autoGate: Float32Array | null = null;
+  if (s.useAuto && s.guidePixels) {
+    // Phase 133: Live Center Crosshair Sampling (adapts smoothly across lighting gradients on same object!)
+    const [lr, lg, lb, ly] = sampleAutoMaskRef(s.guidePixels, s.w, s.h, nx1, ny1);
+    s.refR = lr;
+    s.refG = lg;
+    s.refB = lb;
+    s.refY = ly;
+    autoGate = computeAutoMaskGateRect(
+      s.guidePixels,
+      s.strokeAlpha,
+      s.w,
+      bx0,
+      by0,
+      bx1,
+      by1,
+      x0,
+      y0,
+      x1,
+      y1,
+      s.radPx,
+      lr,
+      lg,
+      lb,
+      ly,
+      s.autoMaskSensitivity
+    );
+  }
+
   blendStrokeRect(
     s.baseBefore,
     s.baseLive,
@@ -765,7 +1031,7 @@ export function paintLiveBrushSegment(nx0: number, ny0: number, nx1: number, ny1
     bx1,
     by1,
     s.erase,
-    s.flow,
+    effFlow,
     s.density,
     s.useAuto,
     s.guidePixels,
@@ -775,7 +1041,8 @@ export function paintLiveBrushSegment(nx0: number, ny0: number, nx1: number, ny1
     s.refY,
     s.packTarget,
     s.chIdx,
-    s.opacity
+    s.opacity,
+    autoGate
   );
 
   if (bx0 < s.dirtyX0) s.dirtyX0 = bx0;

@@ -156,6 +156,7 @@ class RawSettings(BaseModel):
     highlightMode: Literal["clip", "blend", "rebuild"] = "blend"
     chromaticAberration: bool = True
     hotPixelClean: bool = False
+    captureSharpening: Literal["off", "natural", "capture_one", "crisp"] = "capture_one"
 
 
 class MaskAdjustments(BaseModel):
@@ -197,6 +198,7 @@ class MaskBrushStroke(BaseModel):
     flow: float = Field(default=1.0, ge=0.05, le=1.0)
     density: float = Field(default=1.0, ge=0.05, le=1.0)
     autoMask: bool = False
+    autoMaskSensitivity: float = Field(default=55.0, ge=0.0, le=100.0)
 
 
 class MaskRangeSettings(BaseModel):
@@ -262,6 +264,7 @@ class HealSpot(BaseModel):
     radius: float = Field(default=0.018, ge=0.003, le=0.18)
     feather: float = Field(default=0.45, ge=0.0, le=1.0)
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    autoSource: bool = False
 
 
 class EffectsSettings(BaseModel):

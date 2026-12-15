@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import os
 import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -48,15 +50,26 @@ def _start_parent_watchdog(parent_pid: int, server: uvicorn.Server) -> None:
     def _watch() -> None:
         SYNCHRONIZE = 0x00100000
         INFINITE = 0xFFFFFFFF
+        WAIT_OBJECT_0 = 0x00000000
         try:
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            handle = kernel32.OpenProcess(SYNCHRONIZE, 0, int(parent_pid))
             if not handle:
                 return
             try:
-                kernel32.WaitForSingleObject(handle, INFINITE)
+                res = int(kernel32.WaitForSingleObject(handle, INFINITE))
             finally:
                 kernel32.CloseHandle(handle)
+            # Only exit if parent process ACTUALLY terminated (WAIT_OBJECT_0); never exit on WAIT_FAILED!
+            if res != WAIT_OBJECT_0:
+                return
             server.should_exit = True
             time.sleep(1.5)
             os._exit(0)
@@ -80,15 +93,34 @@ def _wait_for_health(url: str, timeout_s: float = 20.0) -> bool:
 
 
 def main() -> None:
-    # Redirect stdout/stderr safely in windowless PyInstaller builds
-    if sys.stdout is None or sys.stderr is None:
-        log_dir = Path.home() / ".amezi_lumina"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_f = (log_dir / "worker.log").open("a", encoding="utf-8", buffering=1)
-        if sys.stdout is None:
-            sys.stdout = log_f
-        if sys.stderr is None:
-            sys.stderr = log_f
+    # Always maintain a rolling crash log + native C/C++ faulthandler in ~/.amezi_lumina/worker.log
+    log_dir = Path.home() / ".amezi_lumina"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "worker.log"
+    try:
+        if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
+            log_path.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    log_f = log_path.open("a", encoding="utf-8", buffering=1)
+    try:
+        faulthandler.enable(file=log_f, all_threads=True)
+    except Exception:
+        pass
+    if sys.stdout is None:
+        sys.stdout = log_f
+    if sys.stderr is None:
+        sys.stderr = log_f
+
+    def _log_excepthook(exc_type, exc_value, exc_tb) -> None:
+        try:
+            log_f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] UNHANDLED EXCEPTION:\n")
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=log_f)
+            log_f.flush()
+        except Exception:
+            pass
+
+    sys.excepthook = _log_excepthook
 
     parser = argparse.ArgumentParser(description="AMEZI Lumina Studio Headless Worker")
     parser.add_argument("--host", default="0.0.0.0")

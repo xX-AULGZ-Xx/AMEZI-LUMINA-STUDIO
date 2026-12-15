@@ -34,6 +34,7 @@ interface MaskingPanelProps {
   brushFlow?: number;
   brushDensity?: number;
   brushAutoMask?: boolean;
+  brushAutoMaskSensitivity?: number;
   colorPicking?: boolean;
   aiMaskLoading: string | null;
   detectedPeopleCount?: number;
@@ -51,6 +52,7 @@ interface MaskingPanelProps {
   onBrushFlowChange?: (v: number) => void;
   onBrushDensityChange?: (v: number) => void;
   onBrushAutoMaskChange?: (v: boolean) => void;
+  onBrushAutoMaskSensitivityChange?: (v: number) => void;
   onToggleColorPicking?: (v: boolean) => void;
   onSliderInteract: () => void;
 }
@@ -102,6 +104,7 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
   brushFlow = 1.0,
   brushDensity = 1.0,
   brushAutoMask = false,
+  brushAutoMaskSensitivity = 55,
   colorPicking = false,
   aiMaskLoading,
   detectedPeopleCount = 0,
@@ -119,6 +122,7 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
   onBrushFlowChange,
   onBrushDensityChange,
   onBrushAutoMaskChange,
+  onBrushAutoMaskSensitivityChange,
   onToggleColorPicking,
   onSliderInteract,
 }) => {
@@ -626,6 +630,24 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
                 </span>
                 <span style={{ fontSize: 9, opacity: 0.75 }}>Shift+Click Line</span>
               </label>
+              {brushAutoMask && (
+                <div className="slider-row" style={{ marginTop: 6 }}>
+                  <div className="slider-header" style={{ fontSize: 10.5 }}>
+                    <span style={{ color: "#38bdf8" }}>Edge Sensitivity</span>
+                    <span className="slider-val">{Math.round(brushAutoMaskSensitivity)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={Math.round(brushAutoMaskSensitivity)}
+                    onChange={(e) => onBrushAutoMaskSensitivityChange?.(Number(e.target.value))}
+                    onDoubleClick={() => onBrushAutoMaskSensitivityChange?.(55)}
+                    title="Higher = tighter edge cutoff & stronger border barrier (double-click to reset to 55)"
+                  />
+                </div>
+              )}
             </div>
           )}
 

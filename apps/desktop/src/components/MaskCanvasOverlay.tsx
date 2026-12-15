@@ -10,6 +10,7 @@ interface MaskCanvasOverlayProps {
   brushFlow?: number;
   brushDensity?: number;
   brushAutoMask?: boolean;
+  brushAutoMaskSensitivity?: number;
   colorPicking?: boolean;
   onPickColorRange?: (nx: number, ny: number) => void;
   onObjectBoxSelect?: (box: { x: number; y: number; w: number; h: number }) => void;
@@ -20,7 +21,7 @@ interface MaskCanvasOverlayProps {
     strokeConfig: Omit<LocalMaskBrushStroke, "points">,
     initialPts: [number, number][]
   ) => void;
-  onLiveBrushSegment?: (prevPt: [number, number], curPt: [number, number]) => void;
+  onLiveBrushSegment?: (prevPt: [number, number], curPt: [number, number], flowScale?: number) => void;
   onLiveBrushEnd?: (completedStroke: LocalMaskBrushStroke) => void;
 }
 
@@ -41,6 +42,7 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
   brushFlow = 1.0,
   brushDensity = 1.0,
   brushAutoMask = false,
+  brushAutoMaskSensitivity = 55,
   colorPicking = false,
   onPickColorRange,
   onObjectBoxSelect,
@@ -54,6 +56,9 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
   const boxRef = useRef<HTMLDivElement | null>(null);
   const cursorRef = useRef<HTMLDivElement | null>(null);
   const strokePointsRef = useRef<[number, number][]>([]);
+  const smoothMidRef = useRef<[number, number] | null>(null);
+  const rawLastRef = useRef<[number, number] | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
   const activeStrokeConfigRef = useRef<Omit<LocalMaskBrushStroke, "points"> | null>(null);
   const drawingRef = useRef(false);
   const objStartRef = useRef<[number, number] | null>(null);
@@ -117,17 +122,80 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
   }
 
   // --- UNIVERSAL BRUSH INTERACTION (Pure Brush OR Add/Subtract Refinement on AI/Radial/Linear) ---
+  // Phase 131: 120fps PointerEvent + setPointerCapture + getCoalescedEvents + Quadratic Midpoint Smoothing
+  // + GPU translate3d cursor (zero reflow) + Shift+Click straight line + automatic Pen Pressure -> Flow
   if (isBrushActive) {
-    const handleMouseDown = (e: React.MouseEvent) => {
+    const moveGpuCursor = (nx: number, ny: number) => {
+      const curEl = cursorRef.current;
+      const boxElCur = boxRef.current;
+      if (!curEl || !boxElCur) return;
+      const w = boxElCur.offsetWidth || 500;
+      const h = boxElCur.offsetHeight || 500;
+      curEl.style.transform = `translate3d(${nx * w}px, ${ny * h}px, 0) translate(-50%, -50%)`;
+      curEl.style.display = "flex";
+    };
+
+    const emitSmoothedPoint = (pt: [number, number], flowScale: number) => {
+      const pts = strokePointsRef.current;
+      const rawPrev = rawLastRef.current;
+      if (rawPrev && Math.hypot(pt[0] - rawPrev[0], pt[1] - rawPrev[1]) < 0.0018) return;
+
+      if (!rawPrev) {
+        rawLastRef.current = pt;
+        smoothMidRef.current = pt;
+        return;
+      }
+
+      const mid: [number, number] = [(rawPrev[0] + pt[0]) * 0.5, (rawPrev[1] + pt[1]) * 0.5];
+      const prevMid = smoothMidRef.current ?? rawPrev;
+      const segDist = Math.hypot(mid[0] - prevMid[0], mid[1] - prevMid[1]);
+      // Subdivide fast sweeps along the quadratic Bezier (prevMid -> rawPrev -> mid) for silky curves!
+      const steps = segDist > 0.014 ? Math.min(4, Math.ceil(segDist / 0.007)) : 1;
+      let segStart = pts[pts.length - 1] ?? prevMid;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const omt = 1 - t;
+        const qx = omt * omt * prevMid[0] + 2 * omt * t * rawPrev[0] + t * t * mid[0];
+        const qy = omt * omt * prevMid[1] + 2 * omt * t * rawPrev[1] + t * t * mid[1];
+        const qPt: [number, number] = [qx, qy];
+        pts.push(qPt);
+        if (onLiveBrushSegment) {
+          onLiveBrushSegment(segStart, qPt, flowScale);
+        }
+        segStart = qPt;
+      }
+      if (!onLiveBrushStart && !onLiveBrushSegment) {
+        const strokes = [...activeMask.strokes];
+        if (strokes.length > 0) {
+          strokes[strokes.length - 1] = {
+            ...strokes[strokes.length - 1],
+            points: [...pts],
+          };
+          onUpdateMask({ ...activeMask, strokes }, false);
+        }
+      }
+      rawLastRef.current = pt;
+      smoothMidRef.current = mid;
+    };
+
+    const handlePointerDown = (e: React.PointerEvent) => {
       const el = boxRef.current;
       if (el && psResize.startResize(e, el.getBoundingClientRect())) return;
       if (e.button !== 0) return;
       e.stopPropagation();
       const pt = getNormPos(e.clientX, e.clientY);
       if (!pt) return;
+      moveGpuCursor(pt[0], pt[1]);
+      try {
+        el?.setPointerCapture(e.pointerId);
+        activePointerIdRef.current = e.pointerId;
+      } catch {
+        activePointerIdRef.current = null;
+      }
       onBrushStrokeStart?.();
       drawingRef.current = true;
       const useErase = e.altKey ? !isErase : isErase;
+      const penFlowScale = e.pointerType === "pen" ? Math.max(0.08, Math.min(1.0, e.pressure || 0.5)) : 1.0;
 
       // Shift+Click draws a straight line from the previous stroke's endpoint (Lightroom / Photoshop style)
       let initialPts: [number, number][] = [pt];
@@ -138,13 +206,16 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
         }
       }
       strokePointsRef.current = [...initialPts];
+      rawLastRef.current = pt;
+      smoothMidRef.current = pt;
       const strokeConfig: Omit<LocalMaskBrushStroke, "points"> = {
         radius: brushRadius,
         feather: activeMask.feather,
         erase: useErase,
-        flow: brushFlow,
+        flow: brushFlow * penFlowScale,
         density: brushDensity,
         autoMask: brushAutoMask,
+        autoMaskSensitivity: brushAutoMaskSensitivity,
       };
       activeStrokeConfigRef.current = strokeConfig;
       if (onLiveBrushStart) {
@@ -155,40 +226,52 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
       }
     };
 
-    const handleMouseMove = (e: React.MouseEvent) => {
+    const handlePointerMove = (e: React.PointerEvent) => {
       if (psResize.resizing) return;
       const pt = getNormPos(e.clientX, e.clientY);
-      if (pt && cursorRef.current) {
-        cursorRef.current.style.left = `${pt[0] * 100}%`;
-        cursorRef.current.style.top = `${pt[1] * 100}%`;
-        cursorRef.current.style.display = "flex";
-      }
-      if (!drawingRef.current || !pt) return;
+      if (pt) moveGpuCursor(pt[0], pt[1]);
+      if (!drawingRef.current) return;
+      if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return;
       e.stopPropagation();
-      const pts = strokePointsRef.current;
-      const last = pts[pts.length - 1];
-      if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.0025) return;
-      pts.push(pt);
-      if (onLiveBrushSegment && last) {
-        onLiveBrushSegment(last, pt);
-      } else if (!onLiveBrushStart) {
-        const strokes = [...activeMask.strokes];
-        if (strokes.length > 0) {
-          strokes[strokes.length - 1] = {
-            ...strokes[strokes.length - 1],
-            points: [...pts],
-          };
-          onUpdateMask({ ...activeMask, strokes }, false);
-        }
+
+      const nativeEv = e.nativeEvent as PointerEvent;
+      const coalesced =
+        typeof nativeEv.getCoalescedEvents === "function" ? nativeEv.getCoalescedEvents() : null;
+      const events = coalesced && coalesced.length > 0 ? coalesced : [nativeEv];
+      for (const ev of events) {
+        const cPt = getNormPos(ev.clientX, ev.clientY);
+        if (!cPt) continue;
+        const flowScale =
+          ev.pointerType === "pen" ? Math.max(0.08, Math.min(1.0, ev.pressure || 0.5)) : 1.0;
+        emitSmoothedPoint(cPt, flowScale);
       }
     };
 
-    const finishStroke = () => {
+    const finishStroke = (e?: React.PointerEvent) => {
       if (!drawingRef.current) return;
+      if (e && activePointerIdRef.current !== null) {
+        try {
+          boxRef.current?.releasePointerCapture(activePointerIdRef.current);
+        } catch {
+          // ignore
+        }
+      }
+      activePointerIdRef.current = null;
       drawingRef.current = false;
       const pts = strokePointsRef.current;
+      // Flush final endpoint so stroke reaches exact pointer-up position
+      if (rawLastRef.current && pts.length > 0) {
+        const last = pts[pts.length - 1];
+        const endPt = rawLastRef.current;
+        if (Math.hypot(endPt[0] - last[0], endPt[1] - last[1]) > 0.0005) {
+          pts.push(endPt);
+          if (onLiveBrushSegment) onLiveBrushSegment(last, endPt, 1.0);
+        }
+      }
       const cfg = activeStrokeConfigRef.current;
       strokePointsRef.current = [];
+      rawLastRef.current = null;
+      smoothMidRef.current = null;
       activeStrokeConfigRef.current = null;
       if (onLiveBrushEnd && cfg && pts.length > 0) {
         onLiveBrushEnd({ ...cfg, points: pts });
@@ -205,6 +288,10 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
     const innerDiamPx = Math.max(2, brushDiamPx * Math.max(0.05, 1 - activeMask.feather));
     const hardStopPct = Math.round(Math.max(0, 1 - activeMask.feather) * 100);
     const ringColor = psResize.resizing ? "#f87171" : isErase ? "#f87171" : "#4ade80";
+    const resizeAnchorTransform =
+      psResize.resizing && psResize.anchor && boxEl
+        ? `translate3d(${psResize.anchor.x * (boxEl.offsetWidth || 500)}px, ${psResize.anchor.y * (boxEl.offsetHeight || 500)}px, 0) translate(-50%, -50%)`
+        : "translate3d(-9999px, -9999px, 0) translate(-50%, -50%)";
 
     return (
       <div
@@ -215,27 +302,31 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
           zIndex: 9,
           cursor: "none",
           pointerEvents: "auto",
+          touchAction: "none",
         }}
         onContextMenu={psResize.suppressContextMenu}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={finishStroke}
-        onMouseLeave={() => {
-          if (!psResize.resizing && cursorRef.current) {
+        onMouseDown={(e) => {
+          if (e.button === 0) e.stopPropagation();
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishStroke}
+        onPointerCancel={finishStroke}
+        onPointerLeave={() => {
+          if (!drawingRef.current && !psResize.resizing && cursorRef.current) {
             cursorRef.current.style.display = "none";
           }
-          finishStroke();
         }}
       >
         <div
           ref={cursorRef}
           style={{
             position: "absolute",
-            left: psResize.resizing && psResize.anchor ? `${psResize.anchor.x * 100}%` : "-9999px",
-            top: psResize.resizing && psResize.anchor ? `${psResize.anchor.y * 100}%` : "-9999px",
+            left: 0,
+            top: 0,
             width: brushDiamPx,
             height: brushDiamPx,
-            transform: "translate(-50%, -50%)",
+            transform: resizeAnchorTransform,
             borderRadius: "50%",
             background: psResize.resizing
               ? `radial-gradient(circle, rgba(239,68,68,0.68) 0%, rgba(239,68,68,0.52) ${hardStopPct}%, rgba(239,68,68,0.0) 100%)`
@@ -249,7 +340,7 @@ export const MaskCanvasOverlay: React.FC<MaskCanvasOverlayProps> = ({
             color: ringColor,
             fontSize: 12 * invScale,
             fontWeight: 700,
-            willChange: "left, top",
+            willChange: "transform",
           }}
         >
           {/* Inner Hard-Core Ring (Lightroom Dual-Ring Cursor) */}

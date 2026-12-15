@@ -30,6 +30,9 @@ from app.pipeline.white_balance import estimate_kelvin_tint_from_camera_wb
 
 _CAMERA_WB_CACHE: dict[str, tuple[int, int] | None] = {}
 _CAMERA_WB_LOCK = threading.Lock()
+# Guard concurrent C++ LibRaw OpenMP (vcomp140.dll) postprocess calls on Windows to prevent
+# native heap/OpenMP crashes and OOM spikes during simultaneous 1:1 chunks + Print/Batch exports.
+_RAW_POSTPROCESS_SEM = threading.Semaphore(2)
 
 
 @contextmanager
@@ -549,7 +552,7 @@ def load_raw_linear_scene(
         exif_iso = None
     use_fbdd = bool(rs.hotPixelClean) or (exif_iso is not None and exif_iso >= 1600)
     fbdd = rawpy.FBDDNoiseReductionMode.Light if use_fbdd else rawpy.FBDDNoiseReductionMode.Off
-    with open_raw_safe(path) as raw:
+    with _RAW_POSTPROCESS_SEM, open_raw_safe(path) as raw:
         # Phase 122 + Phase 125 Smart 2-Tier Decode (Capture One Engine v6):
         # - Previews & Re-decode (<=2400px) use LibRaw half_size when RAW is >=1.5x larger (4-6x faster, 4x less RAM)
         # - 1:1 Zoom (>2400px) and Batch Export (max_edge=None) use DHT -> DCB+Enhance -> AHD full 16-bit demosaic!
@@ -772,7 +775,7 @@ def load_image_float32(
             "rebuild": rawpy.HighlightMode.ReconstructDefault,
         }
         fbdd = rawpy.FBDDNoiseReductionMode.Light if rs.hotPixelClean else rawpy.FBDDNoiseReductionMode.Off
-        with open_raw_safe(path) as raw:
+        with _RAW_POSTPROCESS_SEM, open_raw_safe(path) as raw:
             rgb16 = raw.postprocess(
                 demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
                 output_bps=16,
@@ -969,10 +972,11 @@ _FULL16_MAX_ITEMS = 2
 _FULL16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes, str]] = OrderedDict()
 # Phase 126: 1-slot Native Full-Resolution float16 array cache for instant (<5ms) Lightroom-style 1:1 Viewport Tiles
 _NATIVE_TILE_CACHE: OrderedDict[tuple[str, str], tuple[np.ndarray, str]] = OrderedDict()
-# Phase 127: 1-slot Lightweight Bayer Sensor Cache (~30-40MB uint16) for instant (~25ms) Local Bayer Chunk Demosaic
+# Phase 127 + 128: 1-slot Lightweight Bayer Sensor Cache (~30-40MB uint16) + AAHD Persistent Disk Chunk Cache
 _BAYER_RAW_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _BAYER_RAW_LOCK = threading.Lock()
-CHUNK_DISK_DIR_NAME = "chunks_v6"
+CHUNK_DISK_DIR_NAME = "chunks_v7"
+LEGACY_CHUNK_DISK_DIRS = ("chunks_v6",)
 _PROXY16_STATS = {"hits": 0, "misses": 0}
 
 
@@ -1078,6 +1082,19 @@ def get_proxy_cache_stats(
         chunks_dir = cache_dir / CHUNK_DISK_DIR_NAME
         if chunks_dir.is_dir():
             _scan_dir(chunks_dir)
+        for leg_name in LEGACY_CHUNK_DISK_DIRS:
+            leg_dir = cache_dir / leg_name
+            if leg_dir.is_dir():
+                for p in leg_dir.iterdir():
+                    if p.is_file():
+                        try:
+                            sz = p.stat().st_size
+                        except OSError:
+                            continue
+                        disk_files += 1
+                        disk_bytes += sz
+                        cat_counts["staleOrphan"] += 1
+                        cat_bytes["staleOrphan"] += sz
 
     drive_free_gb = 0.0
     try:
@@ -1158,6 +1175,18 @@ def prune_disk_cache(
             cat = _classify_cache_file(p.name, active_hashes, active_vc_ids)
             entries.append((p, st.st_size, st.st_mtime, cat))
             total_bytes += st.st_size
+    for leg_name in LEGACY_CHUNK_DISK_DIRS:
+        leg_dir = cache_dir / leg_name
+        if leg_dir.is_dir():
+            for p in leg_dir.iterdir():
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                entries.append((p, st.st_size, st.st_mtime, "staleOrphan"))
+                total_bytes += st.st_size
 
     if total_bytes <= limit_bytes:
         return {"prunedFiles": 0, "freedMb": 0.0}
@@ -1467,6 +1496,10 @@ def clear_proxy_cache(
         chunks_dir = cache_dir / CHUNK_DISK_DIR_NAME
         if chunks_dir.is_dir():
             scan_paths.extend(chunks_dir.iterdir())
+        for leg_name in LEGACY_CHUNK_DISK_DIRS:
+            leg_dir = cache_dir / leg_name
+            if leg_dir.is_dir():
+                scan_paths.extend(leg_dir.iterdir())
         for p in scan_paths:
             if not p.is_file():
                 continue
@@ -1686,34 +1719,19 @@ def warm_full_proxy16(
     cache_dir: Path,
     file_hash: str,
     raw_settings: RawSettings | None = None,
-    max_edge: int = 6144,
+    max_edge: int = 4096,
 ) -> tuple[int, int]:
-    """Phase 126: Silently pre-warm the 1-slot _NATIVE_TILE_CACHE (float16) in backend RAM
-    so zooming into 1:1 Tile is <15ms instant (zero double-decode!)."""
-    rs = raw_settings or RawSettings()
-    raw_sig = f"{rs.highlightMode}:{int(rs.chromaticAberration)}:{int(rs.hotPixelClean)}"
-    cache_key = (file_hash, raw_sig)
-    with _PROXY16_CACHE_LOCK:
-        hit = _NATIVE_TILE_CACHE.get(cache_key)
-        if hit is not None:
-            arr = hit[0]
-            return int(arr.shape[1]), int(arr.shape[0])
-
-    if is_raw_file(src_path):
-        full_f32 = load_raw_linear_scene(src_path, max_edge=None, raw_settings=rs)
-        native_arr = np.clip(full_f32, 0.0, 65000.0).astype(np.float16)
-        del full_f32
-        encoding = "linear"
-    else:
-        load_src = src_path if src_path.exists() else (cache_dir / f"{file_hash}_proxy8.jpg")
-        full_f32 = load_image_float32(load_src, max_edge=None)
-        native_arr = np.clip(full_f32, 0.0, 1.0).astype(np.float16)
-        del full_f32
-        encoding = "srgb"
-    with _PROXY16_CACHE_LOCK:
-        _NATIVE_TILE_CACHE.clear()
-        _NATIVE_TILE_CACHE[cache_key] = (native_arr, encoding)
-    return int(native_arr.shape[1]), int(native_arr.shape[0])
+    """Phase 67 + 130: Silently pre-warm _FULL16_RAM_CACHE (4096px RGB16F) in backend RAM
+    so zooming into Classic 4096px WebGL2 1:1 is ~10ms instant with zero double-decode."""
+    w, h, _raw_bytes, _enc = load_proxy16_rgba_float16(
+        src_path,
+        cache_dir,
+        file_hash,
+        max_edge=max(2048, min(int(max_edge), 4096)),
+        raw_settings=raw_settings,
+        channels=3,
+    )
+    return w, h
 
 
 # ---------------------------------------------------------------------------
@@ -2034,7 +2052,7 @@ def load_chunk16_rgb_float16(
             full_h,
             payload,
             encoding,
-            "dht",
+            "aahd" if is_raw_file(src_path) else "dht",
         )
 
     # Tier 3: Instant Local Bayer Chunk Demosaic (RAW Bayer sensors only, ~25ms/chunk!)

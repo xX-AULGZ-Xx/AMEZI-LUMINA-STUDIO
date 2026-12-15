@@ -329,6 +329,77 @@ def _tap5_blur_pass(src: np.ndarray, dx: float, dy: float) -> np.ndarray:
     return out
 
 
+def apply_raw_dual_radius_deconv_f32(
+    img_lin: np.ndarray,
+    mode: str = "capture_one",
+    iso: int | None = None,
+) -> np.ndarray:
+    """
+    Phase 128: Capture One-Grade Dual-Radius OLPF Deconvolution (1:1 parity with WebGL2 applyRawCaptureSharpen).
+    - Operates strictly in perceptual sqrt(luma) space on linear RAW [0..8.0+] -> zero hue/saturation shift!
+    - Radius 1 (8-neighbor isotropic 1px kernel): restores DSLR/mirrorless AA-filter micro-detail (eyelashes, hair, pores).
+    - Radius 2 (2px micro-contrast): adds Capture One-style 3D bite without halos.
+    - ISO-Adaptive Threshold: low threshold at ISO <= 400; smoothly scales up at ISO 800-6400+ to never sharpen grain.
+    - Asymmetric Anti-Halo Clamp + Backlit Highlight Guard (protects bright hair edges from white halo fringing).
+    """
+    m = (mode or "capture_one").strip().lower()
+    if m == "off":
+        return img_lin
+    if m == "natural":
+        r1_gain, r2_gain, max_neg, max_pos = 0.45, 0.14, 0.052, 0.038
+    elif m == "crisp":
+        r1_gain, r2_gain, max_neg, max_pos = 1.12, 0.38, 0.105, 0.076
+    else:  # "capture_one" default
+        r1_gain, r2_gain, max_neg, max_pos = 0.82, 0.26, 0.080, 0.058
+
+    lin = np.maximum(img_lin.astype(np.float32, copy=False), 0.0)
+    luma = 0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]
+    lc = np.sqrt(np.maximum(luma, 0.0))
+
+    # Radius 1: 8-neighbor isotropic 1px ring (4 cardinal * 0.15 + 4 diagonal * 0.10 = 1.0)
+    k1 = np.array(
+        [
+            [0.10, 0.15, 0.10],
+            [0.15, 0.00, 0.15],
+            [0.10, 0.15, 0.10],
+        ],
+        dtype=np.float32,
+    )
+    avg1 = cv2.filter2D(lc, cv2.CV_32F, k1, borderType=cv2.BORDER_REPLICATE)
+    d1 = lc - avg1
+
+    # Radius 2: 2px 4-cardinal micro-contrast ring
+    k2 = np.zeros((5, 5), dtype=np.float32)
+    k2[0, 2] = 0.25
+    k2[4, 2] = 0.25
+    k2[2, 0] = 0.25
+    k2[2, 4] = 0.25
+    avg2 = cv2.filter2D(lc, cv2.CV_32F, k2, borderType=cv2.BORDER_REPLICATE)
+    d2 = lc - avg2
+
+    # ISO-Adaptive Noise Threshold: 1.0x at ISO <= 200..400, up to 2.8x at ISO 6400+
+    iso_val = float(iso) if (iso is not None and iso > 0) else 200.0
+    iso_t = float(np.clip(np.log2(max(iso_val, 200.0) / 200.0) / 5.0, 0.0, 1.0))
+    iso_mult = 1.0 + 1.8 * iso_t
+    thr_lo = 0.0025 * iso_mult
+    thr_hi = 0.0115 * iso_mult
+    abs_d1 = np.abs(d1)
+    t_edge = np.clip((abs_d1 - thr_lo) / max(thr_hi - thr_lo, 1e-6), 0.0, 1.0)
+    edge_gate = t_edge * t_edge * (3.0 - 2.0 * t_edge)
+
+    # Backlit highlight guard: smoothly attenuate above 0.84..1.18 sqrt-luma
+    peak_l = np.maximum(lc, avg1)
+    t_hi = np.clip((peak_l - 0.84) / (1.18 - 0.84), 0.0, 1.0)
+    hi_guard = 1.0 - (t_hi * t_hi * (3.0 - 2.0 * t_hi))
+
+    raw_delta = (d1 * r1_gain + d2 * r2_gain) * edge_gate * hi_guard
+    delta = np.clip(raw_delta, -max_neg, max_pos)
+    l_new = np.maximum(lc + delta, 0.0)
+    ratio = np.where(lc > 1e-4, l_new / np.maximum(lc, 1e-4), 1.0)
+    gain = (ratio * ratio).astype(np.float32)
+    return np.maximum(lin * gain[..., None], 0.0).astype(np.float32, copy=False)
+
+
 class ColorToneStage(PipelineStage):
     id = "color_tone"
     version = "1.1"
@@ -337,6 +408,17 @@ class ColorToneStage(PipelineStage):
         img = img_rgb.astype(np.float32, copy=True)
         is_linear = bool(ctx.metadata.get("is_linear_raw", False))
         b = recipe.basic
+        raw_cfg = getattr(recipe, "raw", None)
+        capture_sharp_mode = str(getattr(raw_cfg, "captureSharpening", "capture_one") or "capture_one").lower()
+        auto_raw_sharp_enabled = bool(ctx.metadata.get("auto_raw_capture_sharpening", True))
+
+        # Phase 128: Capture One-Grade Dual-Radius OLPF Deconvolution on Linear RAW (1:1 parity with WebGL2)
+        if is_linear and auto_raw_sharp_enabled and capture_sharp_mode != "off":
+            img = apply_raw_dual_radius_deconv_f32(
+                img,
+                mode=capture_sharp_mode,
+                iso=ctx.metadata.get("iso"),
+            )
 
         # 1-4. TRUE SCENE-REFERRED LINEAR BASIC CONTROLS (BEFORE display clipping or camera profile!)
         # When is_linear=True, img contains unclipped linear RAW [0.0 .. 4.0+] so pulling
@@ -801,18 +883,9 @@ class ColorToneStage(PipelineStage):
         sharp_thr = float(getattr(det, "sharpeningThreshold", 12.0) or 0.0)
         halo_sup = float(getattr(det, "haloSuppression", 35.0) or 0.0)
 
-        # Auto RAW Capture Sharpening (subtle Capture One / Lightroom base floor for linear RAW files)
-        if sharp_amt <= 1e-4 and bool(ctx.metadata.get("is_linear_raw")) and bool(
-            ctx.metadata.get("auto_raw_capture_sharpening", True)
-        ):
-            img = apply_capture_one_sharpen(
-                img,
-                amount=18.0,
-                radius=0.85,
-                threshold=18.0,
-                halo_suppression=55.0,
-            )
-        elif sharp_amt > 1e-4:
+        # Phase 128: Dual-Radius RAW Capture Sharpening already applied on linear RAW above when captureSharpening != 'off';
+        # only run user Detail Sharpening here when user explicitly raises the Sharpening slider.
+        if sharp_amt > 1e-4:
             img = apply_capture_one_sharpen(
                 img,
                 amount=sharp_amt,

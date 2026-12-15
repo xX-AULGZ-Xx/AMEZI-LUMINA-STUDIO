@@ -316,23 +316,88 @@ def rasterize_mask_layer(
                 sigma = max(1.0, rad_px * float(stroke.feather) * 0.55)
                 stroke_canvas = cv2.GaussianBlur(stroke_canvas, (0, 0), sigmaX=sigma)
 
-            # Edge-Aware Auto-Mask (bilateral color + luminance gate anchored to stroke start sample)
+            # Phase 133: Pro Edge-Aware Auto-Mask (Live Per-Segment Center Sampling + Perceptual YCbCr
+            # + Sharp Smoothstep + Local Connected-Component Edge Barrier — 1:1 parity with WebGL2!)
             if bool(getattr(stroke, "autoMask", False)) and guide_rgb is not None:
-                sx, sy = pts[0]
-                y0, y1 = max(0, sy - 2), min(h, sy + 3)
-                x0, x1 = max(0, sx - 2), min(w, sx + 3)
-                ref_rgb = guide_rgb[y0:y1, x0:x1].mean(axis=(0, 1)).astype(np.float32)
                 if guide_luma is None:
                     guide_luma = (
                         0.2126 * guide_rgb[..., 0]
                         + 0.7152 * guide_rgb[..., 1]
                         + 0.0722 * guide_rgb[..., 2]
                     ).astype(np.float32)
-                ref_y = float(0.2126 * ref_rgb[0] + 0.7152 * ref_rgb[1] + 0.0722 * ref_rgb[2])
-                d2 = np.sum((guide_rgb - ref_rgb) ** 2, axis=-1)
-                dy = guide_luma - ref_y
-                edge_gate = np.exp(-(d2 / (2.0 * 0.14 * 0.14) + (dy * dy) / (2.0 * 0.16 * 0.16))).astype(np.float32)
-                stroke_canvas *= edge_gate
+                sens = float(np.clip(getattr(stroke, "autoMaskSensitivity", 55.0), 0.0, 100.0))
+                tol_scale = 1.85 + (0.42 - 1.85) * (sens / 100.0)
+                inv_y_tol = 1.0 / max(1e-4, 0.145 * tol_scale)
+                inv_c_tol = 1.0 / max(1e-4, 0.068 * tol_scale)
+                pad_px = rad_px + (int(round(rad_px * float(stroke.feather) * 1.4)) if stroke.feather > 0.05 else 4) + 4
+                seed_r = max(2, int(round(rad_px * 0.14)))
+
+                auto_stroke_canvas = np.zeros((h, w), dtype=np.float32)
+                seg_count = max(1, len(pts) - 1)
+                for si in range(seg_count):
+                    p0 = pts[si]
+                    p1 = pts[min(si + 1, len(pts) - 1)]
+                    bx0 = max(0, min(p0[0], p1[0]) - pad_px)
+                    by0 = max(0, min(p0[1], p1[1]) - pad_px)
+                    bx1 = min(w, max(p0[0], p1[0]) + pad_px + 1)
+                    by1 = min(h, max(p0[1], p1[1]) + pad_px + 1)
+                    if bx1 <= bx0 or by1 <= by0:
+                        continue
+
+                    rw_s, rh_s = bx1 - bx0, by1 - by0
+                    lp0 = (p0[0] - bx0, p0[1] - by0)
+                    lp1 = (p1[0] - bx0, p1[1] - by0)
+
+                    # Local soft segment mask
+                    seg_m = np.zeros((rh_s, rw_s), dtype=np.float32)
+                    if lp0 == lp1:
+                        cv2.circle(seg_m, lp0, rad_px, 1.0, thickness=-1, lineType=cv2.LINE_AA)
+                    else:
+                        cv2.line(seg_m, lp0, lp1, 1.0, thickness=rad_px * 2, lineType=cv2.LINE_AA)
+                    if stroke.feather > 0.05:
+                        sigma = max(1.0, rad_px * float(stroke.feather) * 0.55)
+                        seg_m = cv2.GaussianBlur(seg_m, (0, 0), sigmaX=sigma)
+
+                    # Live Center Crosshair 5x5 sample at p1
+                    sy0, sy1 = max(0, p1[1] - 2), min(h, p1[1] + 3)
+                    sx0, sx1 = max(0, p1[0] - 2), min(w, p1[0] + 3)
+                    ref_rgb = guide_rgb[sy0:sy1, sx0:sx1].mean(axis=(0, 1)).astype(np.float32)
+                    ref_y = float(0.2126 * ref_rgb[0] + 0.7152 * ref_rgb[1] + 0.0722 * ref_rgb[2])
+                    ref_cb = float(ref_rgb[2] - ref_y)
+                    ref_cr = float(ref_rgb[0] - ref_y)
+
+                    roi_rgb = guide_rgb[by0:by1, bx0:bx1]
+                    roi_y = guide_luma[by0:by1, bx0:bx1]
+                    dy = (roi_y - ref_y) * inv_y_tol
+                    dcb = ((roi_rgb[..., 2] - roi_y) - ref_cb) * inv_c_tol
+                    dcr = ((roi_rgb[..., 0] - roi_y) - ref_cr) * inv_c_tol
+                    dist = np.sqrt(dy * dy + dcb * dcb + dcr * dcr)
+                    t_s = np.clip((dist - 0.62) / (1.38 - 0.62), 0.0, 1.0)
+                    aff = (1.0 - t_s * t_s * (3.0 - 2.0 * t_s)).astype(np.float32)
+
+                    # Local Edge-Barrier Connected Components starting from stroke centerline seed
+                    seed_m = np.zeros((rh_s, rw_s), dtype=np.uint8)
+                    if lp0 == lp1:
+                        cv2.circle(seed_m, lp0, seed_r, 1, thickness=-1)
+                    else:
+                        cv2.line(seed_m, lp0, lp1, 1, thickness=seed_r * 2)
+                    passable = ((aff > 0.08) | (seed_m > 0)).astype(np.uint8)
+                    _n_lbl, lbl_map = cv2.connectedComponents(passable, connectivity=8)
+                    seed_lbls = np.unique(lbl_map[seed_m > 0])
+                    seed_lbls = seed_lbls[seed_lbls > 0]
+                    if seed_lbls.size > 0:
+                        connected = np.isin(lbl_map, seed_lbls)
+                        gate = np.where(connected, np.where(seed_m > 0, np.maximum(aff, 0.85), aff), 0.0).astype(
+                            np.float32
+                        )
+                    else:
+                        gate = aff
+
+                    auto_stroke_canvas[by0:by1, bx0:bx1] = np.maximum(
+                        auto_stroke_canvas[by0:by1, bx0:bx1],
+                        seg_m * gate,
+                    )
+                stroke_canvas = auto_stroke_canvas
 
             flow = float(np.clip(getattr(stroke, "flow", 1.0), 0.05, 1.0))
             density = float(np.clip(getattr(stroke, "density", 1.0), 0.05, 1.0))

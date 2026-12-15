@@ -1,10 +1,24 @@
-# AMEZI Lumina Studio (`v2.9.1`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.2`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.1` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.2` · Mobile `v1.8.6`)
+
+### Pro 120fps Brush Engine, Edge-Aware Auto-Mask, Seamless Heal/Clone/AI Erase v3.0, Classic 4096px 1:1 + Dual-Radius Capture Sharpening & Worker/D3D11 Hardening (`v2.9.2`)
+- **Pro 120fps Brush Engine (`M` Masking + `Q` Spot Heal / Clone / Magic Eraser):**
+  - Upgraded both brush overlays to `PointerEvent` + `setPointerCapture` + `getCoalescedEvents()` (500–1000Hz mice & pen tablets), GPU `translate3d` zero-reflow cursors, zero-React-rerender imperative SVG live strokes on Spot Heal/Eraser, **Quadratic Midpoint Curve Smoothing**, **`Shift+Click` Straight Line**, automatic **Pen Pressure → Flow**, **`[` / `]` & `Shift+[` / `Shift+]`** EN/TH shortcuts, exact pixel-circle pins, and zoom-pan isolation.
+- **Pro 60fps Edge-Aware Auto-Mask Brush + `Edge Sensitivity (0–100)`:**
+  - Replaced frozen single-point sampling with **Live Center Crosshair Sampling** (continuous across lighting gradients), **Perceptual Y/Cb/Cr + Sharp Smoothstep Cutoff**, and **Local Edge-Barrier Geodesic Connectivity** (never jumps across dark borders onto disconnected regions), with a live **Edge Sensitivity** slider and 1:1 Python Export parity (`local_masks.py`).
+- **Pro Retouch Engine v3.0 (Heal / Clone / AI Magic Eraser — `spot_heal.py`):**
+  - **Core-Preserving C² Distance-Transform Feather:** Keeps 100% solid inner core (zero blemish/object ghosting) with smooth outer falloff.
+  - **Frequency-Separation Seamless Heal + Smart 8-Direction Auto-Donor:** Transplants donor micro-texture onto harmonic target illumination gradients (works in full HDR linear RAW `[0..8.0]`) and automatically avoids eyebrows/eyes/high-contrast obstacles unless manually repositioned.
+  - **Per-Cluster HDR AI Magic Eraser:** Splits distant erase spots into independent `connectedComponents` ROIs (never squishes the whole photo into 512px!), applies reversible HDR perceptual tone-mapping for 16-bit Linear RAW, and matches seam color + local sensor grain.
+- **Classic Full-Canvas 4096px WebGL2 1:1 + Dual-Radius Capture Sharpening (`DHT` ~2s):**
+  - Restored pure zero-`readPixels` 60fps Full-Canvas 4096px WebGL2 1:1 (100% of Sharpening, Clarity, Denoise, Glow, Halation, Split Wipe & Masking work natively at 1:1 with instant 0ms Fit VRAM release), paired with **ISO-Adaptive Dual-Radius OLPF Deconvolution** (`Off / Natural / Capture One (Default) / Crisp`, 1:1 with Python Export) and fast **`DHT`** 1:1/Export demosaic.
+- **Rock-Solid Electron D3D11 UI & Self-Healing Worker Supervisor:**
+  - Disabled Chromium 134+ `SkiaGraphite` & `DirectComposition` (eliminating black Topbar/Panel tiles on Windows 11 while keeping full GPU WebGL2 60fps), fixed Win64 `OpenProcess` watchdog `ctypes` signatures, added `faulthandler` rolling crash logs + LibRaw OpenMP concurrency semaphore, and added automatic Worker auto-restart recovery (`~1–2s`) in Electron.
 
 ### Capture One-Grade 1:1 Chunk Crispness — 5-Tap Catmull-Rom + Full-DPR Zoom + RAW Capture Sharpening (`v2.9.1`)
 - **Full Display-DPR Chunk Overlay (`200%–800%` Zoom):** Renders the 1:1 Chunk overlay at full screen DPR resolution (up to `1600px`) instead of shrinking to raw viewport crop dimensions, eliminating browser bilinear blur during high-magnification retouching.

@@ -648,6 +648,25 @@ export const App: React.FC = () => {
     void studioApi.updateTetherConfig({ activeSourceId: activeId }).catch(() => {});
   }, [tetherStatus.active, tetherStatus.copyMode, activeId]);
 
+  // Electron/Chromium D3D11 compositor guard: gently force a fresh UI layer repaint after
+  // switching workspaces (especially leaving WebGL2 Develop) so no blank/black tiles ever linger.
+  useEffect(() => {
+    const root = document.getElementById("root");
+    if (!root) return;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      root.style.opacity = "0.9999";
+      raf2 = window.requestAnimationFrame(() => {
+        root.style.opacity = "";
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      root.style.opacity = "";
+    };
+  }, [mode]);
+
   const rawBrand = (studioSettings.studioName || "").trim();
   const isDefaultBrand = !rawBrand || rawBrand.toLowerCase() === "amezi lumina studio";
 

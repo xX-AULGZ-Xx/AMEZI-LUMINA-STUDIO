@@ -245,7 +245,7 @@ export const studioApi = {
     srcRect: [number, number, number, number];
     fullWidth: number;
     fullHeight: number;
-    source: "disk" | "dht" | "local";
+    source: "disk" | "aahd" | "dht" | "local";
   }> => {
     const q = new URLSearchParams({
       cx: String(cx),
@@ -271,8 +271,8 @@ export const studioApi = {
     const fullHeight = Number(res.headers.get("X-Full-Height") ?? height);
     const isLinear = (res.headers.get("X-Color-Encoding") ?? "linear").toLowerCase() === "linear";
     const rawSrc = (res.headers.get("X-Chunk-Source") ?? "local").toLowerCase();
-    const source: "disk" | "dht" | "local" =
-      rawSrc === "disk" ? "disk" : rawSrc === "dht" ? "dht" : "local";
+    const source: "disk" | "aahd" | "dht" | "local" =
+      rawSrc === "disk" ? "disk" : rawSrc === "aahd" ? "aahd" : rawSrc === "dht" ? "dht" : "local";
     const buf = await res.arrayBuffer();
     return {
       width,

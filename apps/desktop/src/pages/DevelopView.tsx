@@ -398,23 +398,7 @@ export const DevelopView: React.FC = () => {
   const [cameraDefaultProfiles, setCameraDefaultProfiles] = useState<Record<string, string>>({});
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const tileCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const tileOverlayRectRef = useRef<[number, number, number, number] | null>(null);
-  const chunkVisibleListRef = useRef<Array<{ key: string; screenRect: [number, number, number, number] }>>([]);
-  const chunkOutSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
-  const chunkPhotoKeyRef = useRef<string>("");
-  const [tileOverlayRect, setTileOverlayRect] = useState<[number, number, number, number] | null>(null);
-  const [tileOverlayInfo, setTileOverlayInfo] = useState<{
-    w: number;
-    h: number;
-    fullW: number;
-    fullH: number;
-    readyChunks?: number;
-    totalChunks?: number;
-    chunkSize?: number;
-    source?: "disk" | "dht" | "local";
-  } | null>(null);
   const engineRef = useRef<WebGLDevelopEngine | null>(null);
   const [histRev, setHistRev] = useState(0);
   const [compareMode, setCompareMode] = useState<"off" | "split" | "side-by-side" | "before">("off");
@@ -464,6 +448,7 @@ export const DevelopView: React.FC = () => {
   const [brushFlow, setBrushFlow] = useState(1.0);
   const [brushDensity, setBrushDensity] = useState(1.0);
   const [brushAutoMask, setBrushAutoMask] = useState(false);
+  const [brushAutoMaskSensitivity, setBrushAutoMaskSensitivity] = useState(55);
   const [maskColorPicking, setMaskColorPicking] = useState(false);
   const [maskBrushMode, setMaskBrushMode] = useState<"off" | "add" | "subtract">("off");
   const [aiMaskLoading, setAiMaskLoading] = useState<string | null>(null);
@@ -1233,12 +1218,20 @@ export const DevelopView: React.FC = () => {
         }
         if (k === "[") {
           e.preventDefault();
-          setHealRadius((r) => Math.max(0.004, Number((r - 0.004).toFixed(4))));
+          if (e.shiftKey) {
+            setHealFeather((f) => Math.max(0, Number((f - 0.08).toFixed(2))));
+          } else {
+            setHealRadius((r) => Math.max(0.004, Number((r - 0.004).toFixed(4))));
+          }
           return;
         }
         if (k === "]") {
           e.preventDefault();
-          setHealRadius((r) => Math.min(0.12, Number((r + 0.004).toFixed(4))));
+          if (e.shiftKey) {
+            setHealFeather((f) => Math.min(1, Number((f + 0.08).toFixed(2))));
+          } else {
+            setHealRadius((r) => Math.min(0.12, Number((r + 0.004).toFixed(4))));
+          }
           return;
         }
       }
@@ -1509,6 +1502,7 @@ export const DevelopView: React.FC = () => {
       setContentSize({ width: targetW, height: targetH });
     }
 
+    engine.setPhotoIso(activeItem?.iso);
     const srcAspect = sw / Math.max(1, sh);
     if (mode === "side-by-side" && !editingCrop) {
       engine.render(effectiveRec, "before", sp, false, srcAspect);
@@ -1536,19 +1530,6 @@ export const DevelopView: React.FC = () => {
         srcAspect,
         fastInteractive
       );
-    }
-    if (!editingCrop && tileOverlayRectRef.current && tileCanvasRef.current) {
-      if (chunkVisibleListRef.current.length > 0 && chunkOutSizeRef.current.w > 0 && chunkOutSizeRef.current.h > 0) {
-        engine.renderChunksTo2DCanvas(
-          tileCanvasRef.current,
-          tileOverlayRectRef.current,
-          chunkOutSizeRef.current.w,
-          chunkOutSizeRef.current.h,
-          chunkVisibleListRef.current
-        );
-      } else {
-        engine.renderTileTo2DCanvas(tileCanvasRef.current, tileOverlayRectRef.current);
-      }
     }
     if (fastInteractive) return;
     // Debounce Histogram/Vectorscope state bump so rapid photo switches never trigger 6x React re-renders
@@ -1811,8 +1792,9 @@ export const DevelopView: React.FC = () => {
 
   // Phase 67: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
   // warm _FULL16_RAM_CACHE on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
+  // Phase 67 + 130: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
+  // warm _FULL16_RAM_CACHE (4096px) on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
   const expectedFitKey = activeItem ? `${activeItem.id}:${rawDecodeRev}` : null;
-  const [dhtWarmKey, setDhtWarmKey] = useState<string | null>(null);
   const wants1to1 = zoomPan.zoom !== "fit" && zoomPan.effectiveScale >= 0.75;
 
   useEffect(() => {
@@ -1824,7 +1806,6 @@ export const DevelopView: React.FC = () => {
     if (curLong >= target1to1 - 32 || target1to1 <= 2600) return;
 
     const controller = new AbortController();
-    let cancelled = false;
     const timer = window.setTimeout(() => {
       const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
       void studioApi
@@ -1835,382 +1816,120 @@ export const DevelopView: React.FC = () => {
           rawSettings.profileAmount ?? 1.0,
           controller.signal
         )
-        .then(() => {
-          if (!cancelled && expectedFitKey) {
-            setDhtWarmKey(expectedFitKey);
-          }
-        })
         .catch(() => {
           /* aborted or ignored */
         });
     }, 400);
 
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
       controller.abort();
     };
   }, [activeItem?.id, activeItem?.width, activeItem?.height, is16BitActive, aiBuffer16, loadedFitKey, expectedFitKey]);
 
-  // Phase 127: Lightroom-Style Adaptive Chunked 1:1 Sharpness Manager
-  // Splits full sensor into 512px (<=24.5MP) or 768px (>24.5MP) chunks, loads Center-First
-  // with 4-way concurrency + GPU LRU Pool (64 chunks) + Local Bayer Demosaic & Persistent Disk Cache!
+  // Phase 64 + 67 + 130: Classic Full-Canvas 4096px WebGL2 1:1 Progressive Zoom —
+  // Upgrades the main WebGL2 <canvas> directly to 4096px 16-bit Linear RAW (zero 2D overlay,
+  // zero readPixels, 100% of Sharpening/Clarity/Denoise/Glow/Split/Masking run natively at 60fps!).
   useEffect(() => {
-    const clearActiveTile = () => {
-      tileOverlayRectRef.current = null;
-      chunkVisibleListRef.current = [];
-      chunkOutSizeRef.current = { w: 0, h: 0 };
-      setTileOverlayRect(null);
-      setTileOverlayInfo(null);
-      engineRef.current?.clearTile();
-      setHdZoomStatus("idle");
-    };
-
-    const nextPhotoKey = activeItem ? `${activeItem.id}:${expectedFitKey}` : "";
-    if (chunkPhotoKeyRef.current !== nextPhotoKey) {
-      chunkPhotoKeyRef.current = nextPhotoKey;
-      engineRef.current?.clearChunks();
-    }
-
-    if (
-      !activeItem ||
-      !is16BitActive ||
-      aiBuffer16 ||
-      cropMode ||
-      zoomPan.zoom === "fit" ||
-      loadedFitKey !== expectedFitKey
-    ) {
-      clearActiveTile();
+    if (!activeItem || !is16BitActive || aiBuffer16 || loadedFitKey !== expectedFitKey) return;
+    if (!wants1to1) return;
+    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
+    const origLong = Math.max(activeItem.width || 0, activeItem.height || 0);
+    const gpuCap = engineRef.current?.getMaxTextureSize() ?? 4096;
+    const target1to1 = Math.min(origLong > 0 ? origLong : 4096, gpuCap, 4096);
+    if (curLong >= target1to1 - 32) {
+      if (hdZoomStatus !== "ready") setHdZoomStatus("ready");
       return;
     }
-
-    const container = zoomPan.containerRef.current;
-    const cw = contentSize.width;
-    const ch = contentSize.height;
-    const sc = zoomPan.effectiveScale;
-    if (!container || cw <= 0 || ch <= 0 || sc <= 0) return;
-
-    const vpW = container.clientWidth;
-    const vpH = container.clientHeight;
-    if (vpW <= 0 || vpH <= 0) return;
-
-    // Compute visible normalized [0..1] ROI on the displayed canvas
-    const halfVisW = vpW / (2 * sc * cw);
-    const halfVisH = vpH / (2 * sc * ch);
-    const centerX = 0.5 - zoomPan.pan.x / (sc * cw);
-    const centerY = 0.5 - zoomPan.pan.y / (sc * ch);
-    const visX0 = Math.max(0, centerX - halfVisW);
-    const visY0 = Math.max(0, centerY - halfVisH);
-    const visX1 = Math.min(1, centerX + halfVisW);
-    const visY1 = Math.min(1, centerY + halfVisH);
-
-    const curCrop = getLatestRecipe().crop;
-    const isTransformed =
-      (curCrop.rotate90 ?? 0) % 4 !== 0 ||
-      Math.abs(curCrop.angleDeg ?? 0) > 0.15 ||
-      Boolean(curCrop.flipH) ||
-      Boolean(curCrop.flipV);
-    const fullW = activeItem.width || 0;
-    const fullH = activeItem.height || 0;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-
-    // Primary Path: Lightroom-Style Fixed-Grid Adaptive Chunks (512px / 768px)
-    if (!isTransformed && fullW > 0 && fullH > 0) {
-      const chunkSize = fullW * fullH <= 24_500_000 ? 512 : 768;
-      const cols = Math.max(1, Math.ceil(fullW / chunkSize));
-      const rows = Math.max(1, Math.ceil(fullH / chunkSize));
-
-      const viewRect: [number, number, number, number] = [
-        visX0,
-        visY0,
-        Math.max(0.01, visX1 - visX0),
-        Math.max(0.01, visY1 - visY0),
-      ];
-      // Map visible viewport to source image normalized [0..1] bounds
-      const srcX0 = Math.max(0, Math.min(1, curCrop.x + viewRect[0] * curCrop.w));
-      const srcY0 = Math.max(0, Math.min(1, curCrop.y + viewRect[1] * curCrop.h));
-      const srcX1 = Math.max(srcX0 + 1e-4, Math.min(1, curCrop.x + (viewRect[0] + viewRect[2]) * curCrop.w));
-      const srcY1 = Math.max(srcY0 + 1e-4, Math.min(1, curCrop.y + (viewRect[1] + viewRect[3]) * curCrop.h));
-
-      const cx0 = Math.max(0, Math.min(cols - 1, Math.floor((srcX0 * fullW) / chunkSize)));
-      const cy0 = Math.max(0, Math.min(rows - 1, Math.floor((srcY0 * fullH) / chunkSize)));
-      const cx1 = Math.max(cx0, Math.min(cols - 1, Math.floor(((srcX1 * fullW) - 1) / chunkSize)));
-      const cy1 = Math.max(cy0, Math.min(rows - 1, Math.floor(((srcY1 * fullH) - 1) / chunkSize)));
-
-      const visibleChunks: Array<{
-        cx: number;
-        cy: number;
-        key: string;
-        screenRect: [number, number, number, number];
-        dist: number;
-      }> = [];
-
-      for (let cy = cy0; cy <= cy1; cy++) {
-        for (let cx = cx0; cx <= cx1; cx++) {
-          const px0 = cx * chunkSize;
-          const py0 = cy * chunkSize;
-          const px1 = Math.min(fullW, px0 + chunkSize);
-          const py1 = Math.min(fullH, py0 + chunkSize);
-          const rx = px0 / fullW;
-          const ry = py0 / fullH;
-          const rw = (px1 - px0) / fullW;
-          const rh = (py1 - py0) / fullH;
-          // Project chunk bounds back into cropped screen [0..1] space
-          const sx0 = (rx - curCrop.x) / Math.max(1e-5, curCrop.w);
-          const sy0 = (ry - curCrop.y) / Math.max(1e-5, curCrop.h);
-          const sw = rw / Math.max(1e-5, curCrop.w);
-          const sh = rh / Math.max(1e-5, curCrop.h);
-          const midX = sx0 + sw * 0.5;
-          const midY = sy0 + sh * 0.5;
-          const dist = Math.hypot(midX - centerX, midY - centerY);
-          visibleChunks.push({
-            cx,
-            cy,
-            key: `${nextPhotoKey}:${chunkSize}:${cx}:${cy}`,
-            screenRect: [sx0, sy0, sw, sh],
-            dist,
-          });
-        }
-      }
-
-      // Sort Center-First so the subject at center of screen sharpens first!
-      visibleChunks.sort((a, b) => a.dist - b.dist);
-
-      // Compute optimal output pixel resolution for the overlay canvas:
-      // Always render at full display DPR resolution (up to 1600px) — NEVER shrink to nativeVisW/H
-      // at >100% zoom, so WebGL2 Catmull-Rom sampling produces razor-sharp 200%-800% detail!
-      const screenVisW = Math.max(2, Math.round(viewRect[2] * sc * cw * dpr));
-      const screenVisH = Math.max(2, Math.round(viewRect[3] * sc * ch * dpr));
-      let outW = screenVisW;
-      let outH = screenVisH;
-      const maxOut = Math.max(outW, outH);
-      if (maxOut > 1600) {
-        const capScale = 1600 / maxOut;
-        outW = Math.max(2, Math.round(outW * capScale));
-        outH = Math.max(2, Math.round(outH * capScale));
-      }
-
-      const renderList = visibleChunks.map((c) => ({ key: c.key, screenRect: c.screenRect }));
-      tileOverlayRectRef.current = viewRect;
-      chunkVisibleListRef.current = renderList;
-      chunkOutSizeRef.current = { w: outW, h: outH };
-      setTileOverlayRect(viewRect);
-
-      const paintCached = () => {
-        if (!tileCanvasRef.current || !engineRef.current || !tileOverlayRectRef.current) return 0;
-        return engineRef.current.renderChunksTo2DCanvas(
-          tileCanvasRef.current,
-          tileOverlayRectRef.current,
-          chunkOutSizeRef.current.w,
-          chunkOutSizeRef.current.h,
-          chunkVisibleListRef.current
-        );
-      };
-
-      const dhtIsWarm = dhtWarmKey === expectedFitKey;
-      const missing = visibleChunks.filter((c) => {
-        if (!engineRef.current?.hasChunk(c.key)) return true;
-        // Zero-seam guarantee: once LibRaw DHT is warm, auto-upgrade any 'local' chunk in ~2ms
-        // so Local Bayer and LibRaw DHT chunks NEVER sit side-by-side!
-        if (dhtIsWarm && engineRef.current.getChunkSource(c.key) === "local") return true;
-        return false;
-      });
-      const residentCount = visibleChunks.filter((c) => engineRef.current?.hasChunk(c.key)).length;
-      const initialReady = visibleChunks.length - missing.length;
-      const sampleSrc =
-        visibleChunks
-          .map((c) => engineRef.current?.getChunkSource(c.key))
-          .find((s): s is "disk" | "dht" | "local" => Boolean(s)) ?? undefined;
-
-      // 0ms Instant Paint of all chunks already resident in GPU LRU Pool!
-      if (residentCount > 0) {
-        window.requestAnimationFrame(() => {
-          paintCached();
-        });
-      }
-
-      if (missing.length === 0) {
-        setTileOverlayInfo({
-          w: outW,
-          h: outH,
-          fullW,
-          fullH,
-          readyChunks: visibleChunks.length,
-          totalChunks: visibleChunks.length,
-          chunkSize,
-          source: sampleSrc,
-        });
-        setHdZoomStatus("ready");
-        return;
-      }
-
-      let cancelled = false;
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => {
-        if (cancelled) return;
-        setHdZoomStatus("loading");
-        setTileOverlayInfo({
-          w: outW,
-          h: outH,
-          fullW,
-          fullH,
-          readyChunks: initialReady,
-          totalChunks: visibleChunks.length,
-          chunkSize,
-          source: sampleSrc,
-        });
-
-        let nextIdx = 0;
-        let readyCount = initialReady;
-        let latestSource: "disk" | "dht" | "local" | undefined = sampleSrc;
-        let rafPending = false;
-        const schedulePaint = () => {
-          if (rafPending || cancelled) return;
-          rafPending = true;
-          window.requestAnimationFrame(() => {
-            rafPending = false;
-            if (!cancelled) paintCached();
-          });
-        };
-
-        const runWorker = async () => {
-          while (!cancelled) {
-            const idx = nextIdx++;
-            if (idx >= missing.length) break;
-            const item = missing[idx];
-            try {
-              const res = await studioApi.fetchChunk16(
-                activeItem.id,
-                item.cx,
-                item.cy,
-                chunkSize,
-                controller.signal
-              );
-              if (cancelled || !engineRef.current) return;
-              engineRef.current.uploadChunkFloat16(
-                item.key,
-                res.data,
-                res.width,
-                res.height,
-                res.srcRect,
-                res.source
-              );
-              readyCount += 1;
-              latestSource = res.source;
-              if ((res.source === "dht" || res.source === "disk") && expectedFitKey && dhtWarmKey !== expectedFitKey) {
-                setDhtWarmKey(expectedFitKey);
-              }
-              schedulePaint();
-              setTileOverlayInfo({
-                w: outW,
-                h: outH,
-                fullW: res.fullWidth || fullW,
-                fullH: res.fullHeight || fullH,
-                readyChunks: readyCount,
-                totalChunks: visibleChunks.length,
-                chunkSize,
-                source: latestSource,
-              });
-            } catch {
-              if (cancelled) return;
-            }
-          }
-        };
-
-        const workerCount = Math.min(4, missing.length);
-        void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(() => {
-          if (!cancelled) {
-            schedulePaint();
-            setHdZoomStatus(readyCount > 0 ? "ready" : "idle");
-          }
-        });
-      }, 35);
-
-      return () => {
-        cancelled = true;
-        window.clearTimeout(timer);
-        controller.abort();
-      };
-    }
-
-    // Fallback Path for rotated/straightened/flipped crops: single-ROI 1:1 Tile
-    chunkVisibleListRef.current = [];
-    const curTile = tileOverlayRectRef.current;
-    const curInfo = tileOverlayInfo;
-    const desiredTileEdge = Math.max(768, Math.min(1600, Math.round(Math.max(vpW, vpH) * dpr)));
-    if (
-      curTile &&
-      curInfo &&
-      visX0 >= curTile[0] - 0.002 &&
-      visY0 >= curTile[1] - 0.002 &&
-      visX1 <= curTile[0] + curTile[2] + 0.002 &&
-      visY1 <= curTile[1] + curTile[3] + 0.002
-    ) {
-      const visTilePxW = ((visX1 - visX0) / Math.max(1e-4, curTile[2])) * curInfo.w;
-      const visTilePxH = ((visY1 - visY0) / Math.max(1e-4, curTile[3])) * curInfo.h;
-      const isNativeMax = curInfo.w >= curInfo.fullW * curTile[2] - 4;
-      if (isNativeMax || (visTilePxW >= vpW * 0.85 && visTilePxH >= vpH * 0.85)) {
-        return;
-      }
-    }
-
-    const padW = halfVisW * 0.22;
-    const padH = halfVisH * 0.22;
-    const vx0 = Math.max(0, Math.min(0.98, visX0 - padW));
-    const vy0 = Math.max(0, Math.min(0.98, visY0 - padH));
-    const vx1 = Math.max(vx0 + 0.02, Math.min(1, visX1 + padW));
-    const vy1 = Math.max(vy0 + 0.02, Math.min(1, visY1 + padH));
-    const viewRect: [number, number, number, number] = [vx0, vy0, vx1 - vx0, vy1 - vy0];
-    const reqRect = { x: 0, y: 0, w: 1, h: 1 };
+    const zoomKey = `${activeItem.id}:${rawDecodeRev}:${target1to1}`;
+    if (hdZoomLoadedRef.current === zoomKey) return;
 
     let cancelled = false;
+    let completed = false;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      setHdZoomStatus("loading");
-      studioApi
-        .fetchTile16(activeItem.id, reqRect, desiredTileEdge, controller.signal)
-        .then(({ width, height, data, srcRect, fullWidth, fullHeight }) => {
-          if (cancelled || !engineRef.current) return;
-          engineRef.current.uploadTileFloat16(data, width, height, srcRect);
-          tileOverlayRectRef.current = viewRect;
-          setTileOverlayRect(viewRect);
-          setTileOverlayInfo({ w: width, h: height, fullW: fullWidth, fullH: fullHeight });
-          setHdZoomStatus("ready");
-          window.requestAnimationFrame(() => {
-            if (!cancelled && tileCanvasRef.current && engineRef.current && tileOverlayRectRef.current) {
-              engineRef.current.renderTileTo2DCanvas(tileCanvasRef.current, tileOverlayRectRef.current);
-            }
-          });
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setHdZoomStatus(tileOverlayRectRef.current ? "ready" : "idle");
-          }
-        });
-    }, 45);
+
+    hdZoomLoadedRef.current = zoomKey;
+    setHdZoomStatus("loading");
+    const rawSettings = getLatestRecipe().raw ?? defaultRecipe().raw!;
+    studioApi
+      .fetchProxy16(
+        activeItem.id,
+        target1to1,
+        rawSettings.profile,
+        rawSettings.profileAmount ?? 1.0,
+        controller.signal
+      )
+      .then(({ width, height, data, isLinear, channels }) => {
+        if (cancelled || !canvasRef.current || !engineRef.current) return;
+        completed = true;
+        sourceSizeRef.current = { width, height };
+        canvasRef.current.width = width;
+        canvasRef.current.height = height;
+        setContentSize({ width, height });
+        engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+        engineRef.current.uploadFloat16Buffer(data, width, height, isLinear, true, channels);
+        renderViewport(getLatestRecipe());
+        setHdZoomStatus("ready");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          hdZoomLoadedRef.current = null;
+          setHdZoomStatus("idle");
+        }
+      });
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
       controller.abort();
+      if (!completed && hdZoomLoadedRef.current === zoomKey) {
+        hdZoomLoadedRef.current = null;
+        setHdZoomStatus("idle");
+      }
     };
   }, [
     activeItem?.id,
+    activeItem?.width,
+    activeItem?.height,
+    wants1to1,
     is16BitActive,
     aiBuffer16,
-    cropMode,
-    zoomPan.zoom,
-    zoomPan.effectiveScale,
-    zoomPan.pan.x,
-    zoomPan.pan.y,
-    contentSize.width,
-    contentSize.height,
     loadedFitKey,
     expectedFitKey,
     rawDecodeRev,
-    dhtWarmKey,
+    autoRawCaptureSharpening,
   ]);
+
+  // Phase 105 + 130: Instant 0ms VRAM Release when zooming back out from 4096px 1:1 HD to Fit —
+  // Steps the main WebGL2 <canvas> cleanly back down to the RAM-cached 2048px Fit buffer (~80% VRAM freed).
+  useEffect(() => {
+    if (zoomPan.zoom !== "fit" || !activeItem || !is16BitActive || aiBuffer16) return;
+    const targetEdge = previewMaxEdge || 2048;
+    const curLong = Math.max(sourceSizeRef.current.width, sourceSizeRef.current.height);
+    if (curLong <= targetEdge + 64) return;
+    const raw = getLatestRecipe().raw ?? defaultRecipe().raw!;
+    const cachedFit = studioApi.getCachedProxy16(
+      activeItem.id,
+      targetEdge,
+      raw.profile,
+      raw.profileAmount ?? 1.0
+    );
+    if (!cachedFit || !canvasRef.current || !engineRef.current) return;
+    sourceSizeRef.current = { width: cachedFit.width, height: cachedFit.height };
+    canvasRef.current.width = cachedFit.width;
+    canvasRef.current.height = cachedFit.height;
+    setContentSize({ width: cachedFit.width, height: cachedFit.height });
+    engineRef.current.uploadFloat16Buffer(
+      cachedFit.data,
+      cachedFit.width,
+      cachedFit.height,
+      cachedFit.isLinear,
+      true,
+      cachedFit.channels
+    );
+    renderViewport(getLatestRecipe());
+    hdZoomLoadedRef.current = null;
+    setHdZoomStatus("idle");
+  }, [zoomPan.zoom, activeItem?.id, is16BitActive, aiBuffer16, previewMaxEdge]);
 
   // Phase 31 + Phase 105: Abortable Sequential ±2 Filmstrip Pre-Cache (never clogs HTTP sockets!)
   useEffect(() => {
@@ -2512,8 +2231,12 @@ export const DevelopView: React.FC = () => {
     }
   };
 
-  const handleLiveBrushSegment = (prevPt: [number, number], curPt: [number, number]) => {
-    const updated = paintLiveBrushSegment(prevPt[0], prevPt[1], curPt[0], curPt[1]);
+  const handleLiveBrushSegment = (
+    prevPt: [number, number],
+    curPt: [number, number],
+    flowScale = 1.0
+  ) => {
+    const updated = paintLiveBrushSegment(prevPt[0], prevPt[1], curPt[0], curPt[1], flowScale);
     if (updated && liveBrushRafRef.current === null) {
       liveBrushRafRef.current = window.requestAnimationFrame(flushLiveBrushFrame);
     }
@@ -4283,17 +4006,9 @@ export const DevelopView: React.FC = () => {
                     background: hdZoomStatus === "loading" ? "#38bdf8" : "#34d399",
                   }}
                 />
-                {tileOverlayInfo?.totalChunks
-                  ? `1:1 Chunks · ${tileOverlayInfo.readyChunks ?? 0}/${tileOverlayInfo.totalChunks}${
-                      tileOverlayInfo.source
-                        ? ` · ${tileOverlayInfo.source === "dht" ? "DHT" : tileOverlayInfo.source === "disk" ? "Disk" : "Local"}`
-                        : ""
-                    } (${tileOverlayInfo.chunkSize ?? 512}px)`
-                  : hdZoomStatus === "loading"
-                    ? "Loading 1:1 Tile..."
-                    : tileOverlayInfo
-                      ? `1:1 Tile · ${tileOverlayInfo.w}×${tileOverlayInfo.h} (Native ${tileOverlayInfo.fullW}×${tileOverlayInfo.fullH})`
-                      : `1:1 HD · ${contentSize.width}×${contentSize.height}`}
+                {hdZoomStatus === "loading"
+                  ? "Loading 1:1 HD..."
+                  : `1:1 HD · ${contentSize.width}×${contentSize.height}`}
               </div>
             )}
             {/* Phase 58: Auto Sync Active Safety Banner */}
@@ -4932,22 +4647,6 @@ export const DevelopView: React.FC = () => {
                             : undefined,
                       }}
                     />
-                    {/* Phase 126: Zero-Flicker Native 1:1 Viewport Tile Overlay */}
-                    {tileOverlayRect && zoomPan.zoom !== "fit" && !cropMode && !aiBuffer16 && (
-                      <canvas
-                        ref={tileCanvasRef}
-                        style={{
-                          position: "absolute",
-                          left: `${tileOverlayRect[0] * 100}%`,
-                          top: `${tileOverlayRect[1] * 100}%`,
-                          width: `${tileOverlayRect[2] * 100}%`,
-                          height: `${tileOverlayRect[3] * 100}%`,
-                          pointerEvents: "none",
-                          display: "block",
-                          zIndex: 2,
-                        }}
-                      />
-                    )}
                     {(focusPickActive || lightPickActive || pcPickerActive || eyedropperActive || curveTatActive) && (
                       <div
                         style={{
@@ -5004,6 +4703,7 @@ export const DevelopView: React.FC = () => {
                         brushFlow={brushFlow}
                         brushDensity={brushDensity}
                         brushAutoMask={brushAutoMask}
+                        brushAutoMaskSensitivity={brushAutoMaskSensitivity}
                         colorPicking={maskColorPicking}
                         onPickColorRange={(nx, ny) => {
                           setMaskColorPicking(false);
@@ -5528,6 +5228,7 @@ export const DevelopView: React.FC = () => {
               brushFlow={brushFlow}
               brushDensity={brushDensity}
               brushAutoMask={brushAutoMask}
+              brushAutoMaskSensitivity={brushAutoMaskSensitivity}
               colorPicking={maskColorPicking}
               aiMaskLoading={aiMaskLoading}
               detectedPeopleCount={detectedPeopleCount}
@@ -5562,6 +5263,7 @@ export const DevelopView: React.FC = () => {
               onBrushFlowChange={setBrushFlow}
               onBrushDensityChange={setBrushDensity}
               onBrushAutoMaskChange={setBrushAutoMask}
+              onBrushAutoMaskSensitivityChange={setBrushAutoMaskSensitivity}
               onToggleColorPicking={setMaskColorPicking}
               onSliderInteract={() => {
                 if (showMaskRedOverlay) setShowMaskRedOverlay(false);
@@ -5710,6 +5412,34 @@ export const DevelopView: React.FC = () => {
                 <option value="film_high_contrast">Film High Contrast (Editorial / Studio)</option>
                 <option value="film_extra_shadow">Film Extra Shadow (Backlit / Wedding)</option>
                 <option value="linear">Linear Response (Flat / Custom Grading)</option>
+              </select>
+            </div>
+
+            {/* Phase 128: Capture One-Grade Dual-Radius RAW Capture Sharpening (ISO-Adaptive) */}
+            <div style={{ marginBottom: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label className="label-sm" style={{ marginBottom: 0 }}>
+                  Capture Sharpening
+                </label>
+                {activeItem?.iso ? (
+                  <span style={{ fontSize: 9.5, color: "var(--text-2)" }}>ISO {activeItem.iso} Adaptive</span>
+                ) : null}
+              </div>
+              <select
+                className="select"
+                value={rawSettings.captureSharpening ?? "capture_one"}
+                onChange={(e) =>
+                  patchRaw(
+                    { captureSharpening: e.target.value as NonNullable<RawSettings["captureSharpening"]> },
+                    true
+                  )
+                }
+                title="Dual-Radius OLPF Deconvolution (0.8px + 1.7px, ISO-Adaptive Threshold, 1:1 with Export)"
+              >
+                <option value="off">Off (Raw Unsharpened)</option>
+                <option value="natural">Natural (Subtle OLPF)</option>
+                <option value="capture_one">Capture One (Default)</option>
+                <option value="crisp">Crisp (Max Micro-Detail)</option>
               </select>
             </div>
 

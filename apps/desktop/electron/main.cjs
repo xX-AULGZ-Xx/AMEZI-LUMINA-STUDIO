@@ -44,9 +44,14 @@ const _bootState = readWindowStateRaw();
 const activeGpuMode = VALID_GPU_MODES.has(_bootState.gpuMode) ? _bootState.gpuMode : "native_d3d11";
 
 // Auto-purge stale Electron GPU / Shader caches when upgrading version or switching GPU renderer mode
-// so broken ANGLE/OpenGL shader caches never carry over into Native D3D11!
+// so broken ANGLE/OpenGL or SkiaGraphite shader caches never carry over!
+const GPU_PROFILE_REV = "d3d11_ganesh_v2";
 try {
-  if (_bootState.lastGpuMode !== activeGpuMode || _bootState.lastGpuVersion !== APP_VERSION) {
+  if (
+    _bootState.lastGpuMode !== activeGpuMode ||
+    _bootState.lastGpuVersion !== APP_VERSION ||
+    _bootState.lastGpuRev !== GPU_PROFILE_REV
+  ) {
     const userDataDir = app.getPath("userData");
     for (const dirName of [
       "GPUCache",
@@ -64,7 +69,17 @@ try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     fs.writeFileSync(
       WINDOW_STATE_PATH,
-      JSON.stringify({ ..._bootState, gpuMode: activeGpuMode, lastGpuMode: activeGpuMode, lastGpuVersion: APP_VERSION }, null, 2),
+      JSON.stringify(
+        {
+          ..._bootState,
+          gpuMode: activeGpuMode,
+          lastGpuMode: activeGpuMode,
+          lastGpuVersion: APP_VERSION,
+          lastGpuRev: GPU_PROFILE_REV,
+        },
+        null,
+        2
+      ),
       "utf-8"
     );
   }
@@ -75,14 +90,20 @@ try {
 app.setAppUserModelId(APP_USER_MODEL_ID);
 nativeTheme.themeSource = "dark";
 
-// Display & GPU Renderer Mode:
-// - native_d3d11 (default): Pure Chromium/Edge Windows D3D11 pipeline (zero ANGLE-GL / partial-raster hacks).
-// - safe_d3d11: Hardware D3D11 SwapChain with DirectComposition disabled.
+// Display & GPU Renderer Mode (Electron 45 / Windows 11 D3D11 stability):
+// - native_d3d11 (default): Hardware D3D11 WebGL2 (60fps GPU) with SkiaGraphite & DirectComposition
+//   disabled so Chromium's UI compositor NEVER evicts Topbar/Panel/Tab DOM tiles into black rectangles
+//   during heavy 16-bit float16 WebGL2 zooming or tab switching!
+// - safe_d3d11: Hardware D3D11 with GPU rasterization disabled (CPU UI raster + GPU WebGL2).
 // - compat: Full CPU software fallback.
 if (activeGpuMode === "compat") {
   app.disableHardwareAcceleration();
-} else if (activeGpuMode === "safe_d3d11") {
+} else {
+  app.commandLine.appendSwitch("disable-features", "SkiaGraphite");
   app.commandLine.appendSwitch("disable-direct-composition");
+  if (activeGpuMode === "safe_d3d11") {
+    app.commandLine.appendSwitch("disable-gpu-rasterization");
+  }
 }
 
 let mainWin = null;
@@ -242,14 +263,111 @@ function waitForHealth(url, timeoutMs = 30000) {
   });
 }
 
+let activeWorkerPort = 0;
+let workerRestarting = false;
+let workerRestartTimestamps = [];
+let workerHealthTimer = null;
+
+function logWorkerSupervisor(msg) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(
+      path.join(STATE_DIR, "worker_supervisor.log"),
+      `[${new Date().toISOString()}] ${msg}\n`,
+      "utf-8"
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function attachWorkerSupervisor(proc, port) {
+  if (!proc) return;
+  proc.on("exit", (code, signal) => {
+    if (workerProc === proc) {
+      workerProc = null;
+    }
+    if (forceExit || isSmokeTest) return;
+    logWorkerSupervisor(`Worker exited unexpectedly (code=${code}, signal=${signal}) on port ${port}`);
+    void scheduleWorkerRestart(port, `exit(code=${code},signal=${signal})`);
+  });
+  proc.on("error", (err) => {
+    logWorkerSupervisor(`Worker process error: ${err && err.message ? err.message : String(err)}`);
+  });
+}
+
+async function scheduleWorkerRestart(port, reason) {
+  if (forceExit || isSmokeTest || workerRestarting || !port) return;
+  const now = Date.now();
+  workerRestartTimestamps = workerRestartTimestamps.filter((ts) => now - ts < 60_000);
+  if (workerRestartTimestamps.length >= 8) {
+    logWorkerSupervisor(`Restart rate limit reached (8/min); pausing auto-restart (${reason})`);
+    return;
+  }
+  workerRestartTimestamps.push(now);
+  workerRestarting = true;
+  try {
+    await new Promise((r) => setTimeout(r, 600));
+    if (forceExit) return;
+    logWorkerSupervisor(`Auto-restarting worker on port ${port} (reason=${reason})`);
+    spawnBackendWorker(port);
+    const ok = await waitForHealth(`http://127.0.0.1:${port}/api/health`, 20000);
+    logWorkerSupervisor(`Worker auto-restart ${ok ? "SUCCEEDED" : "TIMED OUT"} on port ${port}`);
+  } finally {
+    workerRestarting = false;
+  }
+}
+
+function startWorkerHealthWatchdog(port) {
+  if (workerHealthTimer) {
+    clearInterval(workerHealthTimer);
+    workerHealthTimer = null;
+  }
+  if (isSmokeTest) return;
+  let consecutiveFailures = 0;
+  workerHealthTimer = setInterval(() => {
+    if (forceExit || workerRestarting || !port) return;
+    const req = http.get(`http://127.0.0.1:${port}/api/health`, { timeout: 3000 }, (res) => {
+      res.resume();
+      if (res.statusCode === 200) {
+        consecutiveFailures = 0;
+      } else {
+        consecutiveFailures += 1;
+      }
+    });
+    req.on("error", () => {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 2 && !workerRestarting && !forceExit) {
+        consecutiveFailures = 0;
+        if (workerProc) {
+          try {
+            workerProc.kill();
+          } catch {
+            // ignore
+          }
+          workerProc = null;
+        }
+        void scheduleWorkerRestart(port, "health-check-failed");
+      }
+    });
+    req.on("timeout", () => {
+      req.destroy();
+    });
+  }, 10000);
+}
+
 function spawnBackendWorker(port) {
+  activeWorkerPort = port;
   const packedWorker = path.join(process.resourcesPath || "", "worker", "amezi_worker.exe");
   if (app.isPackaged && fs.existsSync(packedWorker)) {
-    workerProc = spawn(
+    const proc = spawn(
       packedWorker,
       ["--host", "0.0.0.0", "--port", String(port), "--parent-pid", String(process.pid)],
       { windowsHide: true, stdio: "ignore" }
     );
+    workerProc = proc;
+    attachWorkerSupervisor(proc, port);
+    startWorkerHealthWatchdog(port);
     return;
   }
   // Dev mode fallback: run backend/.venv/Scripts/python.exe worker_entrypoint.py
@@ -257,15 +375,22 @@ function spawnBackendWorker(port) {
   const pyExe = path.join(repoRoot, "backend", ".venv", "Scripts", "python.exe");
   const entry = path.join(repoRoot, "backend", "worker_entrypoint.py");
   if (fs.existsSync(pyExe) && fs.existsSync(entry)) {
-    workerProc = spawn(
+    const proc = spawn(
       pyExe,
       [entry, "--host", "0.0.0.0", "--port", String(port), "--parent-pid", String(process.pid)],
       { cwd: path.join(repoRoot, "backend"), windowsHide: true, stdio: "ignore" }
     );
+    workerProc = proc;
+    attachWorkerSupervisor(proc, port);
+    startWorkerHealthWatchdog(port);
   }
 }
 
 function stopBackendWorker() {
+  if (workerHealthTimer) {
+    clearInterval(workerHealthTimer);
+    workerHealthTimer = null;
+  }
   if (!workerProc) return;
   try {
     workerProc.kill();
