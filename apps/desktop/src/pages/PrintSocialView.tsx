@@ -32,6 +32,7 @@ import {
 import { studioApi } from "../api/client";
 import { Filmstrip } from "../components/Filmstrip";
 import { FolderPickerModal } from "../components/FolderPickerModal";
+import { ProLayoutStudio } from "../components/ProLayoutStudio";
 import { ResizeHandle } from "../components/ResizeHandle";
 import { useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore } from "../stores/studioStore";
@@ -44,7 +45,7 @@ import {
   type PrintInspectorTab,
 } from "../utils/printSocialPrefs";
 
-type PrintMode = "contact_sheet" | "frame" | "collage" | "carousel";
+type PrintMode = "contact_sheet" | "frame" | "collage" | "carousel" | "pro_layout";
 type FrameStyle =
   | "camera_exif"
   | "glass_blur"
@@ -1202,6 +1203,7 @@ export const PrintSocialView: React.FC = () => {
   );
 
   useEffect(() => {
+    if (printMode === "pro_layout") return;
     if (targetItemIds.length === 0) {
       setPreviewUrl(null);
       return;
@@ -1497,6 +1499,14 @@ export const PrintSocialView: React.FC = () => {
             >
               <Layers size={13} /> IG Carousel
             </button>
+            <button
+              className={`btn ${printMode === "pro_layout" ? "btn-primary" : ""}`}
+              style={{ fontSize: 11.5, padding: "5px 10px" }}
+              onClick={() => setPrintMode("pro_layout")}
+              title="Pro Layout Studio — 60fps Freeform Canvas, Album Spreads, Typography & 300 DPI Export"
+            >
+              <Sparkles size={13} /> Pro Layout
+            </button>
 
             <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
               {/* Photo-by-Photo Preview Navigation (Frames & Panoramic Carousel when multiple photos queued) */}
@@ -1717,6 +1727,27 @@ export const PrintSocialView: React.FC = () => {
           </div>
 
           {/* Live Preview Canvas (Phase 121: Cursor-Anchored Zoom + Collage Gesture-Safe Pan) */}
+          {/* Stage Area: Pro Layout Studio OR Standard Print Preview */}
+          {printMode === "pro_layout" ? (
+            <ProLayoutStudio
+              items={items}
+              sourceItems={(() => {
+                const byId = new Map(items.map((it) => [it.id, it]));
+                const ordered = targetItemIds
+                  .map((id) => byId.get(id))
+                  .filter((it): it is NonNullable<typeof it> => Boolean(it));
+                return ordered.length > 0 ? ordered : items;
+              })()}
+              defaultOutputDir={outputDir}
+              onPickOutputDir={async () => {
+                if (isNativeDesktop()) {
+                  return pickNativeFolder("Select Pro Layout Export Folder");
+                }
+                setFolderPickerOpen(true);
+                return null;
+              }}
+            />
+          ) : (
           <div
             ref={stageRef}
             onWheel={(e) => {
@@ -2133,9 +2164,11 @@ export const PrintSocialView: React.FC = () => {
               </div>
             )}
           </div>
+          )}
         </div>
 
         {/* Right Controls Sidebar — 3-Zone Sticky Inspector (Sub-Tabs | Scrollable Body | Copy & Export Footer) */}
+        {printMode !== "pro_layout" && (
         <aside className="sidebar-right" style={{ width: 356, display: "flex", flexDirection: "column" }}>
           {/* Sticky Inspector Sub-Tabs (Zero-Scroll Navigation) */}
           <div style={{ padding: "10px 12px 8px", borderBottom: "1px solid var(--border)", background: "var(--bg-1)", flexShrink: 0 }}>
@@ -3150,6 +3183,7 @@ export const PrintSocialView: React.FC = () => {
             </button>
           </div>
         </aside>
+        )}
       </div>
 
       {/* Bottom Filmstrip */}

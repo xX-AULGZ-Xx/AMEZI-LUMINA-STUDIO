@@ -1,10 +1,23 @@
-# AMEZI Lumina Studio (`v2.9.5`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.6`) & Mobile (`v1.8.6`)
 
-**AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
+**AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, **Pro Layout Studio (Adobe Ps/Ai-style Freeform Canvas & 3D Typography)**, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.5` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.6` · Mobile `v1.8.6`)
+
+### Pro Layout Studio (Adobe Ps/Ai Workflow), 3D Cinema & Sticker Typography Engine, 12 Bundled Fonts & Pro Color Picker (`v2.9.6`)
+- **Freeform Pro Layout Studio (`Print & Social → Pro Layout`) with 300 DPI WYSIWYG Parity (`layout_renderer.py` + `ProLayoutStudio.tsx`):**
+  - Full freeform canvas with **21 Categorized Studio Templates** (`Editorial`, `Wedding`, `Lookbook`, `Social`, `Poster`), **Smart Collage Grid Engine** (1–9 photos + variations + live Margin/Gap), **Align & Distribute**, **1-Click Auto-Fit Photo Ratio**, **4 Page Background Modes** (`Solid`, `Gradient + Angle`, `Blur Photo`, `Texture`), **Brand Assets Library** (PNG/WebP/SVG logos), **`.amezilayout` Project Persistence**, **Print Crop Marks**, and **High-Res Graded Preview (`1600/2400px` JPEG Q92 4:4:4)** for razor-sharp canvas editing.
+- **Adobe Photoshop & Illustrator Pro Workflow:**
+  - Vertical **Left Tool Rail** (`V` Select, `T` Inline Click-to-Type Text, `U` Shape Draw, `F` Photo Frame Draw, `H` Hand Pan, `Z` Zoom, `I` Eyedropper), **Right-Click Context Menu** (`Duplicate Ctrl+D`, `Copy/Paste`, `Arrange`, `Flip H/V`, `Group/Ungroup Ctrl+G`, `Lock`, `Delete`), **Photoshop Blend Modes** (`normal`, `multiply`, `screen`, `overlay`, `soft-light`, `darken`, `lighten` via float32 NumPy compositor in 300 DPI export), **Layer FX Drop Shadow** (`Offset X/Y/Blur/Opacity/Color`), numeric `X/Y/W/H`, `Shift+Resize` aspect lock, `Alt+Resize` center scale, `Alt+Drag` copy, dedicated `⇄ Swap` handle on photo frames, draggable **Cyan Ruler Guides (`#22d3ee`)** with snap, Smart Spacing Badges, and drag-and-drop Layers with double-click rename.
+- **32 Visual Text Styles & 7-Layer 3D Cinema / Sticker Typography Engine (`proLayoutTextStyles.ts` + `ProLayoutTextPanel.tsx`):**
+  - **32 One-Click Visual Styles** across `3D / ไทย / Editorial / Luxury / Neon / Retro / Badge / Wedding` — including 6 signature 3D Cinema & Sticker presets (*Good Vibes 3D*, *Tropical Crush 3D*, *Chill 3D Pop*, *BiNi Chrome 3D*, *Gold Bar 3D*, *Cyber Chrome 3D*) and 6 Thai Display styles — plus **Right-Click Save/Update/Reset** to customize any built-in or user style.
+  - **7-Layer Photoshop FX Stack with Isotropic GPU SVG Contour Filters:** Spike-free, dot-free `Round / Sharp / Soft` **Outline 1**, **Double Outline**, **Neon Glow**, **Directional 3D Extrude (`0–360°` + Metallic End Color)**, **Sticker 3D Backing**, **White Die-Cut Rim**, **Inner Bevel**, **3D Slant**, **Solid/Gradient Text Fill**, **Badge/Pill Box**, **Curved Arc Text** (with full Left/Center/Right, Top/Mid/Bottom, and `B/I/U/S` support), and **Word-Wrap** on both `Text` and `EXIF Credit` — matched 1:1 in 300 DPI PIL export.
+- **12 Bundled Google Display & Thai Fonts + Windows System Font Scanner (`layout_assets.py`):**
+  - Ships 12 verified SIL OFL/Apache display & Thai fonts (`Titan One`, `Luckiest Guy`, `Lilita One`, `Poppins Black`, `Bungee`, `Shrikhand`, `Kanit Black`, `Prompt Black`, `Mitr Bold`, `Chonburi`, `Pattaya`, `Sriracha`) auto-linked to 3D/Thai styles, plus read-only Windows System/User font scanning with automatic Thai glyph detection.
+- **Adobe/Figma-Style Pro Color Picker (`ProColorPicker.tsx`):**
+  - Full in-app 2D HSB Saturation×Brightness spectrum, Rainbow Hue slider, Before/Current revert chip, Eyedropper, HEX + R/G/B inputs, and 12 Quick Swatches across all fill, outline, shadow, and 3D FX controls.
 
 ### Bulletproof Full-Res AI Batch Export (`v2.9.5`)
 - **DirectML Thread-Safety Lock (`_LockedOrtSession` + `_DML_EXEC_LOCK`):** Serializes ONNX DirectML `.run()` calls across all FastAPI worker threads, eliminating native DirectML crashes (`Failed to fetch`) during multi-file 21MP+ AI Batch Exports.

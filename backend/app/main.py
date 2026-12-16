@@ -106,6 +106,8 @@ from app.core.fs_browser import (
     list_subfolders,
     scan_folder_media,
 )
+from app.core.layout_assets import BrandAssetStore, ProLayoutProjectStore, SystemFontScanner
+from app.core.layout_renderer import ProLayoutTemplateStore, export_pro_layout_document
 from app.core.print_studio import (
     format_exif_stamp,
     invalidate_print_graded_cache,
@@ -511,6 +513,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     references_dir = root_dir / "references"
     references_dir.mkdir(parents=True, exist_ok=True)
     ref_library = ColorReferenceLibrary(references_dir)
+    layout_template_store = ProLayoutTemplateStore(root_dir / "layout_templates.json")
+    layout_project_store = ProLayoutProjectStore(root_dir / "layout_projects.json")
+    brand_asset_store = BrandAssetStore(root_dir)
+    system_font_scanner = SystemFontScanner()
     luts_dir = root_dir / "luts"
     luts_dir.mkdir(parents=True, exist_ok=True)
     watermarks_dir = root_dir / "watermarks"
@@ -3754,6 +3760,175 @@ connect();
             "files": exported_files,
             "count": len(exported_files),
         }
+
+    # --- Phase 139–140: Pro Layout Studio v2.0 (300 DPI Export, Fonts, Brand Assets, Projects & Templates) ---
+
+    @app.post("/api/print/pro-layout/export")
+    async def export_pro_layout(body: dict[str, Any]) -> dict[str, Any]:
+        """Export single or multi-page Pro Layout Studio document at full 300 DPI (JPEG / PNG / PDF)."""
+        doc = body.get("document")
+        if not isinstance(doc, dict) or not doc.get("pages"):
+            raise HTTPException(status_code=400, detail="Valid layout document with pages is required")
+
+        fmt = str(body.get("format") or "jpeg").lower()
+        quality = int(body.get("quality") or 94)
+        prefix = str(body.get("filenamePrefix") or "AMEZI_Layout")
+        include_crop_marks = bool(body.get("includeCropMarks", False))
+        raw_out = str(body.get("outputDir") or "").strip()
+        out_dir = Path(raw_out) if raw_out else (root_dir / "exports" / "pro_layout")
+
+        # Collect only catalog items referenced by any page element or blurred background
+        needed_ids: set[str] = set()
+        for page in doc.get("pages") or []:
+            if page.get("bgPhotoItemId"):
+                needed_ids.add(str(page["bgPhotoItemId"]))
+            for el in page.get("elements") or []:
+                if el.get("type") == "photo" and el.get("itemId"):
+                    needed_ids.add(str(el["itemId"]))
+                elif el.get("type") == "exif" and el.get("sourceItemId"):
+                    needed_ids.add(str(el["sourceItemId"]))
+
+        items_by_id: dict[str, dict[str, Any]] = {}
+        for vid in needed_ids:
+            try:
+                items_by_id[vid] = catalog.get_virtual_copy(vid)
+            except KeyError:
+                pass
+
+        result = await asyncio.to_thread(
+            export_pro_layout_document,
+            doc,
+            fmt=fmt,
+            quality=quality,
+            output_dir=out_dir,
+            prefix=prefix,
+            items_by_id=items_by_id,
+            cache_dir=catalog.cache_dir,
+            stage_registry=stage_registry,
+            font_scanner=system_font_scanner,
+            brand_asset_store=brand_asset_store,
+            include_crop_marks=include_crop_marks,
+        )
+        return {"ok": True, **result}
+
+    @app.get("/api/print/pro-layout/fonts")
+    async def list_pro_layout_fonts(refresh: bool = False) -> dict[str, Any]:
+        fonts = await asyncio.to_thread(system_font_scanner.list_fonts, refresh)
+        return {"fonts": fonts}
+
+    @app.get("/api/print/pro-layout/photo/{vc_id}")
+    async def get_pro_layout_photo(vc_id: str, max_edge: int = 1600, sig: str = "") -> FileResponse:
+        """Serve razor-sharp graded preview (up to 2400px, Q92 4:4:4) cached per recipe signature for Pro Layout Studio."""
+        try:
+            item = catalog.get_virtual_copy(vc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        edge = max(400, min(2400, int(max_edge)))
+        recipe_sig = sig or hashlib.sha1(json.dumps(item.get("recipe") or {}, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+        safe_sig = re.sub(r"[^A-Za-z0-9_-]+", "_", recipe_sig)[:24]
+        prev_dir = catalog.cache_dir / "pro_layout_previews"
+        prev_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = prev_dir / f"{vc_id}_{safe_sig}_{edge}.jpg"
+
+        if not cache_path.exists() or cache_path.stat().st_size == 0:
+            def _render_and_save() -> None:
+                from app.core.print_studio import render_graded_pil
+                im = render_graded_pil(
+                    item,
+                    max_edge=edge,
+                    use_proxy=edge <= 1800,
+                    cache_dir=catalog.cache_dir,
+                    stage_registry=stage_registry,
+                )
+                tmp = cache_path.with_suffix(".jpg.tmp")
+                im.convert("RGB").save(str(tmp), format="JPEG", quality=92, subsampling=0)
+                tmp.replace(cache_path)
+
+            await asyncio.to_thread(_render_and_save)
+
+        return FileResponse(
+            str(cache_path),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/api/print/pro-layout/fonts/{font_id}/file")
+    def get_pro_layout_font_file(font_id: str) -> FileResponse:
+        fp = system_font_scanner.resolve_font_path(font_id)
+        if fp is None:
+            raise HTTPException(status_code=404, detail="Font not found")
+        media = "font/otf" if fp.suffix.lower() == ".otf" else "font/ttf"
+        return FileResponse(str(fp), media_type=media, headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.get("/api/print/pro-layout/assets")
+    def list_pro_layout_assets() -> dict[str, Any]:
+        return {"assets": brand_asset_store.list_assets()}
+
+    @app.post("/api/print/pro-layout/assets")
+    async def upload_pro_layout_asset(file: UploadFile = File(...), name: str | None = Form(default=None)) -> dict[str, Any]:
+        raw = await file.read()
+        try:
+            return brand_asset_store.save_asset(file.filename or "logo.png", raw, name=name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/print/pro-layout/assets/{asset_id}/file")
+    def get_pro_layout_asset_file(asset_id: str) -> FileResponse:
+        fp = brand_asset_store.get_asset_path(asset_id)
+        if fp is None:
+            raise HTTPException(status_code=404, detail="Brand asset not found")
+        ext = fp.suffix.lower()
+        media = (
+            "image/svg+xml" if ext == ".svg"
+            else "image/webp" if ext == ".webp"
+            else "image/jpeg" if ext in (".jpg", ".jpeg")
+            else "image/png"
+        )
+        return FileResponse(str(fp), media_type=media, headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.delete("/api/print/pro-layout/assets/{asset_id}")
+    def delete_pro_layout_asset(asset_id: str) -> dict[str, Any]:
+        if not brand_asset_store.delete_asset(asset_id):
+            raise HTTPException(status_code=404, detail="Brand asset not found")
+        return {"deleted": asset_id}
+
+    @app.get("/api/print/pro-layout/projects")
+    def list_pro_layout_projects() -> dict[str, Any]:
+        return {"projects": layout_project_store.list_projects()}
+
+    @app.post("/api/print/pro-layout/projects")
+    def save_pro_layout_project(body: dict[str, Any]) -> dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        doc = body.get("document")
+        project_id = body.get("projectId")
+        if not name or not isinstance(doc, dict):
+            raise HTTPException(status_code=400, detail="name and document are required")
+        return layout_project_store.save_project(name, doc, project_id=project_id)
+
+    @app.delete("/api/print/pro-layout/projects/{project_id}")
+    def delete_pro_layout_project(project_id: str) -> dict[str, Any]:
+        if not layout_project_store.delete_project(project_id):
+            raise HTTPException(status_code=404, detail="Project not found")
+        return {"deleted": project_id}
+
+    @app.get("/api/print/pro-layout/templates")
+    def list_pro_layout_templates() -> dict[str, Any]:
+        return {"templates": layout_template_store.list_templates()}
+
+    @app.post("/api/print/pro-layout/templates")
+    def save_pro_layout_template(body: dict[str, Any]) -> dict[str, Any]:
+        name = str(body.get("name") or "").strip()
+        doc = body.get("document")
+        if not name or not isinstance(doc, dict):
+            raise HTTPException(status_code=400, detail="name and document are required")
+        return layout_template_store.save_template(name, doc)
+
+    @app.delete("/api/print/pro-layout/templates/{template_id}")
+    def delete_pro_layout_template(template_id: str) -> dict[str, Any]:
+        if not layout_template_store.delete_template(template_id):
+            raise HTTPException(status_code=404, detail="Template not found")
+        return {"deleted": template_id}
 
     # --- Phase 51: Pro Backdrop Studio (Overlays, Direct Print, Hot Folder, Immich Album QR & Automation) ---
 

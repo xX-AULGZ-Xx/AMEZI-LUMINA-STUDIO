@@ -12,9 +12,13 @@ BACKEND_DIR = REPO_ROOT / "backend"
 FRONTEND_DIST = REPO_ROOT / "apps" / "desktop" / "dist"
 ICON_PATH = SPEC_DIR / "amezi_lumina.ico"
 
+BUNDLED_FONTS_DIR = BACKEND_DIR / "assets" / "fonts"
+
 datas = [
     (str(FRONTEND_DIST), "frontend_dist"),
 ]
+if BUNDLED_FONTS_DIR.exists():
+    datas.append((str(BUNDLED_FONTS_DIR), "assets/fonts"))
 binaries = []
 hiddenimports = [
     "uvicorn.logging",

@@ -6,7 +6,7 @@ export type PrintInspectorTab = "layout" | "style" | "photos" | "output";
 export type PhotoSourceFilter = "selected" | "picked" | "rated" | "all";
 
 export interface PrintSocialSavedState {
-  printMode: "contact_sheet" | "frame" | "collage" | "carousel";
+  printMode: "contact_sheet" | "frame" | "collage" | "carousel" | "pro_layout";
   inspectorTab: PrintInspectorTab;
   photoSource: PhotoSourceFilter;
   paperSize: string;

@@ -67,6 +67,14 @@ function _proxy16Key(vcId: string, maxEdge: number, profile?: string, amount?: n
   return `${vcId}:${maxEdge}:${profile ?? ""}:${amount ?? ""}`;
 }
 
+import type {
+  BrandAssetItem,
+  ProLayoutDocument,
+  SavedProLayoutProject,
+  SavedProLayoutTemplate,
+  SystemFontInfo,
+} from "../types/proLayoutTypes";
+
 export type ColorReferenceCategory =
   | "portrait"
   | "film"
@@ -1434,6 +1442,85 @@ export const studioApi = {
 
   colorReferenceImageUrl: (filename: string) =>
     `${API_BASE}/api/develop/references/${encodeURIComponent(filename)}/image`,
+
+  exportProLayout: (body: {
+    document: ProLayoutDocument;
+    format: "jpeg" | "png" | "pdf";
+    quality?: number;
+    outputDir?: string;
+    filenamePrefix?: string;
+    includeCropMarks?: boolean;
+  }) =>
+    req<{ ok: boolean; outputs: string[]; outputDir: string; pageCount: number; format: string }>(
+      "/api/print/pro-layout/export",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  listProLayoutFonts: (refresh = false) =>
+    req<{ fonts: SystemFontInfo[] }>(`/api/print/pro-layout/fonts${refresh ? "?refresh=true" : ""}`),
+
+  getProLayoutFontFileUrl: (fontId: string) =>
+    `${API_BASE}/api/print/pro-layout/fonts/${encodeURIComponent(fontId)}/file`,
+
+  getProLayoutPhotoUrl: (vcId: string, sig: string, maxEdge = 1600) =>
+    `${API_BASE}/api/print/pro-layout/photo/${encodeURIComponent(vcId)}?max_edge=${maxEdge}&sig=${encodeURIComponent(sig)}`,
+
+  listBrandAssets: () =>
+    req<{ assets: BrandAssetItem[] }>("/api/print/pro-layout/assets"),
+
+  uploadBrandAsset: async (file: File, name?: string): Promise<BrandAssetItem> => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    if (name) form.append("name", name);
+    const res = await fetch(`${API_BASE}/api/print/pro-layout/assets`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "Upload failed");
+      throw new Error(text || `Upload failed (${res.status})`);
+    }
+    return res.json();
+  },
+
+  getBrandAssetFileUrl: (assetId: string) =>
+    `${API_BASE}/api/print/pro-layout/assets/${encodeURIComponent(assetId)}/file`,
+
+  deleteBrandAsset: (assetId: string) =>
+    req<{ deleted: string }>(`/api/print/pro-layout/assets/${encodeURIComponent(assetId)}`, {
+      method: "DELETE",
+    }),
+
+  listProLayoutProjects: () =>
+    req<{ projects: SavedProLayoutProject[] }>("/api/print/pro-layout/projects"),
+
+  saveProLayoutProject: (name: string, document: ProLayoutDocument, projectId?: string | null) =>
+    req<SavedProLayoutProject>("/api/print/pro-layout/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, document, projectId: projectId ?? undefined }),
+    }),
+
+  deleteProLayoutProject: (projectId: string) =>
+    req<{ deleted: string }>(`/api/print/pro-layout/projects/${encodeURIComponent(projectId)}`, {
+      method: "DELETE",
+    }),
+
+  listProLayoutTemplates: () =>
+    req<{ templates: SavedProLayoutTemplate[] }>("/api/print/pro-layout/templates"),
+
+  saveProLayoutTemplate: (name: string, document: ProLayoutDocument) =>
+    req<SavedProLayoutTemplate>("/api/print/pro-layout/templates", {
+      method: "POST",
+      body: JSON.stringify({ name, document }),
+    }),
+
+  deleteProLayoutTemplate: (templateId: string) =>
+    req<{ deleted: string }>(`/api/print/pro-layout/templates/${encodeURIComponent(templateId)}`, {
+      method: "DELETE",
+    }),
 
   uploadBackdropImage: async (file: File): Promise<{ path: string; filename: string }> => {
     const form = new FormData();
