@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v2.9.6`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.7`) & Mobile (`v1.8.6`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, **Pro Layout Studio (Adobe Ps/Ai-style Freeform Canvas & 3D Typography)**, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.6` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.7` · Mobile `v1.8.6`)
+
+### Pro Layout 300 DPI Export WYSIWYG Parity — Thai Grapheme Clusters, Vivid Multi-Stop Gradients & Rim Bevel (`v2.9.7`)
+- **Thai Grapheme Cluster & Stacked Tone Mark Shaping (`layout_renderer.py`):** Groups Thai combining vowels & tone marks (`ั`, `้`, `่`, `ี`, `ุ`, `ู`, etc.) with their base consonants via `font.getlength()` advance widths and automatic stacked tone-mark lift (`กั้`, `นี้`, `หิ้ว`) across straight, curved, and vertical text — eliminating character gaps and detached Thai marks in 300 DPI JPEG/PNG/PDF exports even without `libraqm`.
+- **Vivid Multi-Stop Text Gradients & Rim-Only Inner Bevel:** Fixed `inner_bevel` so glossy highlights apply strictly to the top/bottom 1–2px rim instead of washing out the text interior, and upgraded `textGradient` to support full multi-stop gradients mapped strictly to the tight text bounding box (`base_alpha.getbbox()`).
+- **CSS-Matched Drop Shadow & Outer-Silhouette Sticker Shadow:** Calibrated PIL `GaussianBlur` (`sigma = blur * 0.5`) to match CSS `drop-shadow` 1:1 and cast ground shadows from the outermost sticker/outline silhouette so white die-cut rims pop cleanly against bright skies.
 
 ### Pro Layout Studio (Adobe Ps/Ai Workflow), 3D Cinema & Sticker Typography Engine, 12 Bundled Fonts & Pro Color Picker (`v2.9.6`)
 - **Freeform Pro Layout Studio (`Print & Social → Pro Layout`) with 300 DPI WYSIWYG Parity (`layout_renderer.py` + `ProLayoutStudio.tsx`):**

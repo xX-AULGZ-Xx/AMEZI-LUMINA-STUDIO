@@ -9,6 +9,7 @@ import math
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -61,18 +62,40 @@ def _load_styled_font(
 
 
 def _make_angled_gradient(width_px: int, height_px: int, rgb0: tuple[int, int, int], rgb1: tuple[int, int, int], angle_deg: float) -> Image.Image:
+    return _make_multi_angled_gradient(width_px, height_px, [rgb0, rgb1], angle_deg)
+
+
+def _make_multi_angled_gradient(
+    width_px: int,
+    height_px: int,
+    stops_rgb: list[tuple[int, int, int]],
+    angle_deg: float,
+) -> Image.Image:
+    w = max(1, int(width_px))
+    h = max(1, int(height_px))
+    if not stops_rgb:
+        stops_rgb = [(255, 255, 255), (255, 255, 255)]
+    if len(stops_rgb) == 1:
+        return Image.new("RGBA", (w, h), (*stops_rgb[0], 255))
+
     rad = math.radians(float(angle_deg) % 360.0)
     dx = math.sin(rad)
     dy = -math.cos(rad)
-    xs = np.linspace(-0.5, 0.5, width_px, dtype=np.float32)[None, :]
-    ys = np.linspace(-0.5, 0.5, height_px, dtype=np.float32)[:, None]
+    xs = np.linspace(-0.5, 0.5, w, dtype=np.float32)[None, :]
+    ys = np.linspace(-0.5, 0.5, h, dtype=np.float32)[:, None]
     proj = xs * dx + ys * dy
     pmin, pmax = float(proj.min()), float(proj.max())
     span = max(1e-5, pmax - pmin)
-    t = np.clip((proj - pmin) / span, 0.0, 1.0)[..., None]
-    c0 = np.array(rgb0, dtype=np.float32)[None, None, :]
-    c1 = np.array(rgb1, dtype=np.float32)[None, None, :]
-    grad = np.clip(c0 * (1.0 - t) + c1 * t, 0, 255).astype(np.uint8)
+    t = np.clip((proj - pmin) / span, 0.0, 1.0)
+
+    n = len(stops_rgb)
+    scaled = t * float(n - 1)
+    idx0 = np.clip(np.floor(scaled).astype(np.int32), 0, n - 2)
+    frac = (scaled - idx0)[..., None]
+    palette = np.array(stops_rgb, dtype=np.float32)
+    c0 = palette[idx0]
+    c1 = palette[idx0 + 1]
+    grad = np.clip(c0 * (1.0 - frac) + c1 * frac, 0.0, 255.0).astype(np.uint8)
     return Image.fromarray(grad, mode="RGB").convert("RGBA")
 
 
@@ -231,11 +254,12 @@ def _apply_layer_fx_shadow(layer_rgba: Image.Image, fx_shadow: dict[str, Any], c
     scale = canvas_min / 1000.0
     ox = int(round(float(fx_shadow.get("offsetX", 4.0)) * scale))
     oy = int(round(float(fx_shadow.get("offsetY", 6.0)) * scale))
-    blur = max(1, int(round(float(fx_shadow.get("blur", 12.0)) * scale)))
+    # CSS drop-shadow blur radius == 2 * Gaussian sigma; match 1:1 with canvas preview
+    blur_sigma = max(0.8, float(fx_shadow.get("blur", 12.0)) * scale * 0.5)
     op = float(np.clip(float(fx_shadow.get("opacity", 0.55)), 0.0, 1.0))
     rgb = _parse_hex_rgb(str(fx_shadow.get("color") or "#000000"), (0, 0, 0))
 
-    pad = max(blur * 2 + max(abs(ox), abs(oy)) + 4, 8)
+    pad = max(int(math.ceil(blur_sigma * 3.0)) + max(abs(ox), abs(oy)) + 6, 8)
     out = Image.new("RGBA", (layer_rgba.width + pad * 2, layer_rgba.height + pad * 2), (0, 0, 0, 0))
     alpha = layer_rgba.split()[3]
     sh_alpha = alpha.point(lambda v: int(round(v * op)))
@@ -244,7 +268,7 @@ def _apply_layer_fx_shadow(layer_rgba: Image.Image, fx_shadow: dict[str, Any], c
 
     sh_layer = Image.new("RGBA", out.size, (0, 0, 0, 0))
     sh_layer.paste(sh_fill, (pad + ox, pad + oy), sh_alpha)
-    sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=blur))
+    sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=blur_sigma))
     out.alpha_composite(sh_layer, (0, 0))
     out.alpha_composite(layer_rgba, (pad, pad))
     return out
@@ -495,6 +519,61 @@ def _render_shape_element(el: dict[str, Any], el_w: int, el_h: int, canvas_min: 
     return out
 
 
+_THAI_UPPER_VOWELS = frozenset("\u0e31\u0e34\u0e35\u0e36\u0e37\u0e47")
+_THAI_TONE_MARKS = frozenset("\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d")
+_THAI_TALL_CONSONANTS = frozenset("\u0e1b\u0e1d\u0e1f\u0e2c")
+
+
+def _split_graphemes(text: str) -> list[str]:
+    """Group base characters with trailing Unicode combining marks (Thai vowels/tones, accents)."""
+    clusters: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if clusters and cat in ("Mn", "Mc", "Me"):
+            clusters[-1] += ch
+        else:
+            clusters.append(ch)
+    return clusters
+
+
+def _cluster_advance(font: ImageFont.FreeTypeFont | ImageFont.ImageFont, cluster: str, draw: ImageDraw.ImageDraw) -> float:
+    try:
+        adv = float(font.getlength(cluster))
+        if adv > 0.0 or cluster.strip() == "":
+            return adv
+    except Exception:
+        pass
+    bbox = draw.textbbox((0, 0), cluster, font=font)
+    return float(max(0, bbox[2] - bbox[0]))
+
+
+def _draw_cluster(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    cluster: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    fill: tuple[int, int, int, int],
+    kwargs: dict[str, Any],
+) -> None:
+    """Draw a single grapheme cluster, lifting stacked Thai tone marks above upper vowels when libraqm is absent."""
+    if len(cluster) >= 2:
+        has_upper = any(c in _THAI_UPPER_VOWELS for c in cluster[1:])
+        has_tone = any(c in _THAI_TONE_MARKS for c in cluster[1:])
+        if has_upper and has_tone:
+            base_part = "".join(c for c in cluster if c not in _THAI_TONE_MARKS)
+            tone_part = "".join(c for c in cluster if c in _THAI_TONE_MARKS)
+            draw.text((x, y), base_part, font=font, fill=fill, **kwargs)
+            fsize = float(getattr(font, "size", 32))
+            adv = _cluster_advance(font, base_part, draw)
+            # Lift tone mark cleanly above the upper vowel (e.g. กั้, นี้, หิ้ว)
+            lift_y = fsize * 0.22
+            shift_x = -fsize * 0.08 if cluster[0] in _THAI_TALL_CONSONANTS else 0.0
+            draw.text((x + adv + shift_x, y - lift_y), tone_part, font=font, fill=fill, **kwargs)
+            return
+    draw.text((x, y), cluster, font=font, fill=fill, **kwargs)
+
+
 def _draw_spaced_text(
     draw: ImageDraw.ImageDraw,
     x: float,
@@ -510,14 +589,18 @@ def _draw_spaced_text(
     if stroke_width > 0 and stroke_fill is not None:
         kwargs["stroke_width"] = stroke_width
         kwargs["stroke_fill"] = stroke_fill
-    if abs(tracking_px) < 0.25:
+    clusters = _split_graphemes(line)
+    has_stacked_thai = any(
+        len(cl) >= 2 and any(c in _THAI_UPPER_VOWELS for c in cl[1:]) and any(c in _THAI_TONE_MARKS for c in cl[1:])
+        for cl in clusters
+    )
+    if abs(tracking_px) < 0.25 and not has_stacked_thai:
         draw.text((x, y), line, font=font, fill=fill, **kwargs)
         return
     cx = x
-    for ch in line:
-        draw.text((cx, y), ch, font=font, fill=fill, **kwargs)
-        bbox = draw.textbbox((0, 0), ch, font=font)
-        cx += (bbox[2] - bbox[0]) + tracking_px
+    for cl in clusters:
+        _draw_cluster(draw, cx, y, cl, font, fill, kwargs)
+        cx += _cluster_advance(font, cl, draw) + tracking_px
 
 
 def _measure_spaced_line(
@@ -529,18 +612,17 @@ def _measure_spaced_line(
     if not line:
         bbox = draw.textbbox((0, 0), "Ag", font=font)
         return 0.0, float(bbox[3] - bbox[1])
+    bbox_full = draw.textbbox((0, 0), line, font=font)
+    line_h = float(max(1, bbox_full[3] - bbox_full[1]))
     if abs(tracking_px) < 0.25:
-        bbox = draw.textbbox((0, 0), line, font=font)
-        return float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1])
+        return _cluster_advance(font, line, draw), line_h
+    clusters = _split_graphemes(line)
     total_w = 0.0
-    max_h = 0.0
-    for idx, ch in enumerate(line):
-        bbox = draw.textbbox((0, 0), ch, font=font)
-        total_w += float(bbox[2] - bbox[0])
-        if idx < len(line) - 1:
+    for idx, cl in enumerate(clusters):
+        total_w += _cluster_advance(font, cl, draw)
+        if idx < len(clusters) - 1:
             total_w += tracking_px
-        max_h = max(max_h, float(bbox[3] - bbox[1]))
-    return total_w, max_h
+    return total_w, line_h
 
 
 def _apply_text_case(text: str, text_case: str) -> str:
@@ -573,13 +655,14 @@ def _render_curved_text_rgba(
         return canvas
 
     tmp_draw = ImageDraw.Draw(canvas)
+    clusters = _split_graphemes(clean)
     char_widths: list[float] = []
     max_h = 0.0
-    for ch in clean:
-        bb = tmp_draw.textbbox((0, 0), ch, font=font)
-        char_widths.append(max(4.0, float(bb[2] - bb[0])))
+    for cl in clusters:
+        bb = tmp_draw.textbbox((0, 0), cl, font=font)
+        char_widths.append(max(4.0, _cluster_advance(font, cl, tmp_draw)))
         max_h = max(max_h, float(bb[3] - bb[1]))
-    total_w = sum(char_widths) + tracking_px * max(0, len(clean) - 1)
+    total_w = sum(char_widths) + tracking_px * max(0, len(clusters) - 1)
     if total_w <= 1.0:
         return canvas
 
@@ -593,7 +676,7 @@ def _render_curved_text_rgba(
     cy = (pad + el_h * 0.5 + radius - arc_sag * 0.5) if arc_rad > 0 else (pad + el_h * 0.5 - radius + arc_sag * 0.5)
 
     cur_pos = -total_w * 0.5
-    for ch, cw in zip(clean, char_widths):
+    for cl, cw in zip(clusters, char_widths):
         mid = cur_pos + cw * 0.5
         theta = (mid / total_w) * arc_rad
         if arc_rad > 0:
@@ -605,16 +688,16 @@ def _render_curved_text_rgba(
             py = cy + radius * math.cos(theta)
             rot_deg = -math.degrees(theta)
 
-        g_pad = max(8, stroke_px * 2 + 4)
+        g_pad = max(12, stroke_px * 2 + 8)
         gw = int(math.ceil(cw + g_pad * 2))
-        gh = int(math.ceil(max_h * 1.45 + g_pad * 2))
+        gh = int(math.ceil(max_h * 1.65 + g_pad * 2))
         glyph = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glyph)
         kwargs: dict[str, Any] = {}
         if stroke_px > 0 and stroke_rgba is not None:
             kwargs["stroke_width"] = stroke_px
             kwargs["stroke_fill"] = stroke_rgba
-        gd.text((g_pad, g_pad), ch, font=font, fill=fill_rgba, **kwargs)
+        _draw_cluster(gd, g_pad, g_pad + max_h * 0.2, cl, font, fill_rgba, kwargs)
         rotated = glyph.rotate(rot_deg, expand=True, resample=Image.Resampling.BICUBIC)
         canvas.alpha_composite(rotated, (int(round(px - rotated.width * 0.5)), int(round(py - rotated.height * 0.5))))
         cur_pos += cw + tracking_px
@@ -701,7 +784,7 @@ def _render_text_element(
     fill_rgba = (*_parse_hex_rgb(color_hex, (17, 17, 17)), 255)
     stroke_rgba = (*_parse_hex_rgb(stroke_color, (0, 0, 0)), 255) if stroke_px > 0 else None
     outer_stroke_rgba = (*_parse_hex_rgb(outer_stroke_color, (255, 255, 255)), 255) if outer_stroke_px > 0 else None
-    tracking_px = float(letter_spacing) * (px_size / 24.0)
+    tracking_px = float(letter_spacing) * (px_size * 0.04)
     processed_text = _apply_text_case(text or "", text_case)
 
     # Helper to paint text onto a transparent RGBA layer (supports curved, vertical, or multiline horizontal)
@@ -728,15 +811,14 @@ def _render_text_element(
         pad_in = max(4.0, float(bg_padding) * scale) if (bg_hex and bg_hex != "transparent") else 4.0
 
         if vertical_text:
-            chars = list("".join(processed_text.splitlines()))
+            chars = _split_graphemes("".join(processed_text.splitlines()))
             if not chars:
                 return layer
             step_y = px_size * max(0.85, float(line_height or 1.1))
             tot_h = step_y * len(chars)
             sy = pad + max(pad_in, (el_h - tot_h) * 0.5) + dy
             for ch in chars:
-                bb = ld.textbbox((0, 0), ch, font=font)
-                cw = float(bb[2] - bb[0])
+                cw = _cluster_advance(font, ch, ld)
                 lx = pad + (el_w - cw) * 0.5 + dx
                 _draw_spaced_text(ld, lx, sy, ch, font, pass_fill, 0.0, pass_stroke_w, pass_stroke_rgba)
                 sy += step_y
@@ -822,10 +904,19 @@ def _render_text_element(
 
     if shadow:
         sh_rgb = _parse_hex_rgb(shadow_color or "#000000", (0, 0, 0))
-        sh_dist = max(2.0, (backing_px + extrude_px * 0.4 + px_size * 0.06))
-        sh_layer = _paint_text_pass((*sh_rgb, 185), dx=dir_x * sh_dist, dy=dir_y * sh_dist + 2.0)
-        blur_r = max(2, int(round(float(shadow_blur or 6.0) * scale)))
-        out.alpha_composite(sh_layer.filter(ImageFilter.GaussianBlur(radius=blur_r)), (0, 0))
+        sh_dist = max(3.0, (backing_px + extrude_px * 0.4 + 4.0 * scale))
+        # Cast shadow from the outermost contour silhouette so white sticker rims pop off bright skies
+        outer_rad = die_cut_px + outer_stroke_px + stroke_px
+        if outer_rad > 0:
+            sh_src = _dilate_contour(base_alpha, outer_rad, sh_rgb, soft=False)
+            r_s, g_s, b_s, a_s = sh_src.split()
+            sh_src = Image.merge("RGBA", (r_s, g_s, b_s, a_s.point(lambda v: int(round(v * 0.65)))))
+            sh_layer = Image.new("RGBA", out.size, (0, 0, 0, 0))
+            sh_layer.alpha_composite(sh_src, (int(round(dir_x * sh_dist)), int(round(dir_y * sh_dist + 2.0 * scale))))
+        else:
+            sh_layer = _paint_text_pass((*sh_rgb, 185), dx=dir_x * sh_dist, dy=dir_y * sh_dist + 2.0 * scale)
+        blur_sigma = max(1.0, float(shadow_blur or 6.0) * scale * 0.5)
+        out.alpha_composite(sh_layer.filter(ImageFilter.GaussianBlur(radius=blur_sigma)), (0, 0))
 
     # 2. Outermost White Die-Cut Sticker Rim (Tropical Crush)
     if die_cut_px > 0:
@@ -878,26 +969,51 @@ def _render_text_element(
             st_layer = _dilate_contour(base_alpha, stroke_px, stroke_rgba[:3], soft=is_soft)
         out.alpha_composite(st_layer, (0, 0))
 
-    # 7. Primary Crisp Text Fill (Solid or 2-Color Gradient clipped to text alpha!)
+    # 7. Primary Crisp Text Fill (Solid or Multi-Stop Gradient mapped strictly to tight text bbox!)
     if text_gradient and "," in str(text_gradient):
         parts = [p.strip() for p in str(text_gradient).split(",") if p.strip()]
-        c0 = _parse_hex_rgb(parts[0], (255, 255, 255))
-        c1 = _parse_hex_rgb(parts[-1], c0)
-        grad_img = _make_angled_gradient(out.width, out.height, c0, c1, float(text_gradient_angle or 135.0))
+        stops_rgb = [_parse_hex_rgb(p, (255, 255, 255)) for p in parts]
+        bbox = base_alpha.getbbox()
+        if bbox is not None:
+            bx0, by0, bx1, by1 = bbox
+            grad_crop = _make_multi_angled_gradient(
+                max(1, bx1 - bx0),
+                max(1, by1 - by0),
+                stops_rgb,
+                float(text_gradient_angle or 135.0),
+            )
+            grad_img = Image.new("RGBA", out.size, (0, 0, 0, 0))
+            grad_img.paste(grad_crop, (bx0, by0))
+        else:
+            grad_img = _make_multi_angled_gradient(out.width, out.height, stops_rgb, float(text_gradient_angle or 135.0))
         grad_img.putalpha(base_alpha)
         main_layer = grad_img
     else:
         main_layer = _paint_text_pass(fill_rgba, draw_decor=True)
 
-    # Glossy Inner Bevel Highlight on top face
+    # Glossy Inner Bevel Highlight strictly on top/bottom rim (matches CSS bevelFilter 1:1 — never washes out interior!)
     if float(inner_bevel or 0.0) > 0.1:
-        bev_off = max(1, int(round(float(inner_bevel) * scale * 0.45)))
-        hi = Image.new("RGBA", out.size, (255, 255, 255, 0))
-        hi.paste((255, 255, 255, 165), (0, -bev_off), base_alpha)
-        # Keep highlight strictly inside base_alpha
-        hi_a = np.minimum(np.array(hi.split()[3], dtype=np.uint8), np.array(base_alpha, dtype=np.uint8))
-        hi.putalpha(Image.fromarray(hi_a, mode="L"))
-        main_layer.alpha_composite(hi, (0, 0))
+        bev_off = max(1, int(round(float(inner_bevel) * scale * 0.35)))
+        base_a_f = np.array(base_alpha, dtype=np.float32) / 255.0
+        h_a, w_a = base_a_f.shape
+        # Top inner rim: pixels inside base_alpha whose neighbor `bev_off` above is outside base_alpha
+        shifted_down = np.zeros_like(base_a_f)
+        if bev_off < h_a:
+            shifted_down[bev_off:, :] = base_a_f[:-bev_off, :]
+        top_rim = np.clip(base_a_f - shifted_down, 0.0, 1.0) * base_a_f * 0.72
+
+        # Bottom inner rim: subtle dark edge along bottom `bev_off` pixels
+        shifted_up = np.zeros_like(base_a_f)
+        if bev_off < h_a:
+            shifted_up[:-bev_off, :] = base_a_f[bev_off:, :]
+        bot_rim = np.clip(base_a_f - shifted_up, 0.0, 1.0) * base_a_f * 0.22
+
+        hi_layer = Image.new("RGBA", out.size, (255, 255, 255, 255))
+        hi_layer.putalpha(Image.fromarray((top_rim * 255.0 + 0.5).astype(np.uint8), mode="L"))
+        lo_layer = Image.new("RGBA", out.size, (0, 0, 0, 255))
+        lo_layer.putalpha(Image.fromarray((bot_rim * 255.0 + 0.5).astype(np.uint8), mode="L"))
+        main_layer.alpha_composite(hi_layer, (0, 0))
+        main_layer.alpha_composite(lo_layer, (0, 0))
 
     out.alpha_composite(main_layer, (0, 0))
 
