@@ -27,6 +27,21 @@ from app.core.print_studio import (
 )
 
 
+_BOLD_WEIGHT_HINTS = ("bold", "black", "heavy", "ultra", "extra", "semi", "demi", "700", "800", "900")
+
+
+def _font_needs_faux_bold(font: ImageFont.FreeTypeFont | ImageFont.ImageFont, bold: bool) -> bool:
+    """Return True when bold=True is requested but the loaded TTF/OTF is Regular/Normal weight."""
+    if not bold:
+        return False
+    try:
+        fam, style = font.getname()
+        low = f"{fam or ''} {style or ''}".lower()
+        return not any(h in low for h in _BOLD_WEIGHT_HINTS)
+    except Exception:
+        return False
+
+
 def _load_styled_font(
     size: int,
     family: str = "sans",
@@ -39,7 +54,22 @@ def _load_styled_font(
         fp = font_scanner.resolve_font_path(font_id)
         if fp is not None:
             try:
-                return ImageFont.truetype(str(fp), size=size)
+                loaded = ImageFont.truetype(str(fp), size=size)
+                # If bold=True on a Regular font, check if the same family has a true Bold sibling font first
+                if _font_needs_faux_bold(loaded, bold):
+                    try:
+                        fam_name = (loaded.getname()[0] or "").strip().lower()
+                        if fam_name and hasattr(font_scanner, "list_fonts"):
+                            for f_entry in font_scanner.list_fonts():
+                                if (f_entry.get("family") or "").strip().lower() == fam_name:
+                                    st = (f_entry.get("style") or "").lower()
+                                    if "bold" in st and "italic" not in st and "oblique" not in st:
+                                        bfp = font_scanner.resolve_font_path(f_entry.get("id"))
+                                        if bfp is not None:
+                                            return ImageFont.truetype(str(bfp), size=size)
+                    except Exception:
+                        pass
+                return loaded
             except Exception:
                 pass
 
@@ -781,6 +811,8 @@ def _render_text_element(
 
     px_size = max(10, int(round(canvas_min * (float(font_size_pct) / 100.0))))
     font = _load_styled_font(px_size, family=font_family, bold=bold, font_id=font_id, font_scanner=font_scanner)
+    # Match Chromium font-synthesis: weight when bold=True on single-weight Regular fonts (e.g. Sriracha, Pattaya)
+    faux_bold_px = max(1, int(round(px_size * 0.028))) if _font_needs_faux_bold(font, bold) else 0
     fill_rgba = (*_parse_hex_rgb(color_hex, (17, 17, 17)), 255)
     stroke_rgba = (*_parse_hex_rgb(stroke_color, (0, 0, 0)), 255) if stroke_px > 0 else None
     outer_stroke_rgba = (*_parse_hex_rgb(outer_stroke_color, (255, 255, 255)), 255) if outer_stroke_px > 0 else None
@@ -796,9 +828,18 @@ def _render_text_element(
         dy: float = 0.0,
         draw_decor: bool = False,
     ) -> Image.Image:
+        eff_stroke_w = pass_stroke_w
+        eff_stroke_rgba = pass_stroke_rgba
+        if faux_bold_px > 0:
+            if eff_stroke_w > 0 and eff_stroke_rgba is not None:
+                eff_stroke_w = eff_stroke_w + faux_bold_px
+            else:
+                eff_stroke_w = faux_bold_px
+                eff_stroke_rgba = pass_fill
+
         if abs(float(curve_deg or 0.0)) > 2.0 and not vertical_text:
             curved = _render_curved_text_rgba(
-                processed_text, el_w, el_h, pad, font, pass_fill, tracking_px, float(curve_deg), pass_stroke_w, pass_stroke_rgba
+                processed_text, el_w, el_h, pad, font, pass_fill, tracking_px, float(curve_deg), eff_stroke_w, eff_stroke_rgba
             )
             if abs(dx) > 0.1 or abs(dy) > 0.1:
                 shifted = Image.new("RGBA", curved.size, (0, 0, 0, 0))
@@ -820,7 +861,7 @@ def _render_text_element(
             for ch in chars:
                 cw = _cluster_advance(font, ch, ld)
                 lx = pad + (el_w - cw) * 0.5 + dx
-                _draw_spaced_text(ld, lx, sy, ch, font, pass_fill, 0.0, pass_stroke_w, pass_stroke_rgba)
+                _draw_spaced_text(ld, lx, sy, ch, font, pass_fill, 0.0, eff_stroke_w, eff_stroke_rgba)
                 sy += step_y
             return layer
 
@@ -864,7 +905,7 @@ def _render_text_element(
                 lx = pad + max(pad_in, el_w - lw - pad_in) + dx
             else:
                 lx = pad + (el_w - lw) * 0.5 + dx
-            _draw_spaced_text(ld, lx, cur_y, ln, font, pass_fill, tracking_px, pass_stroke_w, pass_stroke_rgba)
+            _draw_spaced_text(ld, lx, cur_y, ln, font, pass_fill, tracking_px, eff_stroke_w, eff_stroke_rgba)
             if draw_decor and lw > 2:
                 if underline:
                     uy = cur_y + lh + max(2.0, px_size * 0.08)
