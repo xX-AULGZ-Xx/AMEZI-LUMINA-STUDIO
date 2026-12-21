@@ -213,11 +213,12 @@ void main() {
 `;
 
 const MOBILE_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 v_uv;
 out vec4 outColor;
 
 uniform sampler2D u_tex;
+uniform int u_isLinear; // Phase 145: 1 = True 16-bit Linear RGB16F (+3 EV headroom) from PC!
 uniform sampler2D u_maskTex;
 uniform sampler2D u_curveLut;
 uniform highp sampler3D u_lut3d;
@@ -360,6 +361,13 @@ void main() {
 
   vec3 col = texture(u_tex, uv).rgb;
   if (u_showBefore == 1 || (u_splitX >= 0.0 && v_uv.x < u_splitX)) {
+    if (u_isLinear == 1) {
+      vec3 lp = max(col, vec3(0.0));
+      float mxB = max(max(lp.r, max(lp.g, lp.b)), 1e-6);
+      float ovB = max(mxB - 0.76, 0.0);
+      float mpB = (mxB > 0.76) ? (0.76 + 0.24 * (ovB / (ovB + 0.24))) : mxB;
+      col = pow(clamp(lp * (mpB / mxB), vec3(1e-5), vec3(1.0)), vec3(1.0 / 2.2));
+    }
     outColor = vec4(col, 1.0);
     return;
   }
@@ -447,9 +455,17 @@ void main() {
     col = clamp(vec3(rOut, gOut, bOut), 0.0, 1.0);
   }
 
-  // Linearize approximate sRGB -> Linear (guard >= 1e-5 so pow() never yields NaN on Mali/Adreno!)
-  vec3 lin = pow(max(col, vec3(1e-5)), vec3(2.2));
+  // Phase 145: When True 16-bit Linear RGB16F from PC is active, skip sRGB->Linear EOTF
+  // so unclipped +3 EV highlight headroom [0..8.0] flows directly through Exposure & Highlight Recovery!
+  vec3 lin = (u_isLinear == 1) ? max(col, vec3(1e-5)) : pow(max(col, vec3(1e-5)), vec3(2.2));
   lin = max(vec3(1e-5), u_wbMat * lin);
+  // True linear +3 EV highlight recovery before Filmic Shoulder when 16-bit PC Linear RAW is active
+  if (u_isLinear == 1 && u_highlights < -0.5) {
+    float hiPull = clamp(-u_highlights / 100.0, 0.0, 1.0);
+    float yLin = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    float hiW = smoothstep(0.32, 0.95, yLin);
+    lin = lin * pow(2.0, -2.35 * hiPull * hiW);
+  }
   // Phase 123: Capture One / Lightroom Hybrid Filmic Exposure (exact parity with Desktop & Python Export)
   if (abs(u_exposure) > 0.0001) {
     float y0 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -675,6 +691,8 @@ void main() {
 
 export class MobileDevelopRenderer {
   public readonly tier: RendererTier;
+  public is16Bit = false;
+  public isLinear = false;
   private canvas: HTMLCanvasElement;
   private proEngine: WebGLDevelopEngine | null = null;
 
@@ -813,6 +831,8 @@ export class MobileDevelopRenderer {
 
   uploadImage(img: HTMLImageElement, isOriginal = true): void {
     this.currentImg = img;
+    this.is16Bit = false;
+    this.isLinear = false;
     if (this.proEngine) {
       this.proEngine.uploadImage(img, isOriginal);
       return;
@@ -848,6 +868,54 @@ export class MobileDevelopRenderer {
         this.ctx2d = this.canvas.getContext("2d");
       }
     }
+  }
+
+  /** Phase 145: Upload True 16-bit Linear RGB16F/RGBA16F buffer from PC into Mobile WebGL2! */
+  uploadFloat16Buffer(
+    data: Uint16Array,
+    width: number,
+    height: number,
+    isLinear = true,
+    channels: 3 | 4 = 3
+  ): boolean {
+    if (this.proEngine) {
+      try {
+        this.proEngine.uploadFloat16Buffer(data, width, height, isLinear, true, channels);
+        this.is16Bit = true;
+        this.isLinear = isLinear;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (this.gl && this.tex) {
+      const gl = this.gl;
+      try {
+        while (gl.getError() !== gl.NO_ERROR) {}
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.tex);
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          channels === 3 ? gl.RGB16F : gl.RGBA16F,
+          width,
+          height,
+          0,
+          channels === 3 ? gl.RGB : gl.RGBA,
+          gl.HALF_FLOAT,
+          data
+        );
+        if (gl.getError() === gl.NO_ERROR) {
+          this.is16Bit = true;
+          this.isLinear = isLinear;
+          return true;
+        }
+      } catch {
+        // Fallback safely to 8-bit preview
+      }
+    }
+    return false;
   }
 
   uploadMaskPacks(pack0: Uint8Array, pack1: Uint8Array, width: number, height: number): void {
@@ -981,6 +1049,7 @@ export class MobileDevelopRenderer {
 
       const b = recipe.basic;
       gl.uniform1i(u("u_tex"), 0);
+      gl.uniform1i(u("u_isLinear"), this.isLinear ? 1 : 0);
       gl.uniform1i(u("u_maskTex"), 1);
       gl.uniform1i(u("u_curveLut"), 2);
       if (this.lutTex) {

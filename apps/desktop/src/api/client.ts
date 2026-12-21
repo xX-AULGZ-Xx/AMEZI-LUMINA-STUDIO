@@ -1011,6 +1011,8 @@ export const studioApi = {
         precacheRadius: 0 | 1 | 2;
         autoAiPreview: boolean;
         autoRawCaptureSharpening?: boolean;
+        displayColorSpace?: "auto" | "srgb" | "display-p3";
+        displayBitDepth?: "auto" | "10bit" | "8bit";
         customCacheDir?: string;
         diskCacheLimitGb?: number;
         defaultExportDir: string;
@@ -1024,7 +1026,7 @@ export const studioApi = {
         defaultRawHighlightMode: "blend" | "clip" | "rebuild";
         defaultRawAutoCa: boolean;
         defaultRawHotPixelClean: boolean;
-        defaultExportFormat: "jpeg" | "webp" | "png" | "tiff8" | "tiff16";
+        defaultExportFormat: "jpeg" | "webp" | "png" | "png16" | "tiff8" | "tiff16";
         defaultExportQuality: number;
         defaultExportConcurrency: number;
       };

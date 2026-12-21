@@ -25,6 +25,8 @@ class StudioSettings(BaseModel):
     precacheRadius: Literal[0, 1, 2] = 2
     autoAiPreview: bool = True
     autoRawCaptureSharpening: bool = True
+    displayColorSpace: Literal["auto", "srgb", "display-p3"] = "auto"
+    displayBitDepth: Literal["auto", "10bit", "8bit"] = "auto"
 
     # 3. Storage & Import/Export Defaults
     customCacheDir: str = ""
@@ -40,7 +42,7 @@ class StudioSettings(BaseModel):
     defaultRawHighlightMode: Literal["blend", "clip", "rebuild"] = "blend"
     defaultRawAutoCa: bool = True
     defaultRawHotPixelClean: bool = False
-    defaultExportFormat: Literal["jpeg", "webp", "png", "tiff8", "tiff16"] = "jpeg"
+    defaultExportFormat: Literal["jpeg", "webp", "png", "png16", "tiff8", "tiff16"] = "jpeg"
     defaultExportQuality: int = Field(default=92, ge=60, le=100)
     defaultExportConcurrency: int = Field(default=3, ge=1, le=4)
 

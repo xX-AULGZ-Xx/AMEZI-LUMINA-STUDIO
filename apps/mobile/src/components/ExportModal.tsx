@@ -113,6 +113,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, photos, onClose 
             format: exportSettings.format,
             quality: exportSettings.quality / 100,
             watermark: wm.mode !== "off" ? wm : undefined,
+            photoId: p.id,
           }
         );
         await saveExportedBlob(blob, p.fileName, exportSettings);

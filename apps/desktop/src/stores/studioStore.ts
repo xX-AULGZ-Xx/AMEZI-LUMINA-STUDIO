@@ -78,6 +78,8 @@ export interface StudioSettingsState {
   precacheRadius: 0 | 1 | 2;
   autoAiPreview: boolean;
   autoRawCaptureSharpening: boolean;
+  displayColorSpace: "auto" | "srgb" | "display-p3";
+  displayBitDepth: "auto" | "10bit" | "8bit";
   defaultExportDir: string;
   defaultImportMode: "add" | "copy" | "move";
   defaultOrganizeBy: "flat" | "date_ymd" | "date_flat";
@@ -86,7 +88,7 @@ export interface StudioSettingsState {
   defaultRawHighlightMode: "blend" | "clip" | "rebuild";
   defaultRawAutoCa: boolean;
   defaultRawHotPixelClean: boolean;
-  defaultExportFormat: "jpeg" | "webp" | "png" | "tiff8" | "tiff16";
+  defaultExportFormat: "jpeg" | "webp" | "png" | "png16" | "tiff8" | "tiff16";
   defaultExportQuality: number;
   defaultExportConcurrency: number;
 }
@@ -104,6 +106,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettingsState = {
   precacheRadius: 2,
   autoAiPreview: true,
   autoRawCaptureSharpening: true,
+  displayColorSpace: "auto",
+  displayBitDepth: "auto",
   defaultExportDir: "",
   defaultImportMode: "add",
   defaultOrganizeBy: "date_ymd",

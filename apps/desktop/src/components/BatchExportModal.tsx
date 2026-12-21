@@ -108,14 +108,14 @@ const BUILTIN_EXPORT_PRESETS: ExportPresetEntry[] = [
     id: "exp_print",
     name: "Print Master (16-bit TIFF)",
     builtin: true,
-    desc: "TIFF 16-bit · AdobeRGB · 300 DPI",
+    desc: "TIFF 16-bit · ProPhoto RGB · 300 DPI",
     patch: {
       format: "tiff16",
       limitFileSizeKb: null,
       resizeMode: "none",
       resizeLongEdge: null,
       dpi: 300,
-      colorSpace: "AdobeRGB",
+      colorSpace: "ProPhotoRGB",
       outputSharpening: "glossy",
       sharpeningAmount: "high",
       metadataMode: "all",
@@ -205,8 +205,9 @@ function estimateExportSizeMb(w: number, h: number, settings: ExportSettings): n
     return (px * bpp) / (1024 * 1024);
   }
   if (settings.format === "png") return (px * 2.1) / (1024 * 1024);
+  if (settings.format === "png16") return (px * 3.5) / (1024 * 1024);
   if (settings.format === "tiff8") return (px * 3.0) / (1024 * 1024);
-  return (px * 6.0) / (1024 * 1024); // tiff16
+  return (px * 3.8) / (1024 * 1024); // tiff16 (Lossless Deflate + Predictor2)
 }
 
 const ExportStagePreview: React.FC<{
@@ -846,6 +847,7 @@ export const BatchExportModal: React.FC = () => {
       jpeg: "jpg",
       webp: "webp",
       png: "png",
+      png16: "png",
       tiff8: "tiff",
       tiff16: "tiff",
     };
@@ -1508,8 +1510,10 @@ export const BatchExportModal: React.FC = () => {
                   />
                   <span>
                     GPU Accelerated Export (WebGL2 16-bit + DirectML)
-                    {settings.format === "tiff16" && (
-                      <span style={{ color: "var(--text-2)", marginLeft: 5 }}>(TIFF 16-bit uses CPU automatically)</span>
+                    {(settings.format === "tiff16" || settings.format === "png16") && (
+                      <span style={{ color: "var(--text-2)", marginLeft: 5 }}>
+                        (16-bit Master uses full Float32 CPU + Embedded ICC automatically)
+                      </span>
                     )}
                   </span>
                 </label>
@@ -1583,8 +1587,9 @@ export const BatchExportModal: React.FC = () => {
                     <option value="jpeg">JPEG (8-bit Standard)</option>
                     <option value="webp">WebP (Modern Web)</option>
                     <option value="png">PNG (Lossless 8-bit)</option>
+                    <option value="png16">PNG (16-bit Lossless + ICC)</option>
                     <option value="tiff8">TIFF (8-bit Print)</option>
-                    <option value="tiff16">TIFF (16-bit Studio Master)</option>
+                    <option value="tiff16">TIFF (16-bit Studio Master + ICC)</option>
                   </select>
                 </div>
                 <div>
@@ -1599,6 +1604,7 @@ export const BatchExportModal: React.FC = () => {
                     <option value="sRGB">sRGB (Web & Standard)</option>
                     <option value="DisplayP3">Display P3 (Wide Gamut)</option>
                     <option value="AdobeRGB">AdobeRGB (1998 Print)</option>
+                    <option value="ProPhotoRGB">ProPhoto RGB (16-bit Master)</option>
                   </select>
                 </div>
                 {(settings.format === "jpeg" || settings.format === "webp") && (

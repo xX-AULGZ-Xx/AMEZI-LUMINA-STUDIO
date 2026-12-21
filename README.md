@@ -1,10 +1,23 @@
-# AMEZI Lumina Studio (`v2.9.8`) & Mobile (`v1.8.6`)
+# AMEZI Lumina Studio (`v2.9.9`) & Mobile (`v1.8.7`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, **Pro Layout Studio (Adobe Ps/Ai-style Freeform Canvas & 3D Typography)**, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.8` · Mobile `v1.8.6`)
+## Key Highlights (Desktop `v2.9.9` · Mobile `v1.8.7`)
+
+### PC 16-bit Engine v2.0 & Mobile True 16-bit PC RAW Decode v2.0 (`v2.9.9` · `mobile-v1.8.7`)
+- **True End-to-End 16-bit Float WebGL2 Pipeline (`webglDevelop.ts`):**
+  - Upgraded Optical Post-Pass FBOs (`Glow`, `Bloom`, `Halation`) from 8-bit `RGBA8` → **`RGBA16F` (`HALF_FLOAT`)**, upgraded **Tone Curve LUT** to **`1024×1 RGBA16F`** and **Camera Match 1D LUTs** to **`256×1 RGBA16F`** — eliminating 8-bit shadow stair-stepping and highlight clipping throughout Develop.
+  - Added **Display Color Space (`Auto / sRGB / Display P3`)** and **GPU Display Bit-Depth (`Auto / 10-bit HDR / 8-bit IGN TPDF`)** controls in Settings with live Develop badge telemetry (`16-BIT · F16` / `16-BIT · 10b P3`) and safe Windows SDR fallback.
+- **Pro 16-bit Studio Export (`icc_profiles.py` + `export_16bit.py` + `BatchExportModal.tsx`):**
+  - Added **`PNG (16-bit Lossless + ICC)`** (`png16`) and **`ProPhoto RGB (16-bit Master)`** (`ProPhotoRGB`) color space.
+  - Upgraded **`TIFF 16-bit`** with **Lossless Deflate (`Compression=8`) + Horizontal Differencing Predictor (`Predictor=2`, ~45–55% smaller files)**, **Embedded ICC Profiles** (`sRGB`, `Display P3`, `AdobeRGB 1998`, `ProPhoto RGB`), exact **DPI**, and **Copyright/Software** tags (and embedded ICC across `PNG16`, `TIFF8`, `PNG8`, `JPEG`, `WebP`).
+- **Smart Auto-Scale 16-bit Speed, RAM & Predictive `N+1` Preload (`raw_loader.py` + `DevelopView.tsx`):**
+  - Dynamically scales 16-bit RAM cache (`4 / 8 / 14` slots by available PC RAM), adds a **Zero-Copy Cached `float16` Fast-Path** (zero redundant `f16 → f32 → f16` copies), and silently preloads the next photo (`N+1`) into the frontend Float16 LRU for instant stepping.
+- **Mobile True 16-bit PC RAW Decode v2.0 (`mobile-v1.8.7`):**
+  - Upgraded `POST /api/mobile/demosaic-raw` to **Capture One Engine v6 (`16-bit ProPhoto +3 EV`)** returning a compact **`AMZ2`** binary packet (`JSON meta + 8-bit Filmic Preview JPEG + zlib RGB16F`) in a single HTTP round-trip (with automatic fallback for older APKs).
+  - Upgraded Mobile WebGL2 (`mobileDevelopRenderer.ts`) and **Mobile Export (`exportService.ts`)** to upload and grade directly from **True 16-bit Linear `RGB16F` (+3 EV highlight recovery)**, persisted offline in a **15-photo Smart LRU IndexedDB store**, with **Auto 16-bit PC RAW Decode**, **`RAW 16-BIT PC`** badge, and Settings cache stats/clear.
 
 ### Pro Layout 300 DPI Export Auto Bold & Faux Bold Parity (`v2.9.8`)
 - **Sibling Bold Lookup + Chromium-Matched Faux Bold (`layout_renderer.py`):** When `Bold (B)` is enabled on a Regular-weight font in Pro Layout Studio, the 300 DPI exporter automatically resolves any sibling true-Bold font in the same family first (e.g., `Georgia` → `Georgia Bold`), or synthesizes Chromium-matched Faux Bold (`px_size × 0.028`) for single-weight fonts (e.g., `Sriracha`, `Pattaya`, `Chonburi`), ensuring 100% weight, outline, gradient, and drop-shadow parity between Canvas Preview and 300 DPI Export.

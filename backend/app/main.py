@@ -4173,18 +4173,32 @@ connect();
     async def mobile_demosaic_raw(
         file: UploadFile = File(...),
         max_edge: int = Form(2560),
+        output_format: str = Form("jpeg"),
     ) -> Response:
-        """Phase 80 Hybrid PC 16-bit RAW Demosaic: decodes camera RAW (.NEF/.CR3/.CR2/.ARW/.DNG)
-        via Desktop LibRaw (rawpy 16-bit) with camera WB & highlight recovery for AMEZI Lumina Mobile."""
+        """Phase 80 + Phase 145 Hybrid PC 16-bit RAW Demosaic v2.0:
+        Decodes camera RAW (.NEF/.CR3/.CR2/.ARW/.DNG) via Capture One Engine v6
+        (16-bit ProPhoto +3 EV unclipped linear scene + smooth gamut compression + As-Shot WB).
+        - output_format='jpeg' (legacy): returns crisp Filmic sRGB JPEG Q94 4:4:4.
+        - output_format='float16' (v2.0): returns AMZ2 binary packet containing JSON meta,
+          8-bit Filmic preview JPEG, and zlib-compressed RGB16F float16 linear buffer.
+        """
+        import struct
         import tempfile
+        import zlib
         from PIL import ImageOps
-        from app.core.raw_loader import is_raw_file, open_raw_safe
+        from app.core.raw_loader import (
+            extract_camera_as_shot_wb,
+            is_raw_file,
+            load_image_float32,
+            load_raw_linear_scene,
+        )
 
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty RAW upload")
 
         target_max = int(max(800, min(4096, max_edge or 2560)))
+        fmt = (output_format or "jpeg").strip().lower()
         suffix = Path(file.filename or "photo.dng").suffix or ".dng"
         tmp_path: Path | None = None
         try:
@@ -4192,43 +4206,92 @@ connect();
                 tf.write(raw_bytes)
                 tmp_path = Path(tf.name)
 
-            pil_img: Image.Image | None = None
+            img_f32: np.ndarray | None = None
+            is_linear = False
+            wb_kelvin: float | None = None
+            wb_tint: float | None = None
+
             if is_raw_file(tmp_path):
                 try:
-                    with open_raw_safe(tmp_path) as raw:
-                        rgb16 = raw.postprocess(
-                            use_camera_wb=True,
-                            output_bps=16,
-                            no_auto_bright=False,
-                            bright=1.0,
-                            highlight_mode=2,
-                        )
-                    rgb8 = np.clip(rgb16.astype(np.float32) / 257.0, 0, 255).astype(np.uint8)
-                    pil_img = Image.fromarray(rgb8, mode="RGB")
+                    img_f32 = load_raw_linear_scene(tmp_path, max_edge=target_max)
+                    is_linear = True
+                    wb_info = extract_camera_as_shot_wb(tmp_path)
+                    if wb_info:
+                        wb_kelvin = float(wb_info[0])
+                        wb_tint = float(wb_info[1])
                 except Exception:
-                    pil_img = None
+                    img_f32 = None
 
-            if pil_img is None:
+            if img_f32 is None:
                 try:
-                    pil_img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
-                except Exception as exc:
-                    raise HTTPException(status_code=400, detail=f"Unable to decode RAW/image: {exc}") from exc
+                    img_f32 = load_image_float32(tmp_path, max_edge=target_max)
+                    is_linear = False
+                except Exception:
+                    try:
+                        pil_fallback = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+                        img_f32 = np.asarray(pil_fallback, dtype=np.float32) / 255.0
+                        is_linear = False
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"Unable to decode RAW/image: {exc}") from exc
 
-            w, h = pil_img.size
-            longest = max(w, h)
-            if longest > target_max:
-                scale = target_max / float(longest)
-                pil_img = pil_img.resize(
-                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                    Image.Resampling.LANCZOS,
+            h, w = img_f32.shape[:2]
+            if max(w, h) > target_max:
+                scale = target_max / float(max(w, h))
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h * scale)))
+                img_f32 = cv2.resize(img_f32, (nw, nh), interpolation=cv2.INTER_AREA if scale < 0.5 else cv2.INTER_LANCZOS4)
+                h, w = img_f32.shape[:2]
+
+            # Build crisp 8-bit Filmic sRGB preview JPEG for thumbnails / fallback
+            if is_linear:
+                # Filmic shoulder compression matching Capture One Engine v6 (knee=0.76) -> sRGB OETF
+                lin_pos = np.maximum(img_f32, 0.0)
+                mx = np.max(lin_pos, axis=-1, keepdims=True)
+                knee = 0.76
+                excess = np.maximum(mx - knee, 0.0)
+                comp_mx = knee + (1.0 - knee) * (excess / (excess + (1.0 - knee) + 1e-6))
+                scale_f = np.where(mx > knee, comp_mx / np.maximum(mx, 1e-6), 1.0)
+                filmic = np.clip(lin_pos * scale_f, 0.0, 1.0)
+                srgb_prev = np.where(filmic <= 0.0031308, filmic * 12.92, 1.055 * np.power(filmic, 1.0 / 2.4) - 0.055)
+                rgb8 = np.clip(np.round(srgb_prev * 255.0), 0, 255).astype(np.uint8)
+            else:
+                rgb8 = np.clip(np.round(np.clip(img_f32, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+
+            prev_buf = io.BytesIO()
+            Image.fromarray(rgb8, mode="RGB").save(prev_buf, format="JPEG", quality=93, subsampling=0)
+            preview_jpeg = prev_buf.getvalue()
+
+            if fmt != "float16":
+                return Response(
+                    content=preview_jpeg,
+                    media_type="image/jpeg",
+                    headers={"X-Amezi-Raw-Source": "pc_demosaic"},
                 )
 
-            out_buf = io.BytesIO()
-            pil_img.save(out_buf, format="JPEG", quality=95, subsampling=0)
+            # Pack AMZ2 binary packet: [4B "AMZ2"][4B LE meta_len][JSON meta][preview_jpeg][zlib RGB16F]
+            f16_bytes = np.ascontiguousarray(np.clip(img_f32, 0.0, 65000.0).astype(np.float16)).tobytes()
+            f16_zlib = zlib.compress(f16_bytes, level=4)
+            meta_bytes = json.dumps(
+                {
+                    "width": int(w),
+                    "height": int(h),
+                    "channels": 3,
+                    "isLinear": bool(is_linear),
+                    "compressed": "zlib",
+                    "previewJpegLen": len(preview_jpeg),
+                    "wbKelvin": wb_kelvin,
+                    "wbTint": wb_tint,
+                    "engine": "capture_one_v6_16bit",
+                }
+            ).encode("utf-8")
+            packet = b"AMZ2" + struct.pack("<I", len(meta_bytes)) + meta_bytes + preview_jpeg + f16_zlib
             return Response(
-                content=out_buf.getvalue(),
-                media_type="image/jpeg",
-                headers={"X-Amezi-Raw-Source": "pc_demosaic"},
+                content=packet,
+                media_type="application/octet-stream",
+                headers={
+                    "X-Amezi-Raw-Source": "pc_demosaic",
+                    "X-Amezi-Raw-Format": "amz2_rgb16f",
+                },
             )
         finally:
             if tmp_path is not None:

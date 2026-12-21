@@ -77,6 +77,7 @@ import { StudioSlider } from "../components/StudioSlider";
 import { decodeBase64Bytes, OnnxAi } from "../plugins/onnxAi";
 import { analyzeImageAutoTone } from "../services/autoToneService";
 import { loadHtmlImage, saveXmpPresetFile } from "../services/exportService";
+import { loadRaw16Buffer } from "../services/libraryDb";
 import {
   deleteCubeLut,
   listStoredCubeLuts,
@@ -250,6 +251,8 @@ export const DevelopPage: React.FC = () => {
   });
   const rotAspectRef = useRef<number>(1.5);
   const [rendererTier, setRendererTier] = useState<RendererTier>("webgl2-mobile");
+  const [isTrue16Bit, setIsTrue16Bit] = useState(false);
+  const autoPcDecodeTriedRef = useRef<Set<string>>(new Set());
   const [hslBand, setHslBand] = useState<keyof HSLChannels>("orange");
   const [showBefore, setShowBefore] = useState(false);
   const [splitMode, setSplitMode] = useState(false);
@@ -367,14 +370,19 @@ export const DevelopPage: React.FC = () => {
     setActiveAiMaskLabel("");
     setZoom(1);
     setPan({ x: 0, y: 0 });
-    void loadHtmlImage(photo.previewUrl)
-      .then((img) => {
+    void Promise.all([
+      loadHtmlImage(photo.previewUrl),
+      photo.isRaw ? loadRaw16Buffer(photo.id).catch(() => null) : Promise.resolve(null),
+    ])
+      .then(([img, raw16]) => {
         if (cancelled || !engineRef.current || !canvasRef.current) return;
         loadedImgRef.current = img;
+        const srcW = raw16 ? raw16.width : img.naturalWidth;
+        const srcH = raw16 ? raw16.height : img.naturalHeight;
         const maxEdge = 1600;
-        const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight, 1));
-        const baseW = Math.max(1, Math.round(img.naturalWidth * scale));
-        const baseH = Math.max(1, Math.round(img.naturalHeight * scale));
+        const scale = Math.min(1, maxEdge / Math.max(srcW, srcH, 1));
+        const baseW = Math.max(1, Math.round(srcW * scale));
+        const baseH = Math.max(1, Math.round(srcH * scale));
         baseDimsRef.current = { w: baseW, h: baseH };
         const rot90 = ((photo.recipe.crop.rotate90 ?? 0) % 360 + 360) % 360;
         const swap = rot90 === 90 || rot90 === 270;
@@ -391,7 +399,20 @@ export const DevelopPage: React.FC = () => {
         imgAspectRef.current = w / h;
         setCanvasDims({ w, h });
         engineRef.current.clearMaskTextures();
-        engineRef.current.uploadImage(img, true);
+        let uploaded16 = false;
+        if (raw16) {
+          uploaded16 = engineRef.current.uploadFloat16Buffer(
+            raw16.data,
+            raw16.width,
+            raw16.height,
+            raw16.isLinear,
+            raw16.channels
+          );
+        }
+        if (!uploaded16) {
+          engineRef.current.uploadImage(img, true);
+        }
+        setIsTrue16Bit(uploaded16);
         // Re-rasterize persisted Linear/Radial manual mask if present
         const m0 = photo.recipe.masks?.[0];
         if (m0 && (m0.type === "linear" || m0.type === "radial")) {
@@ -413,7 +434,19 @@ export const DevelopPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [photo?.id, photo?.previewUrl, rendererTier]);
+  }, [photo?.id, photo?.previewUrl, photo?.hasRaw16Buffer, rendererTier]);
+
+  // Phase 145: Auto 16-bit PC RAW Decode when connected over LAN/Tailscale & toggle enabled
+  useEffect(() => {
+    if (!photo || !photo.isRaw || photo.hasRaw16Buffer) return;
+    if (!pcHybrid.connected || !pcHybrid.autoDecodeRawViaPc || !pcHybrid.serverUrl) return;
+    if (autoPcDecodeTriedRef.current.has(photo.id)) return;
+    autoPcDecodeTriedRef.current.add(photo.id);
+    const timer = window.setTimeout(() => {
+      void decodeRawViaPc(photo.id);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [photo?.id, photo?.isRaw, photo?.hasRaw16Buffer, pcHybrid.connected, pcHybrid.autoDecodeRawViaPc, pcHybrid.serverUrl]);
 
   useEffect(() => {
     if (!photo || !engineRef.current || !canvasRef.current) return;
@@ -919,9 +952,26 @@ export const DevelopPage: React.FC = () => {
       <AppBar position="static">
         <Toolbar variant="dense" sx={{ gap: 0.75, px: 1 }}>
           <Box sx={{ minWidth: 0, flex: 1 }}>
-            <Typography variant="subtitle2" noWrap sx={{ fontSize: 12.5, lineHeight: 1.2 }}>
-              {photo.fileName}
-            </Typography>
+            <Stack direction="row" spacing={0.5} alignItems="center">
+              <Typography variant="subtitle2" noWrap sx={{ fontSize: 12.5, lineHeight: 1.2 }}>
+                {photo.fileName}
+              </Typography>
+              {isTrue16Bit && (
+                <Chip
+                  label="RAW 16-BIT PC"
+                  size="small"
+                  sx={{
+                    height: 16,
+                    fontSize: 8.5,
+                    fontWeight: 700,
+                    bgcolor: "rgba(56, 189, 248, 0.18)",
+                    color: "#38bdf8",
+                    border: "1px solid rgba(56, 189, 248, 0.45)",
+                    "& .MuiChip-label": { px: 0.6 },
+                  }}
+                />
+              )}
+            </Stack>
             <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block", fontSize: 9.5 }}>
               {photo.exifSummary
                 ? `${photo.isRaw ? `RAW${photo.rawSource === "pc_demosaic" ? " · 16-bit PC" : photo.rawSource === "image_decoder" ? " · Decoded" : ""} · ` : ""}${photo.exifSummary}`

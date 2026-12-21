@@ -9,6 +9,7 @@ import { ExportFolder } from "../plugins/exportFolder";
 import type { ExportFormat, ExportSettings, WatermarkSettings } from "../types/mobile";
 import { MobileDevelopRenderer } from "./mobileDevelopRenderer";
 import { loadCubeLutById } from "./cubeLutService";
+import { loadRaw16Buffer } from "./libraryDb";
 import { applyWatermarkToCanvas } from "./watermarkService";
 
 export function loadHtmlImage(src: string): Promise<HTMLImageElement> {
@@ -28,6 +29,8 @@ export interface ExportRenderOptions {
   format?: ExportFormat;
   quality?: number; // 0.6..1.0
   watermark?: WatermarkSettings;
+  /** Phase 145: Optional photoId to grade & export directly from cached 16-bit Linear RGB16F buffer. */
+  photoId?: string;
 }
 
 function mimeForFormat(format: ExportFormat): { mime: string; ext: string } {
@@ -68,11 +71,14 @@ export async function renderRecipeToJpegBlob(
   maxEdge = 4096,
   options?: ExportRenderOptions
 ): Promise<Blob> {
-  const img = await loadHtmlImage(imageUrl);
+  const raw16 = options?.photoId ? await loadRaw16Buffer(options.photoId).catch(() => null) : null;
+  const img = raw16 ? null : await loadHtmlImage(imageUrl);
+  const srcW = raw16 ? raw16.width : img!.naturalWidth;
+  const srcH = raw16 ? raw16.height : img!.naturalHeight;
   const limitEdge = options?.maxEdge !== undefined ? options.maxEdge : maxEdge;
   const { w, h } = computeExportDimensions(
-    img.naturalWidth,
-    img.naturalHeight,
+    srcW,
+    srcH,
     limitEdge,
     recipe.crop?.rotate90 ?? 0,
     recipe.crop
@@ -89,7 +95,14 @@ export async function renderRecipeToJpegBlob(
       const parsedLut = await loadCubeLutById(recipe.lut.path).catch(() => null);
       if (parsedLut) renderer.setLut3D(parsedLut);
     }
-    renderer.uploadImage(img, true);
+    let uploaded16 = false;
+    if (raw16) {
+      uploaded16 = renderer.uploadFloat16Buffer(raw16.data, raw16.width, raw16.height, raw16.isLinear, raw16.channels);
+    }
+    if (!uploaded16) {
+      const fallbackImg = img ?? (await loadHtmlImage(imageUrl));
+      renderer.uploadImage(fallbackImg, true);
+    }
     renderer.render(recipe, "off", w / h);
 
     // Composite watermark on a 2D canvas if enabled

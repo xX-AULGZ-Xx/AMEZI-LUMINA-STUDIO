@@ -733,6 +733,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </label>
 
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "1fr 1fr",
+                        gap: 10,
+                        padding: "10px 12px",
+                        borderRadius: 8,
+                        background: "rgba(56, 189, 248, 0.06)",
+                        border: "1px solid rgba(56, 189, 248, 0.2)",
+                      }}
+                    >
+                      <div>
+                        <label className="label-sm" style={{ display: "block", marginBottom: 4 }}>
+                          Display Color Space (16-bit PC)
+                        </label>
+                        <select
+                          className="select"
+                          value={settings.displayColorSpace ?? "auto"}
+                          onChange={(e) =>
+                            void patchSettings({
+                              displayColorSpace: e.target.value as "auto" | "srgb" | "display-p3",
+                            })
+                          }
+                        >
+                          <option value="auto">Auto (Detect P3 / sRGB Monitor)</option>
+                          <option value="srgb">sRGB (Standard)</option>
+                          <option value="display-p3">Display P3 (Wide Gamut)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="label-sm" style={{ display: "block", marginBottom: 4 }}>
+                          GPU Display Bit-Depth
+                        </label>
+                        <select
+                          className="select"
+                          value={settings.displayBitDepth ?? "auto"}
+                          onChange={(e) =>
+                            void patchSettings({
+                              displayBitDepth: e.target.value as "auto" | "10bit" | "8bit",
+                            })
+                          }
+                        >
+                          <option value="auto">Auto (10-bit Float if supported)</option>
+                          <option value="10bit">10-bit / RGBA16F Output</option>
+                          <option value="8bit">8-bit + IGN TPDF Dithering</option>
+                        </select>
+                      </div>
+                    </div>
+
                     {cacheStats && (() => {
                       const bd = cacheStats.breakdown ?? {
                         raw16: { files: 0, mb: 0 },

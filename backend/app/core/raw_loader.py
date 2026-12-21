@@ -964,7 +964,19 @@ def ensure_proxy_and_thumbnail(
 
 
 _PROXY16_CACHE_LOCK = threading.Lock()
-_PROXY16_MAX_ITEMS = 12
+
+
+def _get_proxy16_ram_limit() -> int:
+    """Phase 144: Smart Auto-Scale 16-bit RAM cache capacity based on available system RAM."""
+    ram_gb = get_available_ram_gb()
+    if ram_gb < 6.0:
+        return 4
+    if ram_gb < 12.0:
+        return 8
+    return 14
+
+
+_PROXY16_MAX_ITEMS = _get_proxy16_ram_limit()
 _PROXY16_RAM_CACHE: OrderedDict[tuple[str, int, str, int], tuple[int, int, bytes, str]] = OrderedDict()
 # Phase 64 + Phase 67: Separate 2-item RAM LRU for >3200px 1:1 Zoom buffers so 120-144MB buffers
 # never evict the fast 2048px Filmstrip browsing cache or bloat disk with 150MB .npy files.
@@ -1566,7 +1578,7 @@ def load_proxy16_rgba_float16(
     cache_key = (file_hash, int(max_edge), profile_key, ch)
     is_full_zoom = int(max_edge) > 3200
     target_cache = _FULL16_RAM_CACHE if is_full_zoom else _PROXY16_RAM_CACHE
-    target_limit = _FULL16_MAX_ITEMS if is_full_zoom else _PROXY16_MAX_ITEMS
+    target_limit = _FULL16_MAX_ITEMS if is_full_zoom else _get_proxy16_ram_limit()
 
     if not force_redecode:
         with _PROXY16_CACHE_LOCK:
@@ -1593,29 +1605,42 @@ def load_proxy16_rgba_float16(
         # Phase 34 + Phase 64 + Phase 65: Versioned v3 disk cache up to 3200px; >3200px stays RAM-only
         lin_cache = linear16_cache_path(cache_dir, file_hash, max_edge)
         img_f32: np.ndarray | None = None
+        fast_result: tuple[int, int, bytes, str] | None = None
         if not is_full_zoom and not force_redecode and lin_cache.exists():
-            loaded = np.load(lin_cache).astype(np.float32)
-            # Only reuse cached array if it meets requested resolution (prevents old 1600px cache from softening 2048px!)
-            if max(loaded.shape[:2]) >= int(max_edge) - 8:
-                img_f32 = loaded
-        if img_f32 is None:
-            # Phase 122: Decode directly at requested max_edge (never silently decode 6144px during Fit browsing!).
-            # 1:1 full-resolution DCB decode runs strictly on-demand when the user zooms into 100%.
-            img_f32 = load_raw_linear_scene(src_path, max_edge=int(max_edge), raw_settings=raw_settings)
-            if not is_full_zoom:
-                np.save(lin_cache, img_f32.astype(np.float16))
-                maybe_auto_prune_disk_cache(cache_dir)
-        h, w = img_f32.shape[:2]
-        if max(h, w) > max_edge:
-            scale = max_edge / float(max(h, w))
-            interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
-            img_f32 = cv2.resize(
-                img_f32,
-                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                interpolation=interp,
-            )
+            loaded_raw = np.load(lin_cache)
+            lh, lw = loaded_raw.shape[:2]
+            if max(lh, lw) >= int(max_edge) - 8:
+                # Phase 144: Zero-copy float16 fast-path (skips float16->float32->float16 round-trip!)
+                if loaded_raw.dtype == np.float16 and loaded_raw.ndim == 3 and loaded_raw.shape[2] == 3 and max(lh, lw) <= int(max_edge):
+                    if ch == 3:
+                        fast_result = (lw, lh, np.ascontiguousarray(loaded_raw).tobytes(), "linear")
+                    else:
+                        rgba = np.ones((lh, lw, 4), dtype=np.float16)
+                        rgba[..., :3] = loaded_raw
+                        fast_result = (lw, lh, rgba.tobytes(), "linear")
+                else:
+                    img_f32 = loaded_raw.astype(np.float32)
+        if fast_result is not None:
+            result = fast_result
+        else:
+            if img_f32 is None:
+                # Phase 122: Decode directly at requested max_edge (never silently decode 6144px during Fit browsing!).
+                # 1:1 full-resolution DCB decode runs strictly on-demand when the user zooms into 100%.
+                img_f32 = load_raw_linear_scene(src_path, max_edge=int(max_edge), raw_settings=raw_settings)
+                if not is_full_zoom:
+                    np.save(lin_cache, img_f32.astype(np.float16))
+                    maybe_auto_prune_disk_cache(cache_dir)
             h, w = img_f32.shape[:2]
-        result = (w, h, _pack_float16_bytes(img_f32, ch, clip_max=65000.0), "linear")
+            if max(h, w) > max_edge:
+                scale = max_edge / float(max(h, w))
+                interp = cv2.INTER_LANCZOS4 if scale >= 0.45 else cv2.INTER_AREA
+                img_f32 = cv2.resize(
+                    img_f32,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=interp,
+                )
+                h, w = img_f32.shape[:2]
+            result = (w, h, _pack_float16_bytes(img_f32, ch, clip_max=65000.0), "linear")
     else:
         # Phase 31: Load directly from source file (or cached proxy8) without bloated 16-bit PNGs
         load_src = src_path if src_path.exists() else (cache_dir / f"{file_hash}_proxy8.jpg")

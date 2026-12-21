@@ -65,7 +65,11 @@ import {
   paintLiveBrushSegment,
 } from "../engine/maskRasterizer";
 import { blendPresetSafely } from "../engine/presetBlend";
-import { WebGLDevelopEngine, buildMonotoneSplineEvaluator } from "../engine/webglDevelop";
+import {
+  WebGLDevelopEngine,
+  buildMonotoneSplineEvaluator,
+  type DisplayOutputCapabilities,
+} from "../engine/webglDevelop";
 import {
   computeAutoWbFromCanvas,
   kelvinOffsetBetween,
@@ -454,6 +458,7 @@ export const DevelopView: React.FC = () => {
   const splitDragRef = useRef(false);
   const effectiveCompare: "off" | "split" | "side-by-side" | "before" = holdBefore ? "before" : compareMode;
   const [is16BitActive, setIs16BitActive] = useState(false);
+  const [displayCaps, setDisplayCaps] = useState<DisplayOutputCapabilities | null>(null);
   const [hdrFallbackReason, setHdrFallbackReason] = useState<string | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
   const [rawDecodeRev, setRawDecodeRev] = useState(0);
@@ -823,16 +828,22 @@ export const DevelopView: React.FC = () => {
   const previewMaxEdge = studioSettings.rawPreviewMaxEdge || 2048;
   const precacheRadius = studioSettings.precacheRadius ?? 2;
   const autoRawCaptureSharpening = studioSettings.autoRawCaptureSharpening ?? true;
+  const displayColorSpace = studioSettings.displayColorSpace ?? "auto";
+  const displayBitDepth = studioSettings.displayBitDepth ?? "auto";
   const hdZoomLoadedRef = useRef<string | null>(null);
   const [hdZoomStatus, setHdZoomStatus] = useState<"idle" | "loading" | "ready">("idle");
   const [loadedFitKey, setLoadedFitKey] = useState<string | null>(null);
 
   useEffect(() => {
     engineRef.current?.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+    if (engineRef.current) {
+      const caps = engineRef.current.configureDisplayOutput(displayColorSpace, displayBitDepth);
+      setDisplayCaps(caps);
+    }
     if (canvasRef.current && canvasRef.current.width > 0) {
       renderViewport(getLatestRecipe());
     }
-  }, [autoRawCaptureSharpening]);
+  }, [autoRawCaptureSharpening, displayColorSpace, displayBitDepth]);
   const [lensProfiles, setLensProfiles] = useState<
     { id: string; make: string; name: string; source: string }[]
   >([]);
@@ -1782,6 +1793,8 @@ export const DevelopView: React.FC = () => {
       canvasRef.current.height = res.height;
       setContentSize({ width: res.width, height: res.height });
       engineRef.current.setAutoRawCaptureSharpening(autoRawCaptureSharpening);
+      const caps = engineRef.current.configureDisplayOutput(displayColorSpace, displayBitDepth);
+      setDisplayCaps(caps);
       engineRef.current.uploadFloat16Buffer(res.data, res.width, res.height, res.isLinear, true, res.channels);
       setIs16BitActive(true);
       setHdrFallbackReason(null);
@@ -1847,12 +1860,39 @@ export const DevelopView: React.FC = () => {
     };
   }, [activeItem?.id, rawDecodeRev, previewMaxEdge]);
 
-  // Phase 67: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
-  // warm _FULL16_RAM_CACHE on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
-  // Phase 67 + 130: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
-  // warm _FULL16_RAM_CACHE (4096px) on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
   const expectedFitKey = activeItem ? `${activeItem.id}:${rawDecodeRev}` : null;
   const wants1to1 = zoomPan.zoom !== "fit" && zoomPan.effectiveScale >= 0.75;
+
+  // Phase 144: Predictive Adjacent N+1 Float16 Preload — 350ms after current photo settles at Fit,
+  // silently fetch next photo's 2048px RGB16F buffer into client LRU so stepping forward is instant (~15ms)!
+  useEffect(() => {
+    if (!activeItem || !is16BitActive || loadedFitKey !== expectedFitKey || wants1to1) return;
+    if (precacheRadius <= 0 || items.length < 2) return;
+    const curIdx = items.findIndex((it) => it.id === activeItem.id);
+    if (curIdx < 0 || curIdx + 1 >= items.length) return;
+    const nextItem = items[curIdx + 1];
+    if (!nextItem || nextItem.id === activeItem.id) return;
+    const targetEdge = previewMaxEdge || 2048;
+    const nextRaw = nextItem.recipe?.raw ?? defaultRecipe().raw!;
+    if (studioApi.hasCachedProxy16(nextItem.id, targetEdge, nextRaw.profile, nextRaw.profileAmount ?? 1.0)) {
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      studioApi
+        .fetchProxy16(nextItem.id, targetEdge, nextRaw.profile, nextRaw.profileAmount ?? 1.0, ctrl.signal)
+        .catch(() => {
+          // Best-effort silent background preload
+        });
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [activeItem?.id, items, is16BitActive, loadedFitKey, expectedFitKey, wants1to1, precacheRadius, previewMaxEdge]);
+
+  // Phase 67 + 130: Silent Backend Idle 1:1 Pre-Warm — 400ms after Fit preview of the CURRENT photo settles,
+  // warm _FULL16_RAM_CACHE (4096px) on backend (zero HTTP bytes / zero VRAM until user actually zooms in!)
 
   useEffect(() => {
     if (!activeItem || !is16BitActive || aiBuffer16 || loadedFitKey !== expectedFitKey) return;
@@ -4044,7 +4084,7 @@ export const DevelopView: React.FC = () => {
                 style={{ fontSize: 9.5, padding: "2px 6px" }}
                 title={
                   is16BitActive
-                    ? "16-bit Precision RAW Pipeline (WebGL2 RGBA16F)"
+                    ? `16-bit Precision RAW Pipeline (WebGL2 RGB16F · ${displayCaps?.fbo16Bit ? "RGBA16F Optical FBO" : "RGBA8 FBO"} · 1024×1 Float Curve · ${displayCaps?.activeBitDepth ?? 8}-bit ${displayCaps?.activeSpace === "display-p3" ? "Display P3" : "sRGB"} Output)`
                     : hdrFallbackReason
                       ? `8-bit fallback: ${hdrFallbackReason}`
                       : "8-bit Standard Image Pipeline"
@@ -4053,7 +4093,15 @@ export const DevelopView: React.FC = () => {
                 {rawLoading
                   ? "16b..."
                   : is16BitActive
-                    ? "16-BIT"
+                    ? displayCaps?.activeBitDepth === 10
+                      ? displayCaps.activeSpace === "display-p3"
+                        ? "16-BIT · 10b P3"
+                        : "16-BIT · 10b"
+                      : displayCaps?.activeSpace === "display-p3"
+                        ? "16-BIT · P3"
+                        : displayCaps?.fbo16Bit
+                          ? "16-BIT · F16"
+                          : "16-BIT"
                     : `${(activeItem?.fileName.split(".").pop() ?? "IMG").toUpperCase()} 8b`}
               </span>
               <select

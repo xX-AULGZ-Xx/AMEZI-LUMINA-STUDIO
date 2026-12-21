@@ -10,6 +10,7 @@ import {
   deletePersistedPhoto,
   loadAllPersistedPhotos,
   savePersistedPhoto,
+  saveRaw16Buffer,
   updatePersistedPhotoMeta,
 } from "../services/libraryDb";
 import { demosaicRawOnPc, uploadPhotoToPc } from "../services/pcHybridClient";
@@ -886,15 +887,20 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
         throw new Error("Original RAW file not available on device");
       }
 
-      const decodedBlob = await demosaicRawOnPc({
+      const { previewBlob, raw16 } = await demosaicRawOnPc({
         serverUrl: state.pcHybrid.serverUrl,
         pin: state.pcHybrid.pin,
         blob: rawBlob,
         fileName: photo.fileName,
         maxEdge: state.rawEngine.previewMaxEdge,
+        requestFloat16: true,
       });
 
-      const nextUrl = URL.createObjectURL(decodedBlob);
+      if (raw16) {
+        await saveRaw16Buffer(photoId, raw16);
+      }
+
+      const nextUrl = URL.createObjectURL(previewBlob);
       set((s) => ({
         photos: s.photos.map((p) => {
           if (p.id !== photoId) return p;
@@ -902,12 +908,20 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
             ...p,
             previewUrl: nextUrl,
             rawSource: "pc_demosaic",
+            hasRaw16Buffer: Boolean(raw16),
+            wbKelvin: raw16?.wbKelvin ?? p.wbKelvin,
+            wbTint: raw16?.wbTint ?? p.wbTint,
           };
-          void savePersistedPhoto(updated, decodedBlob);
+          void savePersistedPhoto(updated, previewBlob);
           return updated;
         }),
       }));
-      get().showToast(`16-bit PC RAW decoded: ${photo.fileName}`, "success");
+      get().showToast(
+        raw16
+          ? `True 16-bit PC RAW (+3 EV) ready: ${photo.fileName}`
+          : `16-bit PC RAW decoded: ${photo.fileName}`,
+        "success"
+      );
       return true;
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : "PC RAW Demosaic failed", "error");
@@ -938,6 +952,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
           maxEdge: state.exportSettings.maxEdge,
           format: "jpeg",
           quality: state.exportSettings.quality / 100,
+          photoId: photo.id,
           watermark:
             state.exportSettings.watermark.mode !== "off" ? state.exportSettings.watermark : undefined,
         });
@@ -1033,6 +1048,7 @@ export const useMobileStore = create<MobileStoreState>((set, get) => ({
           maxEdge: useWm ? state.exportSettings.maxEdge : 4096,
           format: "jpeg",
           quality: state.exportSettings.quality / 100,
+          photoId: photo.id,
           watermark: useWm ? state.exportSettings.watermark : undefined,
         });
       } else {

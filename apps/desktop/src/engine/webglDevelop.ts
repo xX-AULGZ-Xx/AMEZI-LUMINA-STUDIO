@@ -40,6 +40,34 @@ function rotatePrimaryVec(
   ];
 }
 
+const _f32View = new Float32Array(1);
+const _u32View = new Uint32Array(_f32View.buffer);
+
+/** Fast IEEE-754 float32 -> float16 bit-packing for RGBA16F LUT uploads (zero 8-bit quantization). */
+function float32ToFloat16(val: number): number {
+  _f32View[0] = val;
+  const x = _u32View[0];
+  const sign = (x >> 16) & 0x8000;
+  let exp = ((x >> 23) & 0xff) - 127 + 15;
+  let mant = (x >> 13) & 0x03ff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x0400) >> (1 - exp);
+    return sign | mant;
+  }
+  if (exp >= 31) return sign | 0x7c00;
+  return sign | (exp << 10) | mant;
+}
+
+export interface DisplayOutputCapabilities {
+  activeSpace: "srgb" | "display-p3";
+  activeBitDepth: 8 | 10;
+  fbo16Bit: boolean;
+  lut16Bit: boolean;
+  monitorP3: boolean;
+  supports10BitBuffer: boolean;
+}
+
 function buildCalibrationMatrix(cal: CalibrationSettings): Float32Array {
   const rVec = rotatePrimaryVec([1, 0, 0], cal.redHue, cal.redSat);
   const gVec = rotatePrimaryVec([0, 1, 0], cal.greenHue, cal.greenSat);
@@ -165,6 +193,9 @@ uniform vec3 u_grainParams; // amount, size, roughness
 uniform int u_grainStyle;   // 0=fine, 1=silver_rich, 2=soft, 3=cubic, 4=harsh, 5=color_negative
 uniform float u_grainColor; // 0..100 RGB dye-cloud chroma
 uniform vec2 u_canvasSize;
+uniform int u_isFinalPass;         // Phase 144: 1=screen output, 0=RGBA16F FBO intermediate
+uniform int u_displayColorSpace;   // Phase 144: 0=sRGB, 1=Display P3
+uniform float u_ditherStep;        // Phase 144: 1/255 (8-bit) or 1/1023 (10-bit/16F)
 uniform int u_hasCalibration;
 uniform mat3 u_calMat;
 uniform float u_calShadowsTint;
@@ -1190,12 +1221,28 @@ void main() {
     col = vec3(1.0, 0.14, 0.14);
   }
 
-  // Phase 117: Endpoint-gated 1-LSB IGN TPDF Dithering (eliminates 8-bit sky/backdrop banding)
-  float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-  float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
-  float tpdf = (ign1 + ign2 - 1.0) * (0.5 / 255.0);
-  vec3 dMask = step(vec3(0.002), col) * step(col, vec3(0.998));
-  outColor = vec4(clamp(col + tpdf * dMask, 0.0, 1.0), 1.0);
+  // Phase 144: Only apply display color space & output dithering on the final screen pass
+  // (keep intermediate RGBA16F optical FBO strictly unquantized sRGB float16!)
+  if (u_isFinalPass == 1) {
+    if (u_displayColorSpace == 1) {
+      vec3 cClamped = clamp(col, 0.0, 1.0);
+      vec3 lin = mix(cClamped / 12.92, pow((cClamped + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), cClamped));
+      const mat3 M_SRGB_TO_P3 = mat3(
+        0.822462, 0.033194, 0.017083,
+        0.177538, 0.966806, 0.072397,
+        0.000000, 0.000000, 0.910520
+      );
+      vec3 p3Lin = clamp(M_SRGB_TO_P3 * lin, 0.0, 1.0);
+      col = mix(p3Lin * 12.92, 1.055 * pow(p3Lin, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), p3Lin));
+    }
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+    float tpdf = (ign1 + ign2 - 1.0) * (0.5 * u_ditherStep);
+    vec3 dMask = step(vec3(0.002), col) * step(col, vec3(0.998));
+    outColor = vec4(clamp(col + tpdf * dMask, 0.0, 1.0), 1.0);
+  } else {
+    outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  }
 }
 `;
 
@@ -1253,6 +1300,8 @@ uniform float u_split;
 uniform vec4 u_sharpParams;     // amount(0..100), radius(0.5..3.0), threshold(0..100), haloSuppress(0..100)
 uniform vec3 u_presenceParams;  // texture(-100..100), structure(-100..100), clarity(-100..100)
 uniform vec3 u_denoiseParams;   // luminanceNR(0..100), luminanceDetail(0..100), colorNR(0..100)
+uniform int u_displayColorSpace; // Phase 144: 0=sRGB, 1=Display P3
+uniform float u_ditherStep;      // Phase 144: 1/255 (8-bit) or 1/1023 (10-bit/16F)
 in vec2 v_uv;
 out vec4 outColor;
 
@@ -1554,10 +1603,21 @@ void main() {
     col = clamp(vec3(1.0) - (vec3(1.0) - col) * (vec3(1.0) - fl), 0.0, 1.0);
   }
 
-  // Phase 117: Endpoint-gated 1-LSB IGN TPDF Dithering (eliminates 8-bit sky/backdrop banding)
+  // Phase 144: Display P3 transform + bit-depth-aware 1-LSB IGN TPDF Dithering
+  if (u_displayColorSpace == 1) {
+    vec3 cClamped = clamp(col, 0.0, 1.0);
+    vec3 lin = mix(cClamped / 12.92, pow((cClamped + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), cClamped));
+    const mat3 M_SRGB_TO_P3 = mat3(
+      0.822462, 0.033194, 0.017083,
+      0.177538, 0.966806, 0.072397,
+      0.000000, 0.000000, 0.910520
+    );
+    vec3 p3Lin = clamp(M_SRGB_TO_P3 * lin, 0.0, 1.0);
+    col = mix(p3Lin * 12.92, 1.055 * pow(p3Lin, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), p3Lin));
+  }
   float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
-  float tpdf = (ign1 + ign2 - 1.0) * (0.5 / 255.0);
+  float tpdf = (ign1 + ign2 - 1.0) * (0.5 * u_ditherStep);
   vec3 dMask = step(vec3(0.002), col) * step(col, vec3(0.998));
   outColor = vec4(clamp(col + tpdf * dMask, 0.0, 1.0), 1.0);
 }
@@ -1721,9 +1781,16 @@ export class WebGLDevelopEngine {
   private lensProfV2 = 0;
   private maskOverlayIdx = -1;
   private maskOverlayMode: "red" | "bw" = "red";
-  private curveBuffer = new Uint8Array(256 * 4);
-  private profileLutBuffer = new Uint8Array(256 * 4);
-  private beforeMatchLutBuffer = new Uint8Array(256 * 4);
+  private curveBuffer = new Uint16Array(1024 * 4);
+  private profileLutBuffer = new Uint16Array(256 * 4);
+  private beforeMatchLutBuffer = new Uint16Array(256 * 4);
+  private supportsFloatFbo = false;
+  private displayColorSpace: "srgb" | "display-p3" = "srgb";
+  private displayBitDepth: 8 | 10 = 8;
+  private requestedDisplaySpace: "auto" | "srgb" | "display-p3" = "auto";
+  private requestedBitDepth: "auto" | "10bit" | "8bit" = "auto";
+  private monitorP3 = false;
+  private supports10BitBuffer = false;
   private profileMat = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
   private profileGamma = 1.0;
   private profileContrast = 1.0;
@@ -1805,6 +1872,33 @@ export class WebGLDevelopEngine {
     gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
     this.postVao = pVao;
 
+    // Phase 144: Probe 16-bit float render target support for Optical FBOs (zero 8-bit Glow/Halation clipping)
+    const hasExtFloat = Boolean(
+      gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")
+    );
+    const probeFbo = (useF16: boolean): boolean => {
+      if (!useF16) return false;
+      const f = gl.createFramebuffer()!;
+      const t = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 2, 2, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(f);
+      gl.deleteTexture(t);
+      return ok;
+    };
+    this.supportsFloatFbo = probeFbo(hasExtFloat);
+    this.monitorP3 =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(color-gamut: p3)").matches;
+    this.supports10BitBuffer = typeof (gl as unknown as { drawingBufferStorage?: unknown }).drawingBufferStorage === "function";
+
+    const fboIntFmt = this.supportsFloatFbo ? gl.RGBA16F : gl.RGBA;
+    const fboPxType = this.supportsFloatFbo ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
     const mkFbo = (): [WebGLFramebuffer, WebGLTexture] => {
       const fbo = gl.createFramebuffer()!;
       const tex = gl.createTexture()!;
@@ -1813,7 +1907,7 @@ export class WebGLDevelopEngine {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, fboIntFmt, 2, 2, 0, gl.RGBA, fboPxType, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1846,17 +1940,19 @@ export class WebGLDevelopEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const hOne = float32ToFloat16(1.0);
     for (let i = 0; i < 256; i++) {
-      this.profileLutBuffer[i * 4 + 0] = i;
-      this.profileLutBuffer[i * 4 + 1] = i;
-      this.profileLutBuffer[i * 4 + 2] = i;
-      this.profileLutBuffer[i * 4 + 3] = 255;
-      this.beforeMatchLutBuffer[i * 4 + 0] = i;
-      this.beforeMatchLutBuffer[i * 4 + 1] = i;
-      this.beforeMatchLutBuffer[i * 4 + 2] = i;
-      this.beforeMatchLutBuffer[i * 4 + 3] = 255;
+      const hv = float32ToFloat16(i / 255);
+      this.profileLutBuffer[i * 4 + 0] = hv;
+      this.profileLutBuffer[i * 4 + 1] = hv;
+      this.profileLutBuffer[i * 4 + 2] = hv;
+      this.profileLutBuffer[i * 4 + 3] = hOne;
+      this.beforeMatchLutBuffer[i * 4 + 0] = hv;
+      this.beforeMatchLutBuffer[i * 4 + 1] = hv;
+      this.beforeMatchLutBuffer[i * 4 + 2] = hv;
+      this.beforeMatchLutBuffer[i * 4 + 3] = hOne;
     }
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.profileLutBuffer);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.HALF_FLOAT, this.profileLutBuffer);
     this.profileTex = ptex;
 
     const otex = gl.createTexture()!;
@@ -1873,7 +1969,7 @@ export class WebGLDevelopEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.beforeMatchLutBuffer);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.HALF_FLOAT, this.beforeMatchLutBuffer);
     this.beforeMatchTex = bmtex;
 
     const emptyMask = new Uint8Array([0, 0, 0, 0]);
@@ -1952,6 +2048,7 @@ export class WebGLDevelopEngine {
   ): void {
     if (width <= 0 || height <= 0 || data.length !== width * height * 3) return;
     const gl = this.gl;
+    while (gl.getError() !== gl.NO_ERROR) {}
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
     gl.activeTexture(gl.TEXTURE9);
     gl.bindTexture(gl.TEXTURE_2D, this.tileTex);
@@ -2353,17 +2450,18 @@ export class WebGLDevelopEngine {
 
   setBeforeCameraMatchLut(lut256: number[][] | null): void {
     if (lut256 && lut256.length === 256) {
+      const hOne = float32ToFloat16(1.0);
       for (let i = 0; i < 256; i++) {
-        this.beforeMatchLutBuffer[i * 4 + 0] = Math.round(Math.max(0, Math.min(1, lut256[i][0])) * 255);
-        this.beforeMatchLutBuffer[i * 4 + 1] = Math.round(Math.max(0, Math.min(1, lut256[i][1])) * 255);
-        this.beforeMatchLutBuffer[i * 4 + 2] = Math.round(Math.max(0, Math.min(1, lut256[i][2])) * 255);
-        this.beforeMatchLutBuffer[i * 4 + 3] = 255;
+        this.beforeMatchLutBuffer[i * 4 + 0] = float32ToFloat16(Math.max(0, Math.min(1, lut256[i][0])));
+        this.beforeMatchLutBuffer[i * 4 + 1] = float32ToFloat16(Math.max(0, Math.min(1, lut256[i][1])));
+        this.beforeMatchLutBuffer[i * 4 + 2] = float32ToFloat16(Math.max(0, Math.min(1, lut256[i][2])));
+        this.beforeMatchLutBuffer[i * 4 + 3] = hOne;
       }
       const gl = this.gl;
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
       gl.activeTexture(gl.TEXTURE4);
       gl.bindTexture(gl.TEXTURE_2D, this.beforeMatchTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.beforeMatchLutBuffer);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.HALF_FLOAT, this.beforeMatchLutBuffer);
       this.hasBeforeMatchLut = true;
     } else {
       this.hasBeforeMatchLut = false;
@@ -2398,17 +2496,18 @@ export class WebGLDevelopEngine {
     this.profileScale = params.scale ?? 1.0;
 
     if (params.lut256 && params.lut256.length === 256) {
+      const hOne = float32ToFloat16(1.0);
       for (let i = 0; i < 256; i++) {
-        this.profileLutBuffer[i * 4 + 0] = Math.round(Math.max(0, Math.min(1, params.lut256[i][0])) * 255);
-        this.profileLutBuffer[i * 4 + 1] = Math.round(Math.max(0, Math.min(1, params.lut256[i][1])) * 255);
-        this.profileLutBuffer[i * 4 + 2] = Math.round(Math.max(0, Math.min(1, params.lut256[i][2])) * 255);
-        this.profileLutBuffer[i * 4 + 3] = 255;
+        this.profileLutBuffer[i * 4 + 0] = float32ToFloat16(Math.max(0, Math.min(1, params.lut256[i][0])));
+        this.profileLutBuffer[i * 4 + 1] = float32ToFloat16(Math.max(0, Math.min(1, params.lut256[i][1])));
+        this.profileLutBuffer[i * 4 + 2] = float32ToFloat16(Math.max(0, Math.min(1, params.lut256[i][2])));
+        this.profileLutBuffer[i * 4 + 3] = hOne;
       }
       const gl = this.gl;
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.profileTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.profileLutBuffer);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.HALF_FLOAT, this.profileLutBuffer);
       this.hasProfileLut = true;
     } else {
       this.hasProfileLut = false;
@@ -2460,9 +2559,11 @@ export class WebGLDevelopEngine {
     this.fboHeight = h;
     const bw = Math.max(8, Math.round(w / 4));
     const bh = Math.max(8, Math.round(h / 4));
+    const intFmt = this.supportsFloatFbo ? gl.RGBA16F : gl.RGBA;
+    const pxType = this.supportsFloatFbo ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
     const resizeTex = (tex: WebGLTexture, tw: number, th: number) => {
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, gl.RGBA, pxType, null);
     };
     resizeTex(this.fboMainTex, w, h);
     resizeTex(this.fboBloomATex, bw, bh);
@@ -2470,20 +2571,93 @@ export class WebGLDevelopEngine {
     resizeTex(this.fboHalATex, bw, bh);
   }
 
-  /** Phase 75: Shrink optical FBO textures back to 2x2 when unused to return GPU VRAM immediately. */
+  /** Phase 75 + 144: Shrink optical FBO textures back to 2x2 when unused to return GPU VRAM immediately. */
   releaseOpticalFbos(): void {
     if (this.fboWidth <= 2 && this.fboHeight <= 2) return;
     const gl = this.gl;
     this.fboWidth = 2;
     this.fboHeight = 2;
+    const intFmt = this.supportsFloatFbo ? gl.RGBA16F : gl.RGBA;
+    const pxType = this.supportsFloatFbo ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
     const shrink = (tex: WebGLTexture) => {
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, 2, 2, 0, gl.RGBA, pxType, null);
     };
     shrink(this.fboMainTex);
     shrink(this.fboBloomATex);
     shrink(this.fboBloomBTex);
     shrink(this.fboHalATex);
+  }
+
+  /** Phase 144: Configure 10-bit Float Backbuffer & Display P3 output safely with automatic hardware fallback. */
+  configureDisplayOutput(
+    space: "auto" | "srgb" | "display-p3" = "auto",
+    bitDepth: "auto" | "10bit" | "8bit" = "auto"
+  ): DisplayOutputCapabilities {
+    this.requestedDisplaySpace = space;
+    this.requestedBitDepth = bitDepth;
+    const gl = this.gl as WebGL2RenderingContext & {
+      drawingBufferColorSpace?: string;
+      drawingBufferStorage?: (sizedFormat: number, width: number, height: number) => void;
+    };
+
+    const wantP3 = space === "display-p3" || (space === "auto" && this.monitorP3);
+    let activeSpace: "srgb" | "display-p3" = "srgb";
+    if (wantP3 && "drawingBufferColorSpace" in gl) {
+      try {
+        gl.drawingBufferColorSpace = "display-p3";
+        if (gl.drawingBufferColorSpace === "display-p3") {
+          activeSpace = "display-p3";
+        }
+      } catch {
+        activeSpace = "srgb";
+      }
+    } else if ("drawingBufferColorSpace" in gl) {
+      try {
+        gl.drawingBufferColorSpace = "srgb";
+      } catch {
+        // ignore
+      }
+    }
+    this.displayColorSpace = activeSpace;
+
+    const want10Bit =
+      bitDepth === "10bit" &&
+      this.supports10BitBuffer &&
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(dynamic-range: high)").matches;
+    let activeBitDepth: 8 | 10 = 8;
+    const w = Math.max(1, gl.canvas.width || 2);
+    const h = Math.max(1, gl.canvas.height || 2);
+    if (want10Bit && typeof gl.drawingBufferStorage === "function") {
+      try {
+        while (gl.getError() !== gl.NO_ERROR) {}
+        gl.drawingBufferStorage(gl.RGBA16F, w, h);
+        if (gl.getError() === gl.NO_ERROR) {
+          activeBitDepth = 10;
+        } else {
+          gl.drawingBufferStorage(gl.RGBA8, w, h);
+          while (gl.getError() !== gl.NO_ERROR) {}
+          activeBitDepth = 8;
+        }
+      } catch {
+        activeBitDepth = 8;
+      }
+    }
+    this.displayBitDepth = activeBitDepth;
+    return this.getPipelineCapabilities();
+  }
+
+  getPipelineCapabilities(): DisplayOutputCapabilities {
+    return {
+      activeSpace: this.displayColorSpace,
+      activeBitDepth: this.displayBitDepth,
+      fbo16Bit: this.supportsFloatFbo,
+      lut16Bit: true,
+      monitorP3: this.monitorP3,
+      supports10BitBuffer: this.supports10BitBuffer,
+    };
   }
 
   /** Phase 75: Shrink local mask textures back to 1x1 when a photo has no active local masks. */
@@ -2637,6 +2811,7 @@ export class WebGLDevelopEngine {
       );
     }
     const gl = this.gl;
+    while (gl.getError() !== gl.NO_ERROR) {}
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
     const targetTex = isOriginal ? this.origTexture : this.texture;
     gl.bindTexture(gl.TEXTURE_2D, targetTex);
@@ -2673,19 +2848,22 @@ export class WebGLDevelopEngine {
     const evalG = buildMonotoneSplineEvaluator(tc.g);
     const evalB = buildMonotoneSplineEvaluator(tc.b);
 
-    for (let i = 0; i < 256; i++) {
-      const x = i / 255;
+    const hOne = float32ToFloat16(1.0);
+    for (let i = 0; i < 1024; i++) {
+      const x = i / 1023;
       const m = evalRgb(x);
-      this.curveBuffer[i * 4 + 0] = Math.round(evalR(m) * 255);
-      this.curveBuffer[i * 4 + 1] = Math.round(evalG(m) * 255);
-      this.curveBuffer[i * 4 + 2] = Math.round(evalB(m) * 255);
-      this.curveBuffer[i * 4 + 3] = Math.round(evalLuma(x) * 255);
+      this.curveBuffer[i * 4 + 0] = float32ToFloat16(Math.max(0, Math.min(1, evalR(m))));
+      this.curveBuffer[i * 4 + 1] = float32ToFloat16(Math.max(0, Math.min(1, evalG(m))));
+      this.curveBuffer[i * 4 + 2] = float32ToFloat16(Math.max(0, Math.min(1, evalB(m))));
+      this.curveBuffer[i * 4 + 3] = float32ToFloat16(Math.max(0, Math.min(1, evalLuma(x))));
     }
     const gl = this.gl;
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    while (gl.getError() !== gl.NO_ERROR) {}
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.curveBuffer);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 1024, 1, 0, gl.RGBA, gl.HALF_FLOAT, this.curveBuffer);
+    void hOne;
   }
 
   samplePixel(nx: number, ny: number): [number, number, number] {
@@ -3056,17 +3234,23 @@ export class WebGLDevelopEngine {
     gl.uniform1i(u("u_grainStyle"), gStyleIdx);
     gl.uniform1f(u("u_grainColor"), fx?.grainColor ?? 0);
     gl.uniform2f(u("u_canvasSize"), Math.max(1, gl.canvas.width), Math.max(1, gl.canvas.height));
+    const dispSpaceInt = this.displayColorSpace === "display-p3" ? 1 : 0;
+    const ditherStep = this.displayBitDepth === 10 ? 1.0 / 1023.0 : 1.0 / 255.0;
+    gl.uniform1i(u("u_displayColorSpace"), dispSpaceInt);
+    gl.uniform1f(u("u_ditherStep"), ditherStep);
 
     if (!needOptical) {
       if (!fastInteractive && !cropEditing && this.fboWidth > 2) {
         this.releaseOpticalFbos();
       }
+      gl.uniform1i(u("u_isFinalPass"), 1);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return;
     }
 
-    // Pass 1: Render main Develop image into fboMain
+    // Pass 1: Render main Develop image into RGBA16F fboMain (unquantized intermediate)
+    gl.uniform1i(u("u_isFinalPass"), 0);
     const w = Math.max(1, gl.canvas.width);
     const h = Math.max(1, gl.canvas.height);
     const bw = Math.max(8, Math.round(w / 4));
@@ -3218,6 +3402,8 @@ export class WebGLDevelopEngine {
       structVal,
       clarVal
     );
+    gl.uniform1i(ou("u_displayColorSpace"), dispSpaceInt);
+    gl.uniform1f(ou("u_ditherStep"), ditherStep);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }

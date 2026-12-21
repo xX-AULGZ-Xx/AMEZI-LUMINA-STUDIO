@@ -754,7 +754,7 @@ export interface ExportSettings {
   subfolder?: string | null;
   conflictMode?: "unique" | "overwrite" | "skip";
   seqStart?: number;
-  format: "jpeg" | "webp" | "png" | "tiff8" | "tiff16";
+  format: "jpeg" | "webp" | "png" | "png16" | "tiff8" | "tiff16";
   quality: number;
   limitFileSizeKb?: number | null;
   filenameTemplate: string;
@@ -769,7 +769,7 @@ export interface ExportSettings {
   dpi?: number;
   outputSharpening: "none" | "screen" | "print" | "matte" | "glossy";
   sharpeningAmount?: "low" | "standard" | "high";
-  colorSpace: "sRGB" | "AdobeRGB" | "DisplayP3";
+  colorSpace: "sRGB" | "DisplayP3" | "AdobeRGB" | "ProPhotoRGB";
   metadataMode?: "all" | "copyright" | "strip";
   copyright?: string;
   creator?: string;

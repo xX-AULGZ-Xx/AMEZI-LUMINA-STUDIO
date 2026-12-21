@@ -469,7 +469,7 @@ class ExportSettings(BaseModel):
     subfolder: str | None = None
     conflictMode: Literal["unique", "overwrite", "skip"] = "unique"
     seqStart: int = Field(default=1, ge=0, le=999999)
-    format: Literal["jpeg", "webp", "png", "tiff8", "tiff16"] = "jpeg"
+    format: Literal["jpeg", "webp", "png", "png16", "tiff8", "tiff16"] = "jpeg"
     quality: int = Field(default=92, ge=1, le=100)
     limitFileSizeKb: int | None = Field(default=None, ge=20, le=50000)
     filenameTemplate: str = "{orig}_{seq}"
@@ -484,7 +484,7 @@ class ExportSettings(BaseModel):
     dpi: int = Field(default=300, ge=36, le=1200)
     outputSharpening: Literal["none", "screen", "print", "matte", "glossy"] = "screen"
     sharpeningAmount: Literal["low", "standard", "high"] = "standard"
-    colorSpace: Literal["sRGB", "AdobeRGB", "DisplayP3"] = "sRGB"
+    colorSpace: Literal["sRGB", "DisplayP3", "AdobeRGB", "ProPhotoRGB"] = "sRGB"
     metadataMode: Literal["all", "copyright", "strip"] = "all"
     copyright: str = ""
     creator: str = ""

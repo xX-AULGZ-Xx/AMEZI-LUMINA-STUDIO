@@ -18,6 +18,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from app.core.export_16bit import encode_png16_bytes, encode_tiff16_bytes
+from app.core.icc_profiles import convert_srgb_to_export_space_f32, get_icc_profile_bytes
 from app.core.raw_loader import (
     get_available_ram_gb,
     is_raw_file,
@@ -258,6 +260,7 @@ def _encode_with_size_limit(
     limit_kb: int | None,
     dpi: int,
     exif_bytes: bytes | None,
+    icc_profile: bytes | None = None,
 ) -> bytes:
     """Encode JPEG or WebP, binary-searching quality if limit_kb is set."""
     def _encode_q(q: int) -> bytes:
@@ -267,6 +270,8 @@ def _encode_with_size_limit(
             save_kwargs["subsampling"] = 0 if q >= 90 else 2
         if exif_bytes:
             save_kwargs["exif"] = exif_bytes
+        if icc_profile:
+            save_kwargs["icc_profile"] = icc_profile
         pil_img.save(buf, format=fmt, **save_kwargs)
         return buf.getvalue()
 
@@ -394,7 +399,7 @@ def _resolve_output_path(item: dict[str, Any], settings: ExportSettings, seq: in
             out_dir = out_dir / rsub
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    ext_map = {"jpeg": "jpg", "webp": "webp", "png": "png", "tiff8": "tiff", "tiff16": "tiff"}
+    ext_map = {"jpeg": "jpg", "webp": "webp", "png": "png", "png16": "png", "tiff8": "tiff", "tiff16": "tiff"}
     ext = ext_map.get(settings.format, "jpg")
     effective_seq = settings.seqStart + max(0, seq - 1)
     raw_out_path = out_dir / _format_filename(
@@ -527,44 +532,50 @@ def _finalize_and_save_recipe(
             halo_suppression=50.0,
         )
 
-    # 3. Color Space transform (sRGB -> AdobeRGB or Display P3)
-    if settings.colorSpace == "AdobeRGB":
-        lin = np.power(np.clip(out, 0.0, 1.0), 2.2)
-        adobe_lin = np.clip(np.tensordot(lin, SRGB_TO_ADOBERGB.T, axes=1), 0.0, 1.0)
-        del lin
-        out = np.power(adobe_lin, 1.0 / 2.2)
-        del adobe_lin
-    elif settings.colorSpace == "DisplayP3":
-        lin = np.power(np.clip(out, 0.0, 1.0), 2.2)
-        p3_lin = np.clip(np.tensordot(lin, SRGB_TO_DISPLAYP3.T, axes=1), 0.0, 1.0)
-        del lin
-        out = np.power(p3_lin, 1.0 / 2.2)
-        del p3_lin
+    # 3. Color Space transform (exact float32 sRGB -> DisplayP3 / AdobeRGB / ProPhotoRGB)
+    out = convert_srgb_to_export_space_f32(out, settings.colorSpace)
+    icc_bytes = get_icc_profile_bytes(settings.colorSpace)
 
     # 4. Watermark
     out = _apply_watermark(out, settings)
 
     exif_bytes = _build_exif_bytes(src_path, settings)
 
-    # 5. Encode & Save
+    # 5. Encode & Save (True 16-bit TIFF16 / PNG16 with embedded ICC + DPI + Lossless Compression)
     if settings.format == "tiff16":
-        u16_bgr = cv2.cvtColor(np.clip(out * 65535.0, 0, 65535).astype(np.uint16), cv2.COLOR_RGB2BGR)
-        ok_enc, enc_buf = cv2.imencode(".tif", u16_bgr)
-        if ok_enc:
-            out_path.write_bytes(enc_buf.tobytes())
-        else:
-            cv2.imwrite(str(out_path), u16_bgr)
-        del u16_bgr
+        u16_rgb = np.clip(np.round(out * 65535.0), 0, 65535).astype(np.uint16)
+        tiff_bytes = encode_tiff16_bytes(
+            u16_rgb,
+            dpi=settings.dpi,
+            icc_profile=icc_bytes,
+            copyright_text=settings.copyright or None,
+            compress=True,
+        )
+        out_path.write_bytes(tiff_bytes)
+        del u16_rgb, tiff_bytes
+    elif settings.format == "png16":
+        u16_rgb = np.clip(np.round(out * 65535.0), 0, 65535).astype(np.uint16)
+        png16_bytes = encode_png16_bytes(
+            u16_rgb,
+            dpi=settings.dpi,
+            icc_profile=icc_bytes,
+            icc_name=settings.colorSpace,
+            exif_bytes=exif_bytes,
+        )
+        out_path.write_bytes(png16_bytes)
+        del u16_rgb, png16_bytes
     elif settings.format == "tiff8":
         u8 = float32_to_uint8_dithered(out)
-        save_kw: dict[str, Any] = {"dpi": (settings.dpi, settings.dpi)}
+        save_kw: dict[str, Any] = {"dpi": (settings.dpi, settings.dpi), "icc_profile": icc_bytes}
         if exif_bytes:
             save_kw["exif"] = exif_bytes
         Image.fromarray(u8, mode="RGB").save(out_path, format="TIFF", **save_kw)
         del u8
     elif settings.format == "png":
         u8 = float32_to_uint8_dithered(out)
-        Image.fromarray(u8, mode="RGB").save(out_path, format="PNG", dpi=(settings.dpi, settings.dpi))
+        Image.fromarray(u8, mode="RGB").save(
+            out_path, format="PNG", dpi=(settings.dpi, settings.dpi), icc_profile=icc_bytes
+        )
         del u8
     elif settings.format == "webp":
         u8 = float32_to_uint8_dithered(out)
@@ -575,6 +586,7 @@ def _finalize_and_save_recipe(
             settings.limitFileSizeKb,
             settings.dpi,
             exif_bytes,
+            icc_profile=icc_bytes,
         )
         out_path.write_bytes(raw_bytes)
         del u8, raw_bytes
@@ -587,6 +599,7 @@ def _finalize_and_save_recipe(
             settings.limitFileSizeKb,
             settings.dpi,
             exif_bytes,
+            icc_profile=icc_bytes,
         )
         out_path.write_bytes(raw_bytes)
         del u8, raw_bytes
@@ -894,8 +907,8 @@ def prepare_gpu_export_payload(
       runs DirectML GPU AI + Develop at the early-resized target edge and returns ready lossless PNG.
     """
     for s in settings_list:
-        if s.format == "tiff16" or getattr(s, "aiUpscale", "none") == "2x":
-            return {"fallback": True, "reason": "tiff16_or_upscale"}
+        if s.format in ("tiff16", "png16") or getattr(s, "aiUpscale", "none") == "2x":
+            return {"fallback": True, "reason": "16bit_or_upscale"}
 
     src_path = Path(item["filePath"])
     if not src_path.exists():

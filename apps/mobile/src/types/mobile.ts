@@ -61,6 +61,9 @@ export interface MobilePhoto {
   rawFilePath?: string;
   isRaw?: boolean;
   rawSource?: RawPreviewSource;
+  hasRaw16Buffer?: boolean;
+  wbKelvin?: number | null;
+  wbTint?: number | null;
   cameraModel?: string;
   exifSummary?: string;
   rating: number;

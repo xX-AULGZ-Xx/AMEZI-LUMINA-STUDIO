@@ -52,6 +52,7 @@ import {
   type ImmichAlbum,
 } from "../services/immichService";
 import { checkForMobileUpdate, MOBILE_APP_VERSION, type MobileUpdateInfo } from "../services/mobileUpdater";
+import { clearAllRaw16Buffers, getRaw16CacheStats } from "../services/libraryDb";
 import { syncPresetsFromPc, testPcServerConnection } from "../services/pcHybridClient";
 import { parseQrPairingPayload } from "../services/qrPairing";
 import { useMobileStore } from "../stores/mobileStore";
@@ -94,6 +95,14 @@ export const SettingsPage: React.FC = () => {
   const [albums, setAlbums] = useState<ImmichAlbum[]>([]);
   const [newAlbumName, setNewAlbumName] = useState("");
   const [testingPc, setTestingPc] = useState(false);
+  const [raw16Cache, setRaw16Cache] = useState<{ count: number; totalMb: number; maxItems: number }>({
+    count: 0,
+    totalMb: 0,
+    maxItems: 15,
+  });
+  useEffect(() => {
+    void getRaw16CacheStats().then(setRaw16Cache);
+  }, []);
   const [syncingPresets, setSyncingPresets] = useState(false);
   const [models, setModels] = useState<OnnxModelInfo[]>([]);
   const [dlProgress, setDlProgress] = useState<Record<string, number>>({});
@@ -961,6 +970,41 @@ export const SettingsPage: React.FC = () => {
                       }
                       label={<Typography variant="body2">Auto-Decode RAW to 16-bit on PC when connected</Typography>}
                     />
+
+                    <Stack
+                      direction="row"
+                      alignItems="center"
+                      justifyContent="space-between"
+                      sx={{
+                        px: 1.25,
+                        py: 0.75,
+                        borderRadius: 1.5,
+                        bgcolor: "rgba(56, 189, 248, 0.08)",
+                        border: "1px solid rgba(56, 189, 248, 0.22)",
+                      }}
+                    >
+                      <Box>
+                        <Typography variant="caption" sx={{ fontWeight: 700, display: "block" }}>
+                          Offline 16-bit RAW Cache (Smart LRU)
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10.5 }}>
+                          {raw16Cache.count}/{raw16Cache.maxItems} photos · {raw16Cache.totalMb} MB
+                        </Typography>
+                      </Box>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        disabled={raw16Cache.count === 0}
+                        onClick={async () => {
+                          await clearAllRaw16Buffers();
+                          setRaw16Cache(await getRaw16CacheStats());
+                          showToast("Cleared offline 16-bit RAW cache", "success");
+                        }}
+                        sx={{ fontSize: 11, py: 0.25 }}
+                      >
+                        Clear
+                      </Button>
+                    </Stack>
 
                     <FormControlLabel
                       control={
