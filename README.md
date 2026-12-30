@@ -1,10 +1,23 @@
-# AMEZI Lumina Studio (`v2.9.9`) & Mobile (`v1.8.7`)
+# AMEZI Lumina Studio (`v3.0.0`) & Mobile (`v1.9.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, **Pro Layout Studio (Adobe Ps/Ai-style Freeform Canvas & 3D Typography)**, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v2.9.9` · Mobile `v1.8.7`)
+## Key Highlights (Desktop `v3.0.0` · Mobile `v1.9.0`)
+
+### Capture One Classic Highlight Engine, RAW Engine Process v7, Complete Export EXIF & Native Rust `wgpu` Core (`v3.0.0` · `mobile-v1.9.0`)
+- **Capture One Classic Highlight Engine & Exposure Balance (Phases 146–148, 154–156):**
+  - Replaced Stage 2 display-space subtraction with a **Strictly Monotonic C¹ Rational Shoulder** (`Highlights -100..0`) and **Smooth Monotonic White Ceiling Pull** (`Whites -100..0`) — eliminating the ~85% flat grey histogram spike while keeping white dresses, lace, and skin speculars clean and luminous across Desktop WebGL2, Native Rust `wgpu`, Python Batch Export, Local Masks, and Mobile WebGL2.
+  - Calibrated **`-0.75 EV` Natural Linear Baseline + Shadow-Toe Protection** with **Filmic Shoulder `knee = 0.66`** and **`Camera Match v7` (`_cam_curve256_v7.npy`)** so `Reset All (0.00 EV)` opens balanced without overexposing highlights or crushing deep shadows.
+- **RAW Engine Process v7 (Phase 157):**
+  - Added Lightroom-style **`Process Version` selector** inside **RAW & Profile**: **`v7` Capture One Classic (Default)**, **`v6` Balanced Film**, **`v5` Legacy** — synced across all 4 engines.
+  - Upgraded LibRaw highlight headroom from `+3 EV` (`bright=0.125`) → **`+4 EV` (`bright=0.0625`, `×16.0` float32)** (`LINEAR16_CACHE_VER = "v7"`), full 16-bit **`DHT → DCB+Enhance → AHD`** demosaic for 1:1 Zoom & Export, **Shadow-Aware ISO Chroma NR**, and **Skin-First Mixed-Light Cast Guard** inside `ProPhoto → sRGB`.
+- **Complete EXIF Preservation for RAW & JPEG Exports (`exif_writer.py`, Phase 158):**
+  - Extracts real camera metadata from RAW files (`.CR2/.ARW/.NEF/.DNG/.RAF/.RW2`) via `exifread` (Make, Model, Lens, ISO, Shutter, f-stop, Focal Length, DateTimeOriginal, GPS), preserves `ExifIFD` & `GPSInfo` sub-IFDs on JPEG re-saves, stamps `Software = "AMEZI Lumina Studio"`, and forces **`Orientation = 1`** to prevent double-rotation.
+- **Tauri v2 + Native Rust `wgpu` Foundation (`crates/lumina-gpu`, Phases 149–153):**
+  - Built side-by-side **DX12 / Vulkan 32-bit float** GPU engine (`develop_c1.wgsl`, workgroup-atomic `histogram.wgsl`, YCbCr bilateral denoise & dual-radius OLPF sharpen `detail.wgsl`, `local_masks.wgsl`, and lossless 16-bit RGB TIFF exporter `export.rs`) — **9/9 DX12 tests passing** while keeping Electron + WebGL2 100% intact.
+  - Fixed topbar layout (`studio.css`) so the `0/1` preview-queue pill never overlaps the `Backdrop` tab.
 
 ### PC 16-bit Engine v2.0 & Mobile True 16-bit PC RAW Decode v2.0 (`v2.9.9` · `mobile-v1.8.7`)
 - **True End-to-End 16-bit Float WebGL2 Pipeline (`webglDevelop.ts`):**

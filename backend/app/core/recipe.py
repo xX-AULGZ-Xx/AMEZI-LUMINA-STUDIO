@@ -153,6 +153,7 @@ class ColorTransferSettings(BaseModel):
 
 
 class RawSettings(BaseModel):
+    processVersion: Literal["v7", "v6", "v5"] = "v7"
     profile: str = "pro_standard"
     baseCurve: Literal["film_standard", "film_high_contrast", "film_extra_shadow", "linear"] = "film_standard"
     profileAmount: float = Field(default=1.0, ge=0.0, le=1.5)

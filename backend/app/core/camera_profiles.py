@@ -927,9 +927,9 @@ def fit_camera_match_3d_lut(
 
 
 def _filmic_to_srgb_np(lin: np.ndarray) -> np.ndarray:
-    """Exact match to WebGL2 filmicToSrgb and ColorToneStage Hue-Exact Filmic Shoulder."""
+    """Exact match to WebGL2/wgpu filmicToSrgb and ColorToneStage Hue-Exact Filmic Shoulder (Phase 154)."""
     lin_pos = np.maximum(lin.astype(np.float32, copy=False), 0.0)
-    knee = 0.76
+    knee = 0.66
     span = 1.0 - knee
     over_c = np.maximum(lin_pos - knee, 0.0)
     rgb_chan = np.where(lin_pos > knee, knee + span * (over_c / (over_c + span)), lin_pos)
@@ -1009,8 +1009,35 @@ def fit_camera_match_curve256(
         rq = np.maximum.accumulate(np.clip(rq, 0.0, 1.0))
         sq[0], sq[-1] = 0.0, 1.0
         rq[0] = min(rq[0], 0.015)
-        rq[-1] = max(rq[-1], 0.98)
-        return np.clip(np.interp(grid, sq, rq), 0.0, 1.0).astype(np.float32)
+        rq[-1] = max(rq[-1], 0.985)
+        curve = np.clip(np.interp(grid, sq, rq), 0.0, 1.0).astype(np.float32)
+
+        # Phase 154 Camera Match v7 — Balanced Capture One Film Standard (no sky/dress overexposure):
+        # 1) Tighten local upward slope above grid > 0.30 so bright skies/white clothes never spike hot
+        dg = 1.0 / 255.0
+        for i in range(1, 256):
+            if grid[i] > 0.30:
+                max_step = 1.30 * dg
+                if curve[i] > curve[i - 1] + max_step:
+                    curve[i] = curve[i - 1] + max_step
+
+        # 2) Blend upper highlights (grid > 0.44) gently toward natural filmic anchor & keep slope >= 0.36
+        filmic_anchor = (grid + 0.03 * np.sin(np.pi * grid) * (1.0 - grid)).astype(np.float32)
+        t_hi = np.clip((grid - 0.44) / 0.56, 0.0, 1.0)
+        w_hi = t_hi * t_hi * (3.0 - 2.0 * t_hi)
+        curve = curve * (1.0 - 0.90 * w_hi) + np.minimum(curve, filmic_anchor) * (0.90 * w_hi)
+        curve[-1] = min(max(float(curve[-1]), 0.985), 0.995)
+        for i in range(254, -1, -1):
+            min_step = (0.36 if i >= 120 else 0.08) * dg
+            ceiling = curve[i + 1] - min_step
+            if curve[i] > ceiling:
+                curve[i] = max(0.0, ceiling)
+        # Light 3-tap smooth across mid-to-highlight join while pinning endpoints
+        c_start, c_end = float(curve[0]), float(curve[-1])
+        c_pad = np.pad(curve, (1, 1), mode="edge")
+        curve = np.convolve(c_pad, np.array([0.25, 0.50, 0.25], dtype=np.float32), mode="valid").astype(np.float32)
+        curve[0], curve[-1] = c_start, c_end
+        return np.maximum.accumulate(np.clip(curve, 0.0, 1.0)).astype(np.float32)
 
     master_luma = _fit_1d_curve(src_y, ref_y)
     chan_lut = np.zeros((256, 3), dtype=np.float32)
@@ -1093,9 +1120,9 @@ def get_camera_profile_params(
         params["saturation"] = 1.03
         return params
 
-    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW v6 -> sRGB camera JPEG
+    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW v7 -> sRGB camera JPEG
     if profile_id == "camera_match":
-        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v5.npy") if (cache_dir and file_hash) else None
+        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v7.npy") if (cache_dir and file_hash) else None
         if cache_path is not None and cache_path.exists():
             try:
                 cached = np.load(cache_path).astype(np.float32)

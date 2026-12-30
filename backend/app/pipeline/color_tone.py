@@ -423,6 +423,7 @@ class ColorToneStage(PipelineStage):
         # 1-4. TRUE SCENE-REFERRED LINEAR BASIC CONTROLS (BEFORE display clipping or camera profile!)
         # When is_linear=True, img contains unclipped linear RAW [0.0 .. 4.0+] so pulling
         # Exposure/Highlights recovers real highlight detail instead of turning white into grey!
+        raw_clip_w: np.ndarray | float = 0.0
         if is_linear or any(
             abs(v) > 1e-4
             for v in (b.temperature, b.tint, b.exposure, b.highlights, b.shadows, b.whites, b.blacks)
@@ -432,14 +433,33 @@ class ColorToneStage(PipelineStage):
             if abs(b.temperature) > 1e-4 or abs(b.tint) > 1e-4:
                 lin = apply_bradford_wb(lin, b.temperature, b.tint)
 
+            # Phase 146 + 147: Capture Pre-Exposure sensor values + Stage 1A Partial-Channel Highlight Reconstruction
+            raw_luma = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+            raw_min_ch = np.min(lin, axis=-1)
+            raw_max_ch = np.max(lin, axis=-1)
+            raw_mid_ch = lin[..., 0] + lin[..., 1] + lin[..., 2] - raw_min_ch - raw_max_ch
+            raw_achrom = 1.0 - _smoothstep(0.04, 0.22, (raw_max_ch - raw_min_ch) / np.maximum(raw_luma, 1e-4))
+            raw_clip_w = (
+                _smoothstep(1.45, 2.80, raw_min_ch) if is_linear else _smoothstep(0.92, 0.995, raw_min_ch)
+            ) * raw_achrom
+
+            # Stage 1A: Partial-Channel Skin / Warm Lamp / Sky Reconstruction (prevents single-channel flat blobs)
+            if is_linear and (b.highlights < -1.0 or b.whites < -1.0):
+                part_gate = _smoothstep(0.85, 1.45, raw_max_ch) * (1.0 - _smoothstep(0.95, 1.45, raw_min_ch))
+                rec_amt = float(np.clip(max(-b.highlights, -b.whites) / 100.0, 0.0, 1.0)) * part_gate
+                soft_cap = (raw_mid_ch * 1.45 + 0.25)[..., None]
+                recon = np.minimum(lin, np.maximum(lin * 0.82, soft_cap))
+                w_rec = (0.45 * rec_amt)[..., None]
+                lin = (lin * (1.0 - w_rec) + recon * w_rec).astype(np.float32, copy=False)
+
             if abs(b.exposure) > 1e-4:
-                # Phase 123: Capture One / Lightroom Hybrid Filmic Exposure (exact 1:1 parity with WebGL2 & Mobile)
+                # Phase 123 + Phase 146: Smooth Hybrid Filmic Exposure (exact 1:1 parity with WebGL2 & Mobile)
                 ev_val = float(b.exposure)
-                y0 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                y0 = raw_luma
                 if ev_val > 0.0:
-                    toe_keep = _smoothstep(0.0005, 0.018, y0)
-                    anchor_amt = 0.62 * min(ev_val / 2.0, 1.0)
-                    hi_taper = _smoothstep(0.28, 1.10, y0) * 0.28 * min(ev_val / 2.5, 1.0)
+                    toe_keep = _smoothstep(0.0002, 0.024, y0)
+                    anchor_amt = 0.44 * min(ev_val / 2.0, 1.0)
+                    hi_taper = _smoothstep(0.26, 1.20, y0) * 0.24 * min(ev_val / 2.5, 1.0)
                     eff_ev = ev_val * ((1.0 - anchor_amt) + anchor_amt * toe_keep) * (1.0 - hi_taper)
                     lin = lin * np.power(2.0, eff_ev, dtype=np.float32)[..., None]
                     y1 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
@@ -453,7 +473,14 @@ class ColorToneStage(PipelineStage):
                     sh_desat = (0.06 * min(-ev_val / 2.5, 1.0) * (1.0 - _smoothstep(0.002, 0.025, y1)))[..., None]
                     lin = np.maximum(lin * (1.0 - sh_desat) + y1[..., None] * sh_desat, 0.0)
 
-            if any(abs(v) > 1e-4 for v in (b.highlights, b.shadows, b.whites, b.blacks)):
+            pv_str = str(getattr(recipe.raw, "processVersion", "v7") or "v7")
+            if is_linear and pv_str == "v7":
+                # Phase 156/157: Process v7 Capture One Natural -0.75 EV Linear Baseline + Shadow-Toe Protection
+                y_base = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
+                base_sh_cushion = 1.0 - 0.28 * (1.0 - _smoothstep(0.002, 0.035, y_base))
+                lin = lin * np.power(2.0, -0.75 * base_sh_cushion, dtype=np.float32)[..., None]
+
+            if any(abs(v) > 1e-4 for v in (b.highlights, b.shadows, b.whites, b.blacks)) or (is_linear and b.exposure > 0.6):
                 # Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
                 # Edge-aware illumination-guided Highlights/Shadows + clean 4-zone separation
                 # + Peak Specular Guard + True Linear Black-Point Toe Pivot.
@@ -469,31 +496,33 @@ class ColorToneStage(PipelineStage):
 
                 ev = np.zeros_like(p_luma)
 
-                # Zone 1: Highlights (-100..+100) — Capture One-Style Tight Highlight Recovery (zero midtone muddying)
-                if abs(b.highlights) > 1e-4:
-                    hi_w = _smoothstep(0.42, 0.74, p_guide)
-                    if b.highlights < 0.0:
-                        min_ch = np.min(lin, axis=-1)
-                        max_ch = np.max(lin, axis=-1)
-                        achrom = 1.0 - _smoothstep(0.04, 0.22, (max_ch - min_ch) / np.maximum(lin_luma, 1e-4))
-                        clip_w = (
-                            _smoothstep(1.05, 2.10, min_ch) if is_linear else _smoothstep(0.86, 0.98, min_ch)
-                        ) * achrom
-                        spec_guard = (
-                            1.0 - (0.12 if is_linear else 0.20) * _smoothstep(0.78, 0.95, p_luma)
-                        ) * (1.0 - (0.68 if is_linear else 0.65) * clip_w)
-                        hi_reach = 2.75 if is_linear else 2.15
-                        ev += (b.highlights / 100.0) * hi_reach * hi_w * spec_guard
-                        if detail is not None:
-                            ev += (-b.highlights / 100.0) * 0.50 * hi_w * np.clip(detail, -0.25, 0.25)
-                    else:
-                        ev += (b.highlights / 100.0) * 1.45 * hi_w
-
-                # Zone 2: Whites (-100..+100) — Strict Upper-Quarter White Point (0.0 on skin midtones, full on sRGB 0.85..RAW+)
-                if abs(b.whites) > 1e-4:
-                    wh_w = _smoothstep(0.46, 0.70, p_luma)
-                    wh_gain = 1.40 if b.whites > 0.0 else 1.35
-                    ev += (b.whites / 100.0) * wh_gain * wh_w
+                # Zone 1: Capture One Classic Highlight (-100..+100) — Strictly Monotonic C1 Rational Shoulder
+                # g'(x) = 1 / (1 + a*x)^2 > 0 EVERYWHERE: ZERO inversion, ZERO grey spike, ZERO edge halo, clean whites!
+                if b.highlights < -1e-4 or b.whites < -1e-4:
+                    y0 = np.maximum(lin_luma, 1e-6)
+                    y_cur = y0.copy()
+                    if b.highlights < -1e-4:
+                        h_amt = float(np.clip(-b.highlights / 100.0, 0.0, 1.0))
+                        ev_bonus = (
+                            min(0.55, (float(b.exposure) - 0.25) * 0.25)
+                            if (is_linear and b.exposure > 0.25)
+                            else 0.0
+                        )
+                        xh = np.maximum(0.0, y_cur - 0.20)
+                        ah = ((1.10 + ev_bonus) if is_linear else 0.90) * h_amt
+                        y_cur = np.minimum(y_cur, 0.20) + xh / (1.0 + ah * xh)
+                    if b.whites < -1e-4:
+                        # Zone 2: Stronger Smooth Monotonic White Ceiling Pull
+                        w_amt = float(np.clip(-b.whites / 100.0, 0.0, 1.0))
+                        xw = np.maximum(0.0, y_cur - 0.12)
+                        y_cur = np.minimum(y_cur, 0.12) + xw * (1.0 - 0.44 * w_amt) / (1.0 + 0.42 * w_amt * xw)
+                    lin *= (y_cur / y0)[..., None]
+                    lin_luma = y_cur
+                    p_luma = lin_luma / (lin_luma + 0.5)
+                if b.highlights > 1e-4:
+                    ev += (b.highlights / 100.0) * 1.35 * _smoothstep(0.30, 0.82, p_luma)
+                if b.whites > 1e-4:
+                    ev += (b.whites / 100.0) * 1.40 * _smoothstep(0.38, 0.82, p_luma)
 
                 # Zone 3: Shadows (-100..+100) — Filmic Black-Toe Anchored Shadow Lift + Local Contrast
                 if abs(b.shadows) > 1e-4:
@@ -522,27 +551,33 @@ class ColorToneStage(PipelineStage):
                         toe_lift = (b.blacks / 100.0) * 0.014 * (1.0 - _smoothstep(0.0, 0.22, p_luma))
                         lin = lin + toe_lift[..., None]
 
-                # Phase 116: Chroma-Gated Highlight Saturation Preservation (keeps recovered blue skies rich
-                # like Capture One while keeping neutral white clouds strictly neutral!)
-                if b.highlights < -5.0:
-                    rec_str = min(1.0, (-b.highlights - 5.0) / 95.0)
-                    hi_ch_w = _smoothstep(0.40, 0.76, p_luma) * (1.0 - 0.65 * _smoothstep(0.84, 0.96, p_luma))
+                # Phase 148: Delicate Chroma-Gated Highlight Saturation (Capture One cerulean skies, pure white dresses)
+                if b.highlights < -5.0 or b.whites < -15.0:
+                    rec_str = float(np.clip(max(-b.highlights - 5.0, (-b.whites - 15.0) * 0.7) / 95.0, 0.0, 1.0))
+                    hi_ch_w = _smoothstep(0.36, 0.78, p_luma) * (1.0 - 0.65 * _smoothstep(0.84, 0.96, p_luma))
                     lin_y2 = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)
                     chroma_span = (np.max(lin, axis=-1) - np.min(lin, axis=-1)) / np.maximum(lin_y2, 1e-4)
                     chroma_gate = _smoothstep(0.06, 0.28, chroma_span)
-                    sat_boost = (1.0 + 0.20 * rec_str * hi_ch_w * chroma_gate)[..., None]
+                    sat_boost = (1.0 + 0.16 * rec_str * hi_ch_w * chroma_gate)[..., None]
                     lin = np.maximum(lin_y2[..., None] + (lin - lin_y2[..., None]) * sat_boost, 0.0)
 
-                # Deep-shadow chroma stabilization when lifting strong +Shadows
-                if b.shadows > 15.0:
-                    sh_str = min(1.0, (b.shadows - 15.0) / 85.0)
-                    sh_ch_w = (1.0 - _smoothstep(0.003, 0.045, p_luma))[..., None]
+                # Phase 146: Deep-shadow chroma stabilization when lifting strong +Shadows OR pushing +Exposure in dark scenes
+                sh_noise_str = max(
+                    min(1.0, (b.shadows - 10.0) / 90.0) if b.shadows > 10.0 else 0.0,
+                    min(0.75, (float(b.exposure) - 0.6) / 2.4) if (is_linear and b.exposure > 0.6) else 0.0,
+                )
+                if sh_noise_str > 1e-3:
+                    sh_ch_w = (1.0 - _smoothstep(0.002, 0.055, p_luma))[..., None]
                     lin_ys = np.maximum(0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2], 0.0)[..., None]
-                    lin = lin * (1.0 - 0.14 * sh_str * sh_ch_w) + lin_ys * (0.14 * sh_str * sh_ch_w)
+                    lin = lin * (1.0 - 0.26 * sh_noise_str * sh_ch_w) + lin_ys * (0.26 * sh_noise_str * sh_ch_w)
 
-            # Phase 122c: Hue-Exact Max-Channel Filmic Shoulder + Soft Specular White Rolloff (knee = 0.76)
-            # Eliminates green/yellow hue skew when raising +Exposure on skin & warm highlights!
-            knee = 0.76
+            # Phase 157: Process Version Filmic Shoulder (v7=0.66, v6=0.74, v5=0.80)
+            if pv_str == "v5":
+                knee, s0, s1 = 0.80, 1.60, 4.00
+            elif pv_str == "v6":
+                knee, s0, s1 = 0.74, 1.40, 3.80
+            else:
+                knee, s0, s1 = 0.66, 1.15, 3.20
             span = 1.0 - knee
             lin_pos = np.maximum(lin, 0.0)
             over_c = np.maximum(lin_pos - knee, 0.0)
@@ -551,12 +586,12 @@ class ColorToneStage(PipelineStage):
             over_m = np.maximum(max_ch - knee, 0.0)
             m_mapped = np.where(max_ch > knee, knee + span * (over_m / (over_m + span)), max_ch)
             rgb_hue_exact = lin_pos * (m_mapped / max_ch)
-            w_spec = np.clip(_smoothstep(1.15, 3.20, max_ch), 0.0, 1.0)
+            w_spec = np.clip(_smoothstep(s0, s1, max_ch), 0.0, 1.0)
             lin = rgb_hue_exact * (1.0 - w_spec) + rgb_chan * w_spec
             img = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
-        # 4a. Phase 125: Capture One Base Curve (Film Standard / High Contrast / Extra Shadow / Linear)
-        # Applied on Linear RAWs when profile != "camera_match" and profileAmount > 0 (100% parity with WebGL2 & Mobile)
+        # 4a. Phase 125 + 147: Capture One Base Curve (auto-relaxes upward highlight boost on -Hi / -Wh)
+        hi_relax = float(np.clip(max(-b.highlights, -b.whites) / 100.0, 0.0, 1.0))
         src_path = Path(ctx.metadata["src_path"]) if ctx.metadata.get("src_path") else None
         cache_dir = Path(ctx.metadata["cache_dir"]) if ctx.metadata.get("cache_dir") else None
         camera_model = ctx.metadata.get("camera_model")
@@ -573,12 +608,15 @@ class ColorToneStage(PipelineStage):
                 bc = np.clip(bc + 0.075 * sh_w, 0.0, 1.0)
                 bc = np.clip(bc + 0.030 * np.sin(np.pi * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0)
             else:
-                # film_standard (Capture One signature balanced filmic base curve)
                 bc = np.power(c0, 0.88)
                 bc = np.clip(bc + 0.055 * np.sin(np.pi * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0)
+            if hi_relax > 1e-3:
+                bc_up = np.maximum(bc - c0, 0.0)
+                bc = bc - bc_up * (0.60 * hi_relax * _smoothstep(0.52, 0.88, c0))
             img = bc.astype(np.float32, copy=False)
 
-        # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery & Base Curve
+        # 4b. Apply Camera Profile AFTER linear highlight/shadow recovery & Base Curve (with Highlight Auto-Relaxation)
+        pre_prof = img.copy() if hi_relax > 1e-3 else None
         img = apply_camera_profile(
             img,
             eff_profile,
@@ -588,6 +626,12 @@ class ColorToneStage(PipelineStage):
             file_hash=ctx.image_hash or None,
             camera_model=camera_model,
         )
+        if pre_prof is not None:
+            prof_up = np.maximum(img - pre_prof, 0.0)
+            img = np.clip(img - prof_up * (0.60 * hi_relax * _smoothstep(0.52, 0.88, pre_prof)), 0.0, 1.0).astype(
+                np.float32, copy=False
+            )
+            del pre_prof
 
         # 4c. Camera Calibration (3x3 white-balance-preserving linear RGB primary matrix + Shadows Tint)
         cal = recipe.calibration

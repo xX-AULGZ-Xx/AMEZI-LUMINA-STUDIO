@@ -488,12 +488,8 @@ def apply_local_masks(
                 p_luma = luma / (luma + 0.5)
                 ev = np.zeros_like(p_luma)
                 if abs(adj.highlights) > 1e-4:
-                    hi_w = _smoothstep(0.32, 0.66, p_luma)
-                    if adj.highlights < 0.0:
-                        spec_guard = 1.0 - 0.22 * _smoothstep(0.76, 0.94, p_luma)
-                        ev += (adj.highlights / 100.0) * 1.65 * hi_w * spec_guard
-                    else:
-                        ev += (adj.highlights / 100.0) * 1.30 * hi_w
+                    hi_w = _smoothstep(0.30, 0.82, p_luma)
+                    ev += (adj.highlights / 100.0) * (1.85 if adj.highlights < 0.0 else 1.35) * hi_w
                 if abs(adj.shadows) > 1e-4:
                     black_anchor = (
                         0.04 + 0.96 * _smoothstep(0.002, 0.025, p_luma)
@@ -503,7 +499,8 @@ def apply_local_masks(
                     sh_w = (1.0 - _smoothstep(0.05, 0.38, p_luma)) * black_anchor
                     ev += (adj.shadows / 100.0) * (1.55 if adj.shadows > 0.0 else 1.25) * sh_w
                 if abs(whites) > 1e-4:
-                    ev += (whites / 100.0) * 1.25 * _smoothstep(0.46, 0.70, p_luma)
+                    wh_gain = 1.35 if whites > 0.0 else 1.85
+                    ev += (whites / 100.0) * wh_gain * _smoothstep(0.38, 0.82, p_luma)
                 if abs(blacks) > 1e-4:
                     ev += (blacks / 100.0) * 1.20 * (1.0 - _smoothstep(0.0, 0.14, p_luma))
                 lin *= np.power(2.0, ev)[..., None]

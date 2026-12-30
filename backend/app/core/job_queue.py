@@ -229,28 +229,14 @@ def _resize_image(out: np.ndarray, settings: ExportSettings) -> np.ndarray:
 
 
 def _build_exif_bytes(src_path: Path, settings: ExportSettings) -> bytes | None:
-    if settings.metadataMode == "strip":
-        return None
-    exif = Image.Exif()
-    if settings.metadataMode == "all":
-        try:
-            with Image.open(src_path) as src_img:
-                src_exif = src_img.getexif()
-                if src_exif:
-                    exif = src_exif
-        except Exception:
-            exif = Image.Exif()
-    if settings.copyright.strip():
-        # EXIF 0x8298 is ASCII-only in Pillow; normalize © -> (c) to prevent '?' corruption
-        exif[0x8298] = settings.copyright.strip().replace("©", "(c)")
-    if settings.creator.strip():
-        exif[0x013B] = settings.creator.strip().replace("©", "(c)")
-    if len(exif) == 0:
-        return None
-    try:
-        return exif.tobytes()
-    except Exception:
-        return None
+    from app.core.exif_writer import build_export_exif_bytes
+
+    return build_export_exif_bytes(
+        src_path=src_path,
+        metadata_mode=settings.metadataMode,
+        copyright_text=settings.copyright,
+        creator_text=settings.creator,
+    )
 
 
 def _encode_with_size_limit(

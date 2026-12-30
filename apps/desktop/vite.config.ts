@@ -26,6 +26,9 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     allowedHosts: true,
+    watch: {
+      ignored: ["**/src-tauri/**", "**/crates/**"],
+    },
     proxy: {
       "/api": "http://127.0.0.1:8765",
       "/ws": {

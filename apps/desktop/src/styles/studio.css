@@ -50,9 +50,9 @@ html, body, #root {
   height: 48px;
   background: linear-gradient(180deg, #21242a 0%, #1b1d22 100%);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   padding: 0 14px;
   gap: 12px;
   flex-shrink: 0;
@@ -161,6 +161,7 @@ html, body, #root {
   display: inline-flex;
   align-items: center;
   justify-self: center;
+  flex-shrink: 0;
   background: #121316;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 9px;

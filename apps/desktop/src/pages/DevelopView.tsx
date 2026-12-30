@@ -79,6 +79,16 @@ import {
   tempSliderToKelvin,
 } from "../engine/whiteBalance";
 import { useZoomPan } from "../hooks/useZoomPan";
+import {
+  getWgpuInfo,
+  isTauriRuntime,
+  pushWgpuRecipe,
+  recipeToWgpuParams,
+  setWgpuView,
+  setWgpuViewportRect,
+  setWgpuVisible,
+  type WgpuCapabilities,
+} from "../services/nativeGpuBridge";
 import { useHistoryStore } from "../stores/historyStore";
 import { computeEffectiveWidths, useLayoutStore } from "../stores/layoutStore";
 import { useStudioStore } from "../stores/studioStore";
@@ -459,6 +469,7 @@ export const DevelopView: React.FC = () => {
   const effectiveCompare: "off" | "split" | "side-by-side" | "before" = holdBefore ? "before" : compareMode;
   const [is16BitActive, setIs16BitActive] = useState(false);
   const [displayCaps, setDisplayCaps] = useState<DisplayOutputCapabilities | null>(null);
+  const [wgpuCaps, setWgpuCaps] = useState<WgpuCapabilities | null>(null);
   const [hdrFallbackReason, setHdrFallbackReason] = useState<string | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
   const [rawDecodeRev, setRawDecodeRev] = useState(0);
@@ -1150,6 +1161,49 @@ export const DevelopView: React.FC = () => {
     contentHeight: contentSize.height,
     disabled: !activeItem,
   });
+
+  // Phase 149/150: Native Rust wgpu bridge (active ONLY inside Tauri v2; zero impact on Electron)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    getWgpuInfo().then((info) => {
+      if (alive && info) setWgpuCaps(info);
+    });
+    void setWgpuVisible(true);
+    const el = zoomPan.containerRef.current;
+    const syncRect = () => {
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      void setWgpuViewportRect(r.left, r.top, r.width, r.height, window.devicePixelRatio || 1);
+    };
+    syncRect();
+    const ro = typeof ResizeObserver !== "undefined" && el ? new ResizeObserver(syncRect) : null;
+    if (ro && el) ro.observe(el);
+    window.addEventListener("resize", syncRect);
+    return () => {
+      alive = false;
+      ro?.disconnect();
+      window.removeEventListener("resize", syncRect);
+      void setWgpuVisible(false);
+    };
+  }, [zoomPan.containerRef]);
+
+  useEffect(() => {
+    if (!wgpuCaps) return;
+    void pushWgpuRecipe(
+      recipeToWgpuParams(recipe, {
+        isLinear: is16BitActive,
+        outputIsP3: displayCaps?.activeSpace === "display-p3",
+        outputIs10bit: displayCaps?.activeBitDepth === 10,
+      })
+    );
+  }, [wgpuCaps, recipe, is16BitActive, displayCaps]);
+
+  useEffect(() => {
+    if (!wgpuCaps) return;
+    const z = zoomPan.zoom === "fit" ? 1 : Number(zoomPan.zoom) || 1;
+    void setWgpuView(z, zoomPan.pan.x / 1000, zoomPan.pan.y / 1000);
+  }, [wgpuCaps, zoomPan.zoom, zoomPan.pan.x, zoomPan.pan.y]);
 
   // Non-passive wheel listener so cursor-anchored zoom & trackpad pinch never trigger browser zoom
   useEffect(() => {
@@ -4080,17 +4134,21 @@ export const DevelopView: React.FC = () => {
 
             <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
               <span
-                className={`brand-badge ${is16BitActive ? "badge-16bit" : ""}`}
+                className={`brand-badge ${is16BitActive || wgpuCaps ? "badge-16bit" : ""}`}
                 style={{ fontSize: 9.5, padding: "2px 6px" }}
                 title={
-                  is16BitActive
+                  wgpuCaps
+                    ? `Native Rust wgpu 32-bit Float Engine (${wgpuCaps.backend} · ${wgpuCaps.adapterName} · f32_filterable=${wgpuCaps.float32Filterable ? "ON" : "OFF"})`
+                    : is16BitActive
                     ? `16-bit Precision RAW Pipeline (WebGL2 RGB16F · ${displayCaps?.fbo16Bit ? "RGBA16F Optical FBO" : "RGBA8 FBO"} · 1024×1 Float Curve · ${displayCaps?.activeBitDepth ?? 8}-bit ${displayCaps?.activeSpace === "display-p3" ? "Display P3" : "sRGB"} Output)`
                     : hdrFallbackReason
                       ? `8-bit fallback: ${hdrFallbackReason}`
                       : "8-bit Standard Image Pipeline"
                 }
               >
-                {rawLoading
+                {wgpuCaps
+                  ? `WGPU 32F · ${wgpuCaps.backend.toUpperCase()}`
+                  : rawLoading
                   ? "16b..."
                   : is16BitActive
                     ? displayCaps?.activeBitDepth === 10
@@ -5512,6 +5570,24 @@ export const DevelopView: React.FC = () => {
                 e.target.value = "";
               }}
             />
+            <div style={{ marginBottom: 8 }}>
+              <label className="label-sm">Process Version</label>
+              <select
+                className="select"
+                value={rawSettings.processVersion ?? "v7"}
+                onChange={(e) =>
+                  patchRaw(
+                    { processVersion: e.target.value as NonNullable<RawSettings["processVersion"]> },
+                    true
+                  )
+                }
+                title="Switch RAW Engine Process Version (v7 Capture One Classic default, v6 Balanced Film, v5 Legacy)"
+              >
+                <option value="v7">Process v7 — Capture One Classic (Default)</option>
+                <option value="v6">Process v6 — Balanced Film</option>
+                <option value="v5">Process v5 — Legacy</option>
+              </select>
+            </div>
             <div style={{ marginBottom: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4, gap: 4 }}>
                 <label className="label-sm" style={{ marginBottom: 0 }}>

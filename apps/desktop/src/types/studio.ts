@@ -83,6 +83,7 @@ export interface ColorTransferSettings {
 }
 
 export interface RawSettings {
+  processVersion?: "v7" | "v6" | "v5";
   profile: string;
   baseCurve?: "film_standard" | "film_high_contrast" | "film_extra_shadow" | "linear";
   profileAmount?: number;

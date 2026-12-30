@@ -9,6 +9,7 @@ __pycache__/
 dist/
 apps/desktop/dist/
 apps/desktop/src-tauri/target/
+crates/*/target/
 
 # Local caches & catalogs
 .lumina_cache/

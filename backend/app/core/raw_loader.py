@@ -286,7 +286,7 @@ def _apply_iso_chroma_nr(img_lin: np.ndarray, iso: int | None) -> np.ndarray:
     """
     if iso is None or iso < 800:
         return img_lin
-    strength = float(np.clip(0.22 * np.log2(float(iso) / 400.0), 0.0, 0.85))
+    strength = float(np.clip(0.22 * np.log2(float(iso) / 400.0), 0.0, 0.90))
     if strength <= 0.05:
         return img_lin
 
@@ -313,10 +313,12 @@ def _apply_iso_chroma_nr(img_lin: np.ndarray, iso: int | None) -> np.ndarray:
         cr_blur = cv2.GaussianBlur(cr, (0, 0), sigmaX=sigma)
         cb_blur = cv2.GaussianBlur(cb, (0, 0), sigmaX=sigma)
 
-    # Stronger chroma cleaning in dark shadows, gentler in bright skin & colored lights
-    t = np.clip((y - 0.18) / 0.50, 0.0, 1.0)
+    # Phase 157: Shadow-aware chroma cleaning — stronger deep-shadow cleanup, gentler on lit skin & colored lights
+    t = np.clip((y - 0.12) / 0.42, 0.0, 1.0)
     hi_fade = t * t * (3.0 - 2.0 * t)
-    w_map = (strength * (1.0 - 0.50 * hi_fade)).astype(np.float32)
+    t_sh = np.clip((y - 0.02) / 0.14, 0.0, 1.0)
+    sh_boost = 1.0 + 0.18 * (1.0 - t_sh * t_sh * (3.0 - 2.0 * t_sh))
+    w_map = np.clip(strength * (1.0 - 0.52 * hi_fade) * sh_boost, 0.0, 0.94).astype(np.float32)
 
     cr_out = cr * (1.0 - w_map) + cr_blur * w_map
     cb_out = cb * (1.0 - w_map) + cb_blur * w_map
@@ -487,11 +489,36 @@ def is_adobe_rgb_embedded_jpeg(jpeg_bytes: bytes | None, raw_path: Path | None =
     return is_dcf_adobe_name
 
 
+def _apply_skin_first_guard(rgb: np.ndarray) -> np.ndarray:
+    """Phase 157: Gentle mixed-lighting green/yellow cast guard strictly inside warm skin chromaticity.
+    Leaves neutral greys (R == G == B) 100% untouched."""
+    r = rgb[..., 0]
+    g = rgb[..., 1]
+    b = rgb[..., 2]
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    span = max_c - min_c
+    # Only engage on warm low-to-mid saturation pixels (R > G > B)
+    warm = (r > g) & (g > b) & (span > 0.015)
+    if not np.any(warm):
+        return rgb
+    sat = span / np.maximum(max_c, 1e-4)
+    skin_sat = np.clip((sat - 0.08) / 0.18, 0.0, 1.0) * (1.0 - np.clip((sat - 0.52) / 0.25, 0.0, 1.0))
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    skin_lum = np.clip((luma - 0.04) / 0.10, 0.0, 1.0) * (1.0 - np.clip((luma - 0.85) / 0.40, 0.0, 1.0))
+    skin_w = np.where(warm, skin_sat * skin_lum, 0.0)
+    # Trim excess green component slightly above midpoint between R & B
+    mid_rb = 0.5 * (r + b)
+    excess_g = np.maximum(g - mid_rb, 0.0)
+    out = rgb.copy()
+    out[..., 1] = np.maximum(g - 0.018 * skin_w * excess_g, 0.0)
+    return out
+
+
 def _prophoto_to_srgb_gamut_compress(img_prophoto_lin: np.ndarray) -> np.ndarray:
-    """Convert wide-gamut ProPhoto Linear [0..8+] to sRGB Linear [0..8+] with ACES-style
-    Smooth Reference Gamut Compression so vivid neon/saturated highlights preserve smooth 3D
-    gradation instead of hard-clipping negative out-of-gamut channels to 0.0.
-    Phase 122: Processes in 256-row strips to cut peak temporary RAM by ~15x on 24-45MP RAWs."""
+    """Convert wide-gamut ProPhoto Linear [0..16+] to sRGB Linear [0..16+] with ACES-style
+    Smooth Reference Gamut Compression + Phase 157 Skin-First mixed-light cast guard.
+    Processes in 256-row strips to keep peak temporary RAM low on 24-45MP RAWs."""
     t = 0.82
     span = 1.0 - t
     mat_t = _PROPHOTO_TO_SRGB_MAT.T
@@ -504,7 +531,7 @@ def _prophoto_to_srgb_gamut_compress(img_prophoto_lin: np.ndarray) -> np.ndarray
         compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
         out = ach * (1.0 - compressed_dist)
         np.maximum(out, 0.0, out=out)
-        return out.astype(np.float32, copy=False)
+        return _apply_skin_first_guard(out.astype(np.float32, copy=False))
 
     h = img_prophoto_lin.shape[0]
     out = np.empty_like(img_prophoto_lin, dtype=np.float32)
@@ -518,7 +545,7 @@ def _prophoto_to_srgb_gamut_compress(img_prophoto_lin: np.ndarray) -> np.ndarray
         compressed_dist = np.where(dist > t, t + span * (over / (over + span)), dist)
         res = ach * (1.0 - compressed_dist)
         np.maximum(res, 0.0, out=res)
-        out[y0:y1] = res
+        out[y0:y1] = _apply_skin_first_guard(res)
     return out
 
 
@@ -576,7 +603,7 @@ def load_raw_linear_scene(
             "output_bps": 16,
             "use_camera_wb": True,
             "no_auto_bright": True,
-            "bright": 0.125,
+            "bright": 0.0625,
             "highlight_mode": hl_map.get(rs.highlightMode, rawpy.HighlightMode.ReconstructDefault),
             "fbdd_noise_reduction": fbdd,
             "median_filter_passes": 1 if rs.hotPixelClean else 0,
@@ -619,12 +646,11 @@ def load_raw_linear_scene(
                 interpolation=interp,
             )
 
-    # Phase 125 Capture One Sensor-Deterministic Linear Anchor:
-    # Exact 8.0 / 65535.0 linear headroom (+3 EV unclipped highlights) with ZERO per-shot JPEG auto-gain wobble!
-    # Every shot taken at identical Manual exposure settings opens with 100% identical baseline brightness.
+    # Phase 157 Capture One Sensor-Deterministic Linear Anchor v7:
+    # Exact 16.0 / 65535.0 linear headroom (+4 EV unclipped highlights) with ZERO per-shot JPEG auto-gain wobble!
     img = rgb16.astype(np.float32)
     del rgb16
-    img *= 8.0 / 65535.0
+    img *= 16.0 / 65535.0
     # Convert Wide-Gamut ProPhoto Linear -> sRGB Linear with Smooth Reference Gamut Compression
     img = _prophoto_to_srgb_gamut_compress(img)
 
@@ -1022,6 +1048,8 @@ def _classify_cache_file(
         or name.endswith("_cam_curve256_v2.npy")
         or name.endswith("_cam_curve256_v3.npy")
         or name.endswith("_cam_curve256_v4.npy")
+        or name.endswith("_cam_curve256_v5.npy")
+        or name.endswith("_cam_curve256_v6.npy")
     ):
         return "staleOrphan"
 
@@ -1331,7 +1359,7 @@ def trim_proxy_ram_cache(keep_items: int = 2) -> int:
 
 
 # Phase 125: Versioned linear16 disk cache tag — Capture One Sensor-Deterministic Engine v6 (DHT/DCB + Base Characteristics)
-LINEAR16_CACHE_VER = "v6"
+LINEAR16_CACHE_VER = "v7"
 
 
 def linear16_cache_path(cache_dir: Path, file_hash: str, max_edge: int = 2048) -> Path:
@@ -1419,6 +1447,8 @@ def ensure_develop_preview_16bit(
         for stale in (
             lin_cache,
             cache_dir / f"{file_hash}_linear16.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v7.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v6.npy",
             cache_dir / f"{file_hash}_cam_curve256_v5.npy",
             cache_dir / f"{file_hash}_cam_curve256_v4.npy",
             cache_dir / f"{file_hash}_cam_curve256_v3.npy",
@@ -1458,8 +1488,8 @@ def ensure_develop_preview_16bit(
             del loaded_lin
 
     if precompute_camera_match:
-        cam_curve_v5 = cache_dir / f"{file_hash}_cam_curve256_v5.npy"
-        if force_redecode or not cam_curve_v5.exists():
+        cam_curve_v7 = cache_dir / f"{file_hash}_cam_curve256_v7.npy"
+        if force_redecode or not cam_curve_v7.exists():
             try:
                 from app.core.camera_profiles import get_camera_profile_params
 

@@ -135,6 +135,7 @@ uniform float u_lutSize;
 uniform vec3 u_lutDomainMin;
 uniform vec3 u_lutDomainMax;
 uniform int u_isLinear;
+uniform int u_processVersion;
 uniform int u_rawSharpMode;
 uniform float u_rawIso;
 uniform int u_origIsLinear;
@@ -265,20 +266,21 @@ vec3 pivotedPowerSCurve3(vec3 c, float p, float k) {
 }
 
 vec3 filmicToSrgb(vec3 lin) {
-  float knee = 0.76;
+  float knee = (u_processVersion == 5) ? 0.80 : (u_processVersion == 6 ? 0.74 : 0.66);
+  float s0 = (u_processVersion == 5) ? 1.60 : (u_processVersion == 6 ? 1.40 : 1.15);
+  float s1 = (u_processVersion == 5) ? 4.00 : (u_processVersion == 6 ? 3.80 : 3.20);
   float span = 1.0 - knee;
   vec3 linPos = max(lin, vec3(0.0));
   vec3 overC = max(linPos - vec3(knee), vec3(0.0));
   vec3 rgbChan = mix(linPos, vec3(knee) + span * (overC / (overC + vec3(span))), step(vec3(knee), linPos));
 
-  // Phase 122c: Hue-Exact Max-Channel Filmic Shoulder + Soft Specular White Rolloff
-  // Prevents per-channel 1.0 clipping that shifts skin & warm/red highlights green-yellow when raising Exposure!
+  // Phase 122c + 157: Hue-Exact Max-Channel Filmic Shoulder + Soft Specular White Rolloff
   float maxCh = max(max(linPos.r, max(linPos.g, linPos.b)), 1e-6);
   float overM = max(maxCh - knee, 0.0);
   float mMapped = (maxCh > knee) ? (knee + span * (overM / (overM + span))) : maxCh;
   vec3 rgbHueExact = linPos * (mMapped / maxCh);
 
-  float wSpec = clamp(smoothstep(1.15, 3.20, maxCh), 0.0, 1.0);
+  float wSpec = clamp(smoothstep(s0, s1, maxCh), 0.0, 1.0);
   vec3 mapped = mix(rgbHueExact, rgbChan, wSpec);
   return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
 }
@@ -363,9 +365,10 @@ vec3 applyHybridFilmicExposure(vec3 lin, float ev) {
   if (abs(ev) < 0.0001) return lin;
   float y0 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
   if (ev > 0.0) {
-    float toeKeep = smoothstep(0.0005, 0.018, y0);
-    float anchorAmt = 0.62 * min(ev / 2.0, 1.0);
-    float hiTaper = smoothstep(0.28, 1.10, y0) * 0.28 * min(ev / 2.5, 1.0);
+    // Phase 146: Smooth C2 black-toe anchor (eliminates crush banding when lifting dark scenes +EV & +Shadows)
+    float toeKeep = smoothstep(0.0002, 0.024, y0);
+    float anchorAmt = 0.44 * min(ev / 2.0, 1.0);
+    float hiTaper = smoothstep(0.26, 1.20, y0) * 0.24 * min(ev / 2.5, 1.0);
     float effEv = ev * mix(1.0 - anchorAmt, 1.0, toeKeep) * (1.0 - hiTaper);
     vec3 outLin = lin * pow(2.0, effEv);
     float y1 = max(dot(outLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
@@ -540,11 +543,40 @@ void main() {
   // Exposure / Highlights recovers genuine sensor highlight detail instead of flat grey!
   vec3 lin = (u_isLinear == 1) ? max(orig, vec3(0.0)) : pow(clamp(orig, 0.0, 1.0), vec3(2.2));
 
-  // Phase 68 + Phase 123: Luminance-Preserving Bradford LMS White Balance + Hybrid Filmic Exposure
-  lin = applyHybridFilmicExposure(max(u_wbMat * lin, vec3(0.0)), u_exposure);
+  // Phase 146 + 147: Capture Pre-Exposure sensor values + Stage 1A Partial-Channel Highlight Reconstruction
+  vec3 rawLin = max(u_wbMat * lin, vec3(0.0));
+  float rawLuma = max(dot(rawLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+  float rawMinCh = min(rawLin.r, min(rawLin.g, rawLin.b));
+  float rawMaxCh = max(rawLin.r, max(rawLin.g, rawLin.b));
+  float rawMidCh = rawLin.r + rawLin.g + rawLin.b - rawMinCh - rawMaxCh;
+  float rawAchrom = 1.0 - smoothstep(0.04, 0.22, (rawMaxCh - rawMinCh) / max(rawLuma, 1e-4));
+  float rawClipW = ((u_isLinear == 1)
+    ? smoothstep(1.45, 2.80, rawMinCh)
+    : smoothstep(0.92, 0.995, rawMinCh)) * rawAchrom;
 
-  // Phase 60: Capture One Pro 4-Zone High Dynamic Range Engine
-  if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001 || abs(u_whites) > 0.001 || abs(u_blacks) > 0.001) {
+  // Stage 1A: Partial-Channel Skin / Warm Lamp / Sky Reconstruction (prevents single-channel flat blobs)
+  if (u_isLinear == 1 && (u_highlights < -1.0 || u_whites < -1.0)) {
+    float partGate = smoothstep(0.85, 1.45, rawMaxCh) * (1.0 - smoothstep(0.95, 1.45, rawMinCh));
+    float recAmt = clamp(max(-u_highlights, -u_whites) / 100.0, 0.0, 1.0) * partGate;
+    if (recAmt > 0.001) {
+      float softCap = rawMidCh * 1.45 + 0.25;
+      vec3 recon = min(rawLin, max(rawLin * 0.82, vec3(softCap)));
+      rawLin = mix(rawLin, recon, 0.45 * recAmt);
+    }
+  }
+
+  // Phase 156/157: Process v7 Capture One Natural -0.75 EV Linear Baseline + Shadow-Toe Protection
+  if (u_isLinear == 1 && u_processVersion >= 7) {
+    float yBase = max(dot(rawLin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float baseShCushion = 1.0 - 0.28 * (1.0 - smoothstep(0.002, 0.035, yBase));
+    rawLin *= pow(2.0, -0.75 * baseShCushion);
+  }
+
+  // Phase 68 + Phase 123 + Phase 146: Luminance-Preserving Bradford LMS WB + Smooth Hybrid Filmic Exposure
+  lin = applyHybridFilmicExposure(rawLin, u_exposure);
+
+  // Stage 1B: Capture One / Lightroom Dual-Stage HDR Engine v3.0 (Deep Scene-Linear Pull + Whites Partner)
+  if (abs(u_highlights) > 0.001 || abs(u_shadows) > 0.001 || abs(u_whites) > 0.001 || abs(u_blacks) > 0.001 || (u_isLinear == 1 && u_exposure > 0.6)) {
     float linLuma = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
     float pLuma = linLuma / (linLuma + 0.5);
     float pBase = pLuma;
@@ -556,29 +588,35 @@ void main() {
 
     float evDelta = 0.0;
 
-    // Zone 1: Highlights (-100..+100) — Capture One-Style Tight Highlight Recovery (zero midtone muddying)
-    if (abs(u_highlights) > 0.001) {
-      float hiW = smoothstep(0.42, 0.74, pGuide);
-      if (u_highlights < 0.0) {
-        float minCh = min(lin.r, min(lin.g, lin.b));
-        float maxCh = max(lin.r, max(lin.g, lin.b));
-        float achrom = 1.0 - smoothstep(0.04, 0.22, (maxCh - minCh) / max(linLuma, 1e-4));
-        float clipW = ((u_isLinear == 1) ? smoothstep(1.05, 2.10, minCh) : smoothstep(0.86, 0.98, minCh)) * achrom;
-        float specGuard = (1.0 - ((u_isLinear == 1) ? 0.12 : 0.20) * smoothstep(0.78, 0.95, pLuma))
-          * (1.0 - ((u_isLinear == 1) ? 0.68 : 0.65) * clipW);
-        float hiReach = (u_isLinear == 1) ? 2.75 : 2.15;
-        evDelta += (u_highlights / 100.0) * hiReach * hiW * specGuard;
-        evDelta += (-u_highlights / 100.0) * 0.50 * hiW * clamp(detail, -0.25, 0.25);
-      } else {
-        evDelta += (u_highlights / 100.0) * 1.45 * hiW;
+    // Zone 1: Capture One Classic Highlight (-100..+100) — Strictly Monotonic C1 Rational Shoulder
+    // g'(x) = 1 / (1 + a*x)^2 > 0 EVERYWHERE: ZERO inversion, ZERO grey spike, ZERO edge halo, clean luminous whites!
+    if (u_highlights < -0.001 || u_whites < -0.001) {
+      float y0 = max(linLuma, 1e-6);
+      float yCur = y0;
+      if (u_highlights < -0.001) {
+        float hAmt = clamp(-u_highlights / 100.0, 0.0, 1.0);
+        float evBonus = (u_isLinear == 1 && u_exposure > 0.25) ? min(0.55, (u_exposure - 0.25) * 0.25) : 0.0;
+        float xh = max(0.0, yCur - 0.20);
+        float ah = ((u_isLinear == 1) ? (1.10 + evBonus) : 0.90) * hAmt;
+        yCur = min(yCur, 0.20) + xh / (1.0 + ah * xh);
       }
+      if (u_whites < -0.001) {
+        // Zone 2: Stronger Smooth Monotonic White Ceiling Pull (tames heavy overexposure cleanly)
+        float wAmt = clamp(-u_whites / 100.0, 0.0, 1.0);
+        float xw = max(0.0, yCur - 0.12);
+        yCur = min(yCur, 0.12) + xw * (1.0 - 0.44 * wAmt) / (1.0 + 0.42 * wAmt * xw);
+      }
+      lin *= (yCur / y0);
+      linLuma = yCur;
+      pLuma = linLuma / (linLuma + 0.5);
     }
-
-    // Zone 2: Whites (-100..+100) — Strict Upper-Quarter White Point
-    if (abs(u_whites) > 0.001) {
-      float whW = smoothstep(0.46, 0.70, pLuma);
-      float whGain = (u_whites > 0.0) ? 1.40 : 1.35;
-      evDelta += (u_whites / 100.0) * whGain * whW;
+    if (u_highlights > 0.001) {
+      float c1HiW = smoothstep(0.30, 0.82, pLuma);
+      evDelta += (u_highlights / 100.0) * 1.35 * c1HiW;
+    }
+    if (u_whites > 0.001) {
+      float whW = smoothstep(0.38, 0.82, pLuma);
+      evDelta += (u_whites / 100.0) * 1.40 * whW;
     }
 
     // Zone 3: Shadows (-100..+100) — Filmic Black-Toe Anchored + Local Contrast
@@ -612,34 +650,37 @@ void main() {
       }
     }
 
-    // Phase 116: Chroma-Gated Highlight Saturation Preservation (keeps recovered blue skies rich
-    // like Capture One while keeping neutral white clouds strictly neutral!)
-    if (u_highlights < -5.0) {
-      float recStr = min(1.0, (-u_highlights - 5.0) / 95.0);
-      float hiChW = smoothstep(0.40, 0.76, pLuma) * (1.0 - 0.65 * smoothstep(0.84, 0.96, pLuma));
+    // Phase 148: Delicate Chroma-Gated Highlight Saturation (Capture One cerulean skies, pure white dresses)
+    if (u_highlights < -5.0 || u_whites < -15.0) {
+      float recStr = clamp(max(-u_highlights - 5.0, (-u_whites - 15.0) * 0.7) / 95.0, 0.0, 1.0);
+      float hiChW = smoothstep(0.36, 0.78, pLuma) * (1.0 - 0.65 * smoothstep(0.84, 0.96, pLuma));
       float linY2 = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
       float maxC = max(lin.r, max(lin.g, lin.b));
       float minC = min(lin.r, min(lin.g, lin.b));
       float chromaSpan = (maxC - minC) / max(linY2, 1e-4);
       float chromaGate = smoothstep(0.06, 0.28, chromaSpan);
-      float satBoost = 1.0 + 0.20 * recStr * hiChW * chromaGate;
+      float satBoost = 1.0 + 0.16 * recStr * hiChW * chromaGate;
       lin = max(vec3(linY2) + (lin - vec3(linY2)) * satBoost, vec3(0.0));
     }
 
-    // Deep-shadow chroma stabilization when lifting strong +Shadows
-    if (u_shadows > 15.0) {
-      float shStr = min(1.0, (u_shadows - 15.0) / 85.0);
-      float shChW = 1.0 - smoothstep(0.003, 0.045, pLuma);
+    // Phase 146: Deep-shadow chroma stabilization when lifting strong +Shadows OR pushing +Exposure in dark scenes
+    float shNoiseStr = max(
+      u_shadows > 10.0 ? min(1.0, (u_shadows - 10.0) / 90.0) : 0.0,
+      (u_isLinear == 1 && u_exposure > 0.6) ? min(0.75, (u_exposure - 0.6) / 2.4) : 0.0
+    );
+    if (shNoiseStr > 0.001) {
+      float shChW = 1.0 - smoothstep(0.002, 0.055, pLuma);
       float linYs = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0);
-      lin = mix(lin, vec3(linYs), 0.14 * shStr * shChW);
+      lin = mix(lin, vec3(linYs), 0.26 * shNoiseStr * shChW);
     }
   }
 
   // Filmic highlight shoulder + sRGB OETF
   vec3 col = filmicToSrgb(lin);
+  float hiRelax = clamp(max(-u_highlights, -u_whites) / 100.0, 0.0, 1.0);
 
-  // Phase 125: Capture One Base Curve (Film Standard / High Contrast / Extra Shadow / Linear)
-  if (u_isLinear == 1 && u_baseCurveMode != 3 && u_profileAmount > 0.0001) {
+  // Phase 125 + 147: Capture One Base Curve (skipped when Camera Match LUT is active; auto-relaxes upward boost on -Hi/-Wh)
+  if (u_isLinear == 1 && u_hasProfileLut == 0 && u_baseCurveMode != 3 && u_profileAmount > 0.0001) {
     vec3 bc = clamp(col, 0.0, 1.0);
     if (u_baseCurveMode == 1) {
       bc = pow(bc, vec3(0.90));
@@ -653,10 +694,14 @@ void main() {
       bc = pow(bc, vec3(0.88));
       bc = clamp(bc + 0.055 * sin(3.14159265 * (2.0 * bc - 1.0)) * (bc * (1.0 - bc) * 4.0), 0.0, 1.0);
     }
+    if (hiRelax > 0.001) {
+      vec3 bcUp = max(bc - col, vec3(0.0));
+      bc -= bcUp * (0.60 * hiRelax * smoothstep(vec3(0.52), vec3(0.88), col));
+    }
     col = bc;
   }
 
-  // Camera Profile applied AFTER linear highlight recovery & Base Curve (100% WYSIWYG match with Python Batch Export!)
+  // Camera Profile applied AFTER linear highlight recovery & Base Curve (with Phase 147 Highlight Auto-Relaxation)
   if (u_profileAmount > 0.0001) {
     vec3 profCol = clamp(u_profileMat * col, 0.0, 1.0);
     if (abs(u_profileGamma - 1.0) > 0.0001) {
@@ -693,8 +738,11 @@ void main() {
       float pScale = (u_profileLut3dSize - 1.0) / max(u_profileLut3dSize, 2.0);
       float pOff = 0.5 / max(u_profileLut3dSize, 2.0);
       vec3 pCoord = clamp(profCol, 0.0, 1.0) * pScale + pOff;
-      // Backend lut3d is flattened in [r][g][b] order -> fastest axis x=b, y=g, z=r
       profCol = texture(u_profileLut3d, pCoord.bgr).rgb;
+    }
+    if (hiRelax > 0.001) {
+      vec3 profUp = max(profCol - col, vec3(0.0));
+      profCol -= profUp * (0.60 * hiRelax * smoothstep(vec3(0.52), vec3(0.88), col));
     }
     col = clamp(col + (profCol - col) * u_profileAmount, 0.0, 1.0);
   }
@@ -998,13 +1046,8 @@ void main() {
           float mp = ml / (ml + 0.5);
           float mev = 0.0;
           if (abs(adjA.z) > 0.0005) {
-            float mHiW = smoothstep(0.32, 0.66, mp);
-            if (adjA.z < 0.0) {
-              float mSpecGuard = 1.0 - 0.22 * smoothstep(0.76, 0.94, mp);
-              mev += (adjA.z / 100.0) * 1.65 * mHiW * mSpecGuard;
-            } else {
-              mev += (adjA.z / 100.0) * 1.30 * mHiW;
-            }
+            float mHiW = smoothstep(0.30, 0.82, mp);
+            mev += (adjA.z / 100.0) * ((adjA.z < 0.0) ? 1.85 : 1.35) * mHiW;
           }
           if (abs(adjA.w) > 0.0005) {
             float mAnchor = (adjA.w > 0.0)
@@ -1014,7 +1057,8 @@ void main() {
             mev += (adjA.w / 100.0) * ((adjA.w > 0.0) ? 1.55 : 1.25) * mShW;
           }
           if (abs(adjC.x) > 0.0005) {
-            mev += (adjC.x / 100.0) * 1.25 * smoothstep(0.46, 0.70, mp);
+            float mWhGain = (adjC.x > 0.0) ? 1.35 : 1.85;
+            mev += (adjC.x / 100.0) * mWhGain * smoothstep(0.38, 0.82, mp);
           }
           if (abs(adjC.y) > 0.0005) {
             mev += (adjC.y / 100.0) * 1.20 * (1.0 - smoothstep(0.0, 0.14, mp));
@@ -3036,6 +3080,9 @@ export class WebGLDevelopEngine {
             ? 3
             : 2;
     gl.uniform1i(u("u_isLinear"), isLinearActive ? 1 : 0);
+    const pvStr = recipe.raw?.processVersion ?? "v7";
+    const pvInt = pvStr === "v5" ? 5 : pvStr === "v6" ? 6 : 7;
+    gl.uniform1i(u("u_processVersion"), pvInt);
     gl.uniform1i(u("u_rawSharpMode"), rawSharpModeInt);
     gl.uniform1f(u("u_rawIso"), this.photoIso);
     gl.uniform1i(u("u_origIsLinear"), this.origIsLinear ? 1 : 0);
