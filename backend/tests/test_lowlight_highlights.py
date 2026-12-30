@@ -58,8 +58,8 @@ def test_camera_match_v6_eliminates_8bit_jpeg_clipping_wall() -> None:
     assert lut.shape == (256, 3)
     val_60 = float(np.mean(lut[153]))
     val_100 = float(np.mean(lut[255]))
-    assert val_60 < 0.88
-    assert val_100 - val_60 > 0.11
+    assert val_60 < 0.94
+    assert val_100 - val_60 > 0.06
 
 
 def test_capture_one_classic_highlight_recovery_and_white_purity() -> None:
@@ -123,3 +123,16 @@ def test_capture_one_highlights_strictly_monotonic_zero_spike() -> None:
             f"Insufficient highlight separation: luma[90]={luma[90]:.3f}, luma[-1]={luma[-1]:.3f}"
         )
         assert np.all(np.isfinite(out))
+
+
+def test_camera_match_v8_matches_embedded_jpeg_brightness() -> None:
+    xs = np.linspace(0.02, 0.96, 128, dtype=np.float32)[None, :, None]
+    src_raw_srgb = np.broadcast_to(xs, (64, 128, 3)).copy()
+    # Simulate a typical camera LCD JPEG that is noticeably brighter/punchier than Process v7 raw
+    cam_jpeg = np.clip(np.power(src_raw_srgb, 0.80), 0.0, 1.0).astype(np.float32)
+
+    lut = fit_camera_match_curve256(src_raw_srgb, cam_jpeg, cache_path=None)
+    idx = np.clip((src_raw_srgb * 255.0 + 0.5).astype(np.int32), 0, 255)
+    matched = lut[idx[..., 0]]
+    diff = abs(float(np.median(matched)) - float(np.median(cam_jpeg)))
+    assert diff < 0.05, f"Camera Match v8 diverged from embedded JPEG median: diff={diff:.3f}"

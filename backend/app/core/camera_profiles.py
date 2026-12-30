@@ -926,10 +926,21 @@ def fit_camera_match_3d_lut(
     return np.clip(base_lut + res_lut, 0.0, 1.0).astype(np.float32)
 
 
-def _filmic_to_srgb_np(lin: np.ndarray) -> np.ndarray:
-    """Exact match to WebGL2/wgpu filmicToSrgb and ColorToneStage Hue-Exact Filmic Shoulder (Phase 154)."""
+def _filmic_to_srgb_np(lin: np.ndarray, process_version: str = "v7") -> np.ndarray:
+    """Exact match to WebGL2/wgpu filmicToSrgb and ColorToneStage Hue-Exact Filmic Shoulder (Phase 159)."""
     lin_pos = np.maximum(lin.astype(np.float32, copy=False), 0.0)
-    knee = 0.66
+    if process_version == "v7":
+        # Match Process v7's -0.75 EV Shadow-Toe Protected baseline BEFORE Camera Match fitting!
+        y_base = np.maximum(0.2126 * lin_pos[..., 0] + 0.7152 * lin_pos[..., 1] + 0.0722 * lin_pos[..., 2], 0.0)
+        t_b = np.clip((y_base - 0.002) / (0.035 - 0.002), 0.0, 1.0)
+        s_b = t_b * t_b * (3.0 - 2.0 * t_b)
+        base_sh_cushion = 1.0 - 0.28 * (1.0 - s_b)
+        lin_pos = lin_pos * np.power(2.0, -0.75 * base_sh_cushion, dtype=np.float32)[..., None]
+        knee, s0, s1 = 0.66, 1.15, 3.20
+    elif process_version == "v6":
+        knee, s0, s1 = 0.74, 1.40, 3.80
+    else:
+        knee, s0, s1 = 0.80, 1.60, 4.00
     span = 1.0 - knee
     over_c = np.maximum(lin_pos - knee, 0.0)
     rgb_chan = np.where(lin_pos > knee, knee + span * (over_c / (over_c + span)), lin_pos)
@@ -937,7 +948,7 @@ def _filmic_to_srgb_np(lin: np.ndarray) -> np.ndarray:
     over_m = np.maximum(max_ch - knee, 0.0)
     m_mapped = np.where(max_ch > knee, knee + span * (over_m / (over_m + span)), max_ch)
     rgb_hue_exact = lin_pos * (m_mapped / max_ch)
-    t_s = np.clip((max_ch - 1.15) / (3.20 - 1.15), 0.0, 1.0)
+    t_s = np.clip((max_ch - s0) / (s1 - s0), 0.0, 1.0)
     w_spec = np.clip(t_s * t_s * (3.0 - 2.0 * t_s), 0.0, 1.0)
     mapped = rgb_hue_exact * (1.0 - w_spec) + rgb_chan * w_spec
     return np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
@@ -1012,23 +1023,24 @@ def fit_camera_match_curve256(
         rq[-1] = max(rq[-1], 0.985)
         curve = np.clip(np.interp(grid, sq, rq), 0.0, 1.0).astype(np.float32)
 
-        # Phase 154 Camera Match v7 — Balanced Capture One Film Standard (no sky/dress overexposure):
-        # 1) Tighten local upward slope above grid > 0.30 so bright skies/white clothes never spike hot
+        # Phase 159 Camera Match v8 — True Back-of-Camera LCD Fidelity at Reset All (0.00):
+        # Relax slope cap & anchor blend so exposure/contrast match the camera JPEG closely while
+        # still preventing a dead 8-bit flat clipping plateau (preserving +4 EV recovery on -Hi/-Wh).
         dg = 1.0 / 255.0
         for i in range(1, 256):
             if grid[i] > 0.30:
-                max_step = 1.30 * dg
+                max_step = 2.10 * dg
                 if curve[i] > curve[i - 1] + max_step:
                     curve[i] = curve[i - 1] + max_step
 
-        # 2) Blend upper highlights (grid > 0.44) gently toward natural filmic anchor & keep slope >= 0.36
+        # Blend only upper speculars (grid > 0.72) gently to keep non-zero highlight slope
         filmic_anchor = (grid + 0.03 * np.sin(np.pi * grid) * (1.0 - grid)).astype(np.float32)
-        t_hi = np.clip((grid - 0.44) / 0.56, 0.0, 1.0)
+        t_hi = np.clip((grid - 0.72) / 0.28, 0.0, 1.0)
         w_hi = t_hi * t_hi * (3.0 - 2.0 * t_hi)
-        curve = curve * (1.0 - 0.90 * w_hi) + np.minimum(curve, filmic_anchor) * (0.90 * w_hi)
+        curve = curve * (1.0 - 0.32 * w_hi) + np.minimum(curve, filmic_anchor) * (0.32 * w_hi)
         curve[-1] = min(max(float(curve[-1]), 0.985), 0.995)
         for i in range(254, -1, -1):
-            min_step = (0.36 if i >= 120 else 0.08) * dg
+            min_step = (0.24 if i >= 180 else 0.06) * dg
             ceiling = curve[i + 1] - min_step
             if curve[i] > ceiling:
                 curve[i] = max(0.0, ceiling)
@@ -1053,14 +1065,14 @@ def fit_camera_match_curve256(
     deltas = chan_lut - master_luma[:, None]
     # Damp Green-vs-Magenta tint axis divergence so neutral skin/white clothing stays clean
     gm_axis = deltas[:, 1] - 0.5 * (deltas[:, 0] + deltas[:, 2])
-    gm_keep = 0.18 if (is_lowlight or is_dominant_color) else 0.60
+    gm_keep = 0.24 if (is_lowlight or is_dominant_color) else 0.78
     gm_remove = gm_axis * (1.0 - gm_keep)
     deltas[:, 1] -= gm_remove * (2.0 / 3.0)
     deltas[:, 0] += gm_remove * (1.0 / 3.0)
     deltas[:, 2] += gm_remove * (1.0 / 3.0)
 
     # Smooth tanh soft-clamp on per-channel chromatic delta around Master Luminance Curve
-    max_delta = 0.016 if (is_lowlight or is_dominant_color) else 0.042
+    max_delta = 0.020 if (is_lowlight or is_dominant_color) else 0.068
     bounded_deltas = max_delta * np.tanh(deltas / max(max_delta, 1e-4))
     for c in range(3):
         lut256[:, c] = np.maximum.accumulate(np.clip(master_luma + bounded_deltas[:, c], 0.0, 1.0))
@@ -1120,9 +1132,9 @@ def get_camera_profile_params(
         params["saturation"] = 1.03
         return params
 
-    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted ONCE from neutral RAW v7 -> sRGB camera JPEG
+    # 1. Camera Match (As Shot): 256x3 monotonic RGB LUT fitted from Process v7 RAW -> sRGB camera JPEG
     if profile_id == "camera_match":
-        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v7.npy") if (cache_dir and file_hash) else None
+        cache_path = (cache_dir / f"{file_hash}_cam_curve256_v8.npy") if (cache_dir and file_hash) else None
         if cache_path is not None and cache_path.exists():
             try:
                 cached = np.load(cache_path).astype(np.float32)

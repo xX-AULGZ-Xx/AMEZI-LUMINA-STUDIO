@@ -1,10 +1,14 @@
-# AMEZI Lumina Studio (`v3.0.0`) & Mobile (`v1.9.0`)
+# AMEZI Lumina Studio (`v3.0.1`) & Mobile (`v1.9.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, **Pro Layout Studio (Adobe Ps/Ai-style Freeform Canvas & 3D Typography)**, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v3.0.0` · Mobile `v1.9.0`)
+## Key Highlights (Desktop `v3.0.1` · Mobile `v1.9.0`)
+
+### True Back-of-Camera Match v8 (`v3.0.1`, Phase 159)
+- **Exact Process v7 Fitting Alignment (`_filmic_to_srgb_np`):** Aligns Camera Match fitting with Process v7's `-0.75 EV` shadow-toe protected baseline and `knee = 0.66` filmic shoulder — fixing the dark/flat mismatch against the camera LCD preview.
+- **Faithful Camera LCD Look at `Reset All (0.00)` + Full `+4 EV` Recovery:** Upgrades to **`_cam_curve256_v8.npy`** with relaxed slope cap (`2.10 * dg`), gentle upper specular anchor (`grid > 0.72`, weight `0.32`), and richer per-channel color fidelity (`gm_keep = 0.78`, `max_delta = 0.068`).
 
 ### Capture One Classic Highlight Engine, RAW Engine Process v7, Complete Export EXIF & Native Rust `wgpu` Core (`v3.0.0` · `mobile-v1.9.0`)
 - **Capture One Classic Highlight Engine & Exposure Balance (Phases 146–148, 154–156):**

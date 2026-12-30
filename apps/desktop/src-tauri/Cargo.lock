@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "amezi-lumina-studio"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "half",
  "lumina-gpu",

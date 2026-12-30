@@ -1,6 +1,6 @@
 [package]
 name = "amezi-lumina-studio"
-version = "3.0.0"
+version = "3.0.1"
 description = "AMEZI Lumina Studio Desktop App (Tauri v2 + Native Rust wgpu)"
 authors = ["AMEZI Studio"]
 edition = "2021"

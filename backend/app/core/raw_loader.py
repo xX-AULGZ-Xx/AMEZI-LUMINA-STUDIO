@@ -1050,6 +1050,7 @@ def _classify_cache_file(
         or name.endswith("_cam_curve256_v4.npy")
         or name.endswith("_cam_curve256_v5.npy")
         or name.endswith("_cam_curve256_v6.npy")
+        or name.endswith("_cam_curve256_v7.npy")
     ):
         return "staleOrphan"
 
@@ -1447,6 +1448,7 @@ def ensure_develop_preview_16bit(
         for stale in (
             lin_cache,
             cache_dir / f"{file_hash}_linear16.npy",
+            cache_dir / f"{file_hash}_cam_curve256_v8.npy",
             cache_dir / f"{file_hash}_cam_curve256_v7.npy",
             cache_dir / f"{file_hash}_cam_curve256_v6.npy",
             cache_dir / f"{file_hash}_cam_curve256_v5.npy",
@@ -1488,8 +1490,8 @@ def ensure_develop_preview_16bit(
             del loaded_lin
 
     if precompute_camera_match:
-        cam_curve_v7 = cache_dir / f"{file_hash}_cam_curve256_v7.npy"
-        if force_redecode or not cam_curve_v7.exists():
+        cam_curve_v8 = cache_dir / f"{file_hash}_cam_curve256_v8.npy"
+        if force_redecode or not cam_curve_v8.exists():
             try:
                 from app.core.camera_profiles import get_camera_profile_params
 
