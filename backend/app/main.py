@@ -723,7 +723,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return FileResponse(
             str(thumb),
             media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=3600"},
+            headers={"Cache-Control": "public, max-age=86400, immutable"},
         )
 
     @app.post("/api/catalog/folders/sync")
@@ -1151,7 +1151,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return FileResponse(
             str(p),
             media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=3600"},
+            headers={"Cache-Control": "public, max-age=86400, immutable"},
         )
 
     @app.post("/api/media/{vc_id}/thumb-preview")
@@ -3850,7 +3850,7 @@ connect();
         return FileResponse(
             str(cache_path),
             media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=3600"},
+            headers={"Cache-Control": "public, max-age=86400, immutable"},
         )
 
     @app.get("/api/print/pro-layout/fonts/{font_id}/file")

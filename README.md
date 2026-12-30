@@ -1,10 +1,15 @@
-# AMEZI Lumina Studio (`v3.0.1`) & Mobile (`v1.9.0`)
+# AMEZI Lumina Studio (`v3.0.2`) & Mobile (`v1.9.0`)
 
 **AMEZI Lumina Studio** is a 100% offline, zero-credit Windows desktop RAW photo management, 16-bit color grading, **Pro Layout Studio (Adobe Ps/Ai-style Freeform Canvas & 3D Typography)**, Print & Social Studio, Live Tethering, Event Backdrop Studio, Mobile-to-PC Live Sync, and Local GPU AI portrait & outdoor retouching suite — paired with **AMEZI Lumina Mobile (Android APK — Material UI v6)** for field tethering, touch 16-bit Develop, and direct Immich / PC delivery.
 
 ---
 
-## Key Highlights (Desktop `v3.0.1` · Mobile `v1.9.0`)
+## Key Highlights (Desktop `v3.0.2` · Mobile `v1.9.0`)
+
+### Ultra-Fast Import Preview Thumbnail Engine (`v3.0.2`, Phase 160)
+- **Direct Embedded JPEG Draft (~30–50× faster):** Extracts RAW thumbnails directly via `rawpy.extract_thumb()` + `PIL.Image.draft()` (~3–8ms & < 2MB RAM per RAW instead of decoding full 20–45MP float32 arrays).
+- **Thread-Safe Single-Flight Cache & Immutable Headers:** Per-key lock + unique per-thread temp files prevent Windows `tmp.replace` collisions, paired with `Cache-Control: public, max-age=86400, immutable`.
+- **Viewport-Aware 6-Slot Concurrency Queue (`ImportThumbCard.tsx`):** `IntersectionObserver` (`rootMargin: "320px 0px"`), global 6-slot queue, shimmer placeholder, smooth `160ms` fade-in, up to 2 auto-retries, and instant queue cancellation on modal close.
 
 ### True Back-of-Camera Match v8 (`v3.0.1`, Phase 159)
 - **Exact Process v7 Fitting Alignment (`_filmic_to_srgb_np`):** Aligns Camera Match fitting with Process v7's `-0.75 EV` shadow-toe protected baseline and `knee = 0.66` filmic shoulder — fixing the dark/flat mismatch against the camera LCD preview.

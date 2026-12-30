@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { studioApi } from "../api/client";
+import { ImportThumbCard, clearImportThumbQueue } from "./ImportThumbCard";
 import { useStudioStore } from "../stores/studioStore";
 import type { ImportOptions } from "../types/studio";
 import { FolderPickerModal } from "./FolderPickerModal";
@@ -159,6 +160,7 @@ export const ImportModal: React.FC = () => {
   const [scannedFiles, setScannedFiles] = useState<ScannedMediaFile[]>([]);
   const [checkedPaths, setCheckedPaths] = useState<Record<string, boolean>>({});
   const [gridFilter, setGridFilter] = useState<"all" | "new">("all");
+  useEffect(() => () => clearImportThumbQueue(), []);
 
   // Right: Lightroom File Handling & Automation (Phase 76: Auto-Saved + Backup + Conflict Handling)
   const initialSaved = useMemo(() => loadSavedImportSettings(), []);
@@ -998,13 +1000,7 @@ export const ImportModal: React.FC = () => {
                             position: "relative",
                           }}
                         >
-                          <img
-                            src={studioApi.fsThumbUrl(f.path)}
-                            alt={f.fileName}
-                            loading="lazy"
-                            decoding="async"
-                            style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
-                          />
+                          <ImportThumbCard path={f.path} fileName={f.fileName} />
                           {/* Checkbox badge */}
                           <span
                             style={{

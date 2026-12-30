@@ -46,6 +46,11 @@ html, body, #root {
   height: 100%;
 }
 
+@keyframes ameziShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -20% 0; }
+}
+
 .topbar {
   height: 48px;
   background: linear-gradient(180deg, #21242a 0%, #1b1d22 100%);
